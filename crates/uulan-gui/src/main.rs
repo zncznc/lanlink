@@ -1004,36 +1004,38 @@ impl eframe::App for App {
                             ui.label(egui::RichText::new("不经中继，被控端需开着监听（默认 21117）").weak().small());
                         }
                     });
-                    // 这一行控件最多（设备 ID / 临时码 / 记住口令 / 系统账户 + 密码）。用
-                    // horizontal_wrapped：窗口压到最小 560x420 时（真机实测）不换行会把
-                    // 「记住这…」截断、系统账户框整个看不见 —— 那不是「挤」，是功能消失。
+                    // 第一行：设备 ID + 临时码/口令 + 记住口令
                     ui.horizontal_wrapped(|ui| {
                         ui.label("设备 ID");
-                        ui.add(egui::TextEdit::singleline(&mut self.device).desired_width(140.0));
+                        ui.add(egui::TextEdit::singleline(&mut self.device).desired_width(130.0));
                         // 措辞对齐现场说法：对方念给你的是**临时码**（一次性），
                         // 永久口令只是备选。写"访问口令"会让人以为必须去翻口令文件。
                         ui.label("临时码/口令");
                         ui.add(
                             egui::TextEdit::singleline(&mut self.password)
                                 .password(true)
-                                .desired_width(200.0),
+                                .desired_width(180.0),
                         );
                         ui.checkbox(&mut self.remember_pw, "记住这条口令");
+                    });
+                    // 第二行：独立一行的「系统账户 + 登录密码」，避免被挤到行尾折行或截断
+                    ui.horizontal_wrapped(|ui| {
                         ui.label("系统账户(可选)");
                         ui.add(
                             egui::TextEdit::singleline(&mut self.os_user)
-                                .hint_text("用户名：被控端用「系统账户」认证时填这里")
-                                .desired_width(150.0),
+                                .hint_text("用户名（例 mis）")
+                                .desired_width(140.0),
                         );
+                        ui.label("登录密码");
                         ui.add(
                             egui::TextEdit::singleline(&mut self.os_password)
                                 .password(true)
-                                .hint_text("该账户的登录密码")
-                                .desired_width(110.0),
+                                .hint_text("该系统账户的开机/登录密码")
+                                .desired_width(180.0),
                         );
                         if !self.os_user.trim().is_empty() && self.password.trim().is_empty() {
                             // 这一句是给现场的人看的：填了系统账户就可以不填临时码。
-                            ui.label(egui::RichText::new("只用系统账户认证（临时码可留空）").weak().small());
+                            ui.label(egui::RichText::new("仅用系统账户认证（临时码可留空）").weak().small());
                         }
                     });
                 });
