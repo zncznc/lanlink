@@ -416,6 +416,8 @@ impl LocalPanel {
         let mut cmd = Command::new(&host);
         if !relay.trim().is_empty() {
             cmd.args(["--server", relay.trim()]);
+        } else {
+            cmd.args(["--server", "none"]);
         }
         if !relay_key.trim().is_empty() {
             cmd.env("LANLINK_RELAY_KEY", relay_key.trim());

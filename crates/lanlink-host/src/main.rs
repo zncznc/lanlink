@@ -383,6 +383,18 @@ async fn main() -> Result<()> {
     };
     let encoder = args.encoder.unwrap_or(Encoder::X264);
 
+    if (cfg.server.trim().is_empty() || cfg.server.trim().eq_ignore_ascii_case("none"))
+        && cfg.device_id.is_none()
+    {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos() as u64 ^ (d.as_secs() << 16))
+            .unwrap_or(123456789);
+        let id = 100_000_000 + ((nanos ^ (std::process::id() as u64 * 2654435761)) % 900_000_000);
+        cfg.device_id = Some(id.to_string());
+        let _ = cfg.save(&cfg_path);
+    }
+
     print_credentials(&cfg, &cfg_path, false);
     info!(
         capture = %cfg.capture.describe(),
@@ -432,6 +444,15 @@ async fn main() -> Result<()> {
         }
     } else {
         info!("按 --no-listen 的要求：不开直连监听，只走中继");
+    }
+
+    if cfg.server.trim().is_empty() || cfg.server.trim().eq_ignore_ascii_case("none") {
+        info!("无中继直连模式（仅监听直连端口 21117 与局域网发现 21118）");
+        if args.once {
+            return Ok(());
+        }
+        std::future::pending::<()>().await;
+        return Ok(());
     }
 
     run_forever(state, ffmpeg, cfg, screen, encoder, args.once).await
