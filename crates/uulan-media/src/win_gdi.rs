@@ -16,7 +16,7 @@ use openh264::encoder::{
     BitRate, Encoder, EncoderConfig, FrameRate, IntraFramePeriod, Level, Profile, RateControlMode,
     SpsPpsStrategy, UsageType,
 };
-use openh264::formats::{BGRA8Source, RGB8Source, RGBSource, YUVBuffer};
+use openh264::formats::{BgraSliceU8, YUVBuffer};
 use openh264::OpenH264API;
 use tokio::sync::mpsc;
 
@@ -121,34 +121,6 @@ pub fn primary_screen_size() -> Option<(u32, u32)> {
         None
     }
 }
-
-struct BgraView<'a> {
-    data: &'a [u8],
-    dims: (usize, usize),
-}
-
-impl RGBSource for BgraView<'_> {
-    fn dimensions(&self) -> (usize, usize) {
-        self.dims
-    }
-
-    fn pixel_f32(&self, x: usize, y: usize) -> (f32, f32, f32) {
-        let i = (y * self.dims.0 + x) * 4;
-        (self.data[i + 2] as f32, self.data[i + 1] as f32, self.data[i] as f32)
-    }
-}
-
-impl RGB8Source for BgraView<'_> {
-    fn rgb8_data(&self) -> &[u8] {
-        self.data
-    }
-
-    fn dimensions_padded(&self) -> (usize, usize) {
-        self.dims
-    }
-}
-
-impl BGRA8Source for BgraView<'_> {}
 
 struct GdiCapturer {
     hdc_screen: *mut c_void,
@@ -365,7 +337,7 @@ pub fn spawn_windows_source(
                         continue;
                     }
                 };
-                yuv.read_bgra8(BgraView { data: bgra, dims: (ew as usize, eh as usize) });
+                yuv.read_bgra8(BgraSliceU8::new(bgra, (ew as usize, eh as usize)));
                 if first {
                     encoder.force_intra_frame();
                     first = false;
@@ -405,9 +377,20 @@ mod tests {
     fn openh264_encodes_2560x1440_bgra_frame() {
         let w = 2560usize;
         let h = 1440usize;
-        let bgra = vec![128u8; w * h * 4];
+        let mut bgra = vec![0u8; w * h * 4];
+        // 上半屏纯红 (BGRA: 0,0,255,255)、下半屏纯蓝 (BGRA: 255,0,0,255)，验证步长=4与通道顺序
+        for y in 0..h {
+            let (b, g, r) = if y < h / 2 { (0u8, 0u8, 255u8) } else { (255u8, 0u8, 0u8) };
+            for x in 0..w {
+                let idx = (y * w + x) * 4;
+                bgra[idx] = b;
+                bgra[idx + 1] = g;
+                bgra[idx + 2] = r;
+                bgra[idx + 3] = 255;
+            }
+        }
         let mut yuv = YUVBuffer::new(w, h);
-        yuv.read_bgra8(BgraView { data: &bgra, dims: (w, h) });
+        yuv.read_bgra8(BgraSliceU8::new(&bgra, (w, h)));
 
         let cfg = EncoderConfig::new()
             .bitrate(BitRate::from_bps(4_000_000))
@@ -424,14 +407,21 @@ mod tests {
         let raw = bs.to_vec();
         assert!(!raw.is_empty(), "2560x1440 首帧编码不能为空");
 
-        // 编码 → 解码闭环验证（纯内存，不依赖桌面会话）
+        // 编码 → 解码闭环验证：确认步长与颜色通道完全一致，不会花屏或红蓝反转
         let mut dec = openh264::decoder::Decoder::new().unwrap();
-        let mut decoded_dims = None;
+        let mut rgba = Vec::new();
         for nal in openh264::nal_units(&raw) {
             if let Ok(Some(frame)) = dec.decode(nal) {
-                decoded_dims = Some(openh264::formats::YUVSource::dimensions(&frame));
+                let (dw, dh) = openh264::formats::YUVSource::dimensions(&frame);
+                assert_eq!((dw, dh), (w, h));
+                rgba.resize(dw * dh * 4, 0);
+                frame.write_rgba8(&mut rgba);
             }
         }
-        assert_eq!(decoded_dims, Some((w, h)), "OpenH264 必须能解出刚编码的 2560x1440 帧");
+        assert_eq!(rgba.len(), w * h * 4, "OpenH264 必须解出完整帧");
+        let top = ((h / 4) * w + w / 2) * 4;
+        let bot = ((h * 3 / 4) * w + w / 2) * 4;
+        assert!(rgba[top] > 200 && rgba[top + 2] < 50, "上半屏应为红色，实际 RGBA={:?}", &rgba[top..top + 4]);
+        assert!(rgba[bot + 2] > 200 && rgba[bot] < 50, "下半屏应为蓝色，实际 RGBA={:?}", &rgba[bot..bot + 4]);
     }
 }
