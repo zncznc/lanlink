@@ -697,6 +697,7 @@ pub async fn run_with_sink(
             return SessionOutcome::Unauthenticated(peer);
         }
     }
+    let _keep_awake = SessionKeepAwake::start(params.capture.display());
     let video = SecConn::new(video, &keys.channel(Channel::Video), Role::Host, Channel::Video);
     let bulk = SecConn::new(bulk, &keys.channel(Channel::Bulk), Role::Host, Channel::Bulk);
     // 音频（M7）：通道一直开着，但**只有控制端发过 AudioStart / MicStart 之后才会有字节**。
@@ -1238,6 +1239,79 @@ where
     }
     }
 }
+
+/// 会话级防息屏/防锁屏守护：远程连接建立后保持被控端屏幕常亮与桌面解锁，
+/// 实时展现主控端操作；会话结束 Drop 时自动恢复系统原有电源策略。
+struct SessionKeepAwake {
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl SessionKeepAwake {
+    fn start(display: Option<String>) -> Self {
+        let task = tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(25));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                keep_awake_pulse(display.as_deref());
+            }
+        });
+        Self { task: Some(task) }
+    }
+}
+
+impl Drop for SessionKeepAwake {
+    fn drop(&mut self) {
+        if let Some(t) = self.task.take() {
+            t.abort();
+        }
+        keep_awake_restore();
+    }
+}
+
+#[cfg(windows)]
+fn keep_awake_pulse(_display: Option<&str>) {
+    // ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED
+    const FLAGS: u32 = 0x8000_0000 | 0x0000_0001 | 0x0000_0002;
+    extern "system" {
+        fn SetThreadExecutionState(es_flags: u32) -> u32;
+    }
+    unsafe {
+        SetThreadExecutionState(FLAGS);
+    }
+}
+
+#[cfg(windows)]
+fn keep_awake_restore() {
+    const ES_CONTINUOUS: u32 = 0x8000_0000;
+    extern "system" {
+        fn SetThreadExecutionState(es_flags: u32) -> u32;
+    }
+    unsafe {
+        SetThreadExecutionState(ES_CONTINUOUS);
+    }
+}
+
+#[cfg(unix)]
+fn keep_awake_pulse(display: Option<&str>) {
+    for (prog, args) in [("xset", &["s", "reset"][..]), ("xdg-screensaver", &["reset"][..])] {
+        let mut cmd = std::process::Command::new(prog);
+        cmd.args(args);
+        if let Some(d) = display {
+            cmd.env("DISPLAY", d);
+        }
+        let _ = cmd.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+    }
+}
+
+#[cfg(unix)]
+fn keep_awake_restore() {}
+
+#[cfg(not(any(windows, unix)))]
+fn keep_awake_pulse(_display: Option<&str>) {}
+
+#[cfg(not(any(windows, unix)))]
+fn keep_awake_restore() {}
 
 /// OS 认证模式是否真正启用。
 ///
