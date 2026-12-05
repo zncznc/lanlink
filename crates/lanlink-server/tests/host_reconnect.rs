@@ -155,8 +155,8 @@ async fn illegal_device_id_is_still_replaced_and_proto_mismatch_still_refused() 
     let addr = spawn_server().await.unwrap();
     let (_a, _id) = register_with(&addr, None, Some(TOKEN_A)).await.unwrap();
 
-    let (_ctl, id) = register_with(&addr, Some("012345678".into()), Some(TOKEN_A)).await.unwrap();
-    assert_ne!(id, "012345678");
+    let (_ctl, id) = register_with(&addr, Some("bad id!".into()), Some(TOKEN_A)).await.unwrap();
+    assert_ne!(id, "bad id!");
     assert!(id.bytes().all(|b| b.is_ascii_digit()));
 
     let mut bad = TcpStream::connect(&addr).await.unwrap();

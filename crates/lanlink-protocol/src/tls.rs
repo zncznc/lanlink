@@ -358,4 +358,52 @@ mod tests {
         assert!(is_http_probe_prefix(b"POST"));
         assert!(!is_http_probe_prefix(&[0, 0, 0, 42]));
     }
+
+    #[tokio::test]
+    async fn local_tls_roundtrip_works() {
+        // 用本机自签 PEM 测环回 TLS 1.3 加密解密
+        let dir = std::env::temp_dir().join("lanlink_tls_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let crt = dir.join("c.crt");
+        let key = dir.join("c.key");
+        let status = std::process::Command::new("openssl")
+            .args([
+                "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+                "-nodes", "-days", "1", "-subj", "/CN=localhost",
+                "-addext", "subjectAltName=IP:127.0.0.1",
+                "-keyout", key.to_str().unwrap(),
+                "-out", crt.to_str().unwrap(),
+            ])
+            .status();
+        if !matches!(status, Ok(s) if s.success()) {
+            return;
+        }
+        let acc = load_tls_acceptor(&crt, &key).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let crt_bytes = std::fs::read(&crt).unwrap();
+        let mut rd = std::io::BufReader::new(crt_bytes.as_slice());
+        let der = rustls_pemfile::certs(&mut rd).next().unwrap().unwrap();
+        let fp = hex::encode(Sha256::digest(der.as_ref()));
+
+        let srv = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut tls = NetStream::TlsServer(Box::new(acc.accept(tcp).await.unwrap()));
+            let mut buf = [0u8; 4];
+            tls.read_exact(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"PING");
+            tls.write_all(b"PONG").await.unwrap();
+            tls.flush().await.unwrap();
+            let _ = tls.shutdown().await;
+        });
+
+        let target = format!("tls://{addr}#fp={fp}");
+        let (mut cli, _) = dial_relay(&target, Duration::from_secs(5)).await.unwrap();
+        cli.write_all(b"PING").await.unwrap();
+        cli.flush().await.unwrap();
+        let mut got = [0u8; 4];
+        cli.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"PONG");
+        srv.await.unwrap();
+    }
 }

@@ -109,7 +109,7 @@ async fn host_with_its_reg_token_reclaims_a_live_id() -> Result<()> {
 async fn invalid_device_id_comes_back_fresh() -> Result<()> {
     let addr = spawn_server().await?;
     let mut c = RvConn::connect(&addr).await?;
-    let (id, fresh) = c.host_register(Some("012345678".into()), "x".into(), None).await?;
+    let (id, fresh) = c.host_register(Some("bad id!".into()), "x".into(), None).await?;
     assert!(fresh, "非法 ID 必须被换掉");
     assert!(!id.starts_with('0'));
     Ok(())
@@ -130,7 +130,7 @@ async fn connect_to_offline_device_surfaces_the_server_error() -> Result<()> {
 async fn malformed_device_id_is_reported_as_bad_device_id() -> Result<()> {
     let addr = spawn_server().await?;
     let mut c = RvConn::connect(&addr).await?;
-    match c.client_connect("abc", "控制端").await {
+    match c.client_connect("a!", "控制端").await {
         Err(RvError::Server { code, .. }) => assert_eq!(code, ErrCode::BadDeviceId),
         other => bail!("期望 BadDeviceId，得到 {other:?}"),
     }

@@ -683,6 +683,7 @@ impl Server {
             &json_bytes(&ToEndpoint::DeviceList { devices }),
         )
         .await?;
+        let _ = tokio::io::AsyncWriteExt::shutdown(&mut stream).await;
         Ok(())
     }
 
@@ -707,6 +708,7 @@ impl Server {
             &json_bytes(&ToEndpoint::QueryResult { device_id: device_id.to_string(), online, name }),
         )
         .await?;
+        let _ = tokio::io::AsyncWriteExt::shutdown(&mut stream).await;
         Ok(())
     }
 

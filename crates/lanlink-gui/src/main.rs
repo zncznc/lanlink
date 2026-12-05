@@ -141,6 +141,49 @@ struct GuiConfig {
     /// 最近/常用连接记录（含内网地址，支持自动局域网直连）。
     #[serde(default)]
     saved_peers: Vec<lan_probe::SavedPeer>,
+    /// 主题：0=跟随系统, 1=明亮, 2=黑暗。
+    #[serde(default)]
+    theme_mode: u8,
+    /// 启用硬件编解码（常规）。
+    #[serde(default = "default_true")]
+    hw_codec: bool,
+    /// 音频输入模式：0=系统音频, 1=麦克风, 2=静音。
+    #[serde(default)]
+    audio_input_mode: u8,
+    /// 权限预设：0=完全访问, 1=仅查看, 2=自定义。
+    #[serde(default)]
+    perm_preset: u8,
+    #[serde(default = "default_true")]
+    perm_input: bool,
+    #[serde(default = "default_true")]
+    perm_clip: bool,
+    #[serde(default = "default_true")]
+    perm_files: bool,
+    #[serde(default = "default_true")]
+    perm_audio: bool,
+    #[serde(default = "default_true")]
+    perm_term: bool,
+    /// 允许局域网自动发现与免中转直连。
+    #[serde(default = "default_true")]
+    allow_lan_discovery: bool,
+    /// 显示远程右下角透明质量监测 HUD。
+    #[serde(default = "default_true")]
+    show_hud: bool,
+    /// 自适应码率。
+    #[serde(default = "default_true")]
+    adaptive_bitrate: bool,
+    /// 真彩模式（4:4:4）。
+    #[serde(default)]
+    true_color_444: bool,
+    /// 鼠标滚轮反向。
+    #[serde(default)]
+    reverse_scroll: bool,
+    /// 交换鼠标左右键。
+    #[serde(default)]
+    swap_mouse: bool,
+    /// 会话结束后锁定远程电脑。
+    #[serde(default)]
+    lock_on_end: bool,
 }
 
 impl Default for GuiConfig {
@@ -155,6 +198,22 @@ impl Default for GuiConfig {
             background_resident: true,
             relay_nodes: Vec::new(),
             saved_peers: Vec::new(),
+            theme_mode: 0,
+            hw_codec: true,
+            audio_input_mode: 0,
+            perm_preset: 0,
+            perm_input: true,
+            perm_clip: true,
+            perm_files: true,
+            perm_audio: true,
+            perm_term: true,
+            allow_lan_discovery: true,
+            show_hud: true,
+            adaptive_bitrate: true,
+            true_color_444: false,
+            reverse_scroll: false,
+            swap_mouse: false,
+            lock_on_end: false,
         }
     }
 }
@@ -226,6 +285,25 @@ pub struct App {
     new_node_name: String,
     new_node_addr: String,
     new_node_key: String,
+    settings_cat: usize,
+    editing_id: bool,
+    custom_id_input: String,
+    theme_mode: u8,
+    hw_codec: bool,
+    audio_input_mode: u8,
+    perm_preset: u8,
+    perm_input: bool,
+    perm_clip: bool,
+    perm_files: bool,
+    perm_audio: bool,
+    perm_term: bool,
+    allow_lan_discovery: bool,
+    show_hud: bool,
+    adaptive_bitrate: bool,
+    true_color_444: bool,
+    reverse_scroll: bool,
+    swap_mouse: bool,
+    lock_on_end: bool,
 }
 
 impl App {
@@ -286,6 +364,25 @@ impl App {
             new_node_name: String::new(),
             new_node_addr: String::new(),
             new_node_key: String::new(),
+            settings_cat: 0,
+            editing_id: false,
+            custom_id_input: String::new(),
+            theme_mode: cfg.theme_mode,
+            hw_codec: cfg.hw_codec,
+            audio_input_mode: cfg.audio_input_mode,
+            perm_preset: cfg.perm_preset,
+            perm_input: cfg.perm_input,
+            perm_clip: cfg.perm_clip,
+            perm_files: cfg.perm_files,
+            perm_audio: cfg.perm_audio,
+            perm_term: cfg.perm_term,
+            allow_lan_discovery: cfg.allow_lan_discovery,
+            show_hud: cfg.show_hud,
+            adaptive_bitrate: cfg.adaptive_bitrate,
+            true_color_444: cfg.true_color_444,
+            reverse_scroll: cfg.reverse_scroll,
+            swap_mouse: cfg.swap_mouse,
+            lock_on_end: cfg.lock_on_end,
         }
     }
 
@@ -342,6 +439,22 @@ impl App {
             background_resident: self.background_resident,
             relay_nodes: self.relay_nodes.clone(),
             saved_peers: self.saved_peers.clone(),
+            theme_mode: self.theme_mode,
+            hw_codec: self.hw_codec,
+            audio_input_mode: self.audio_input_mode,
+            perm_preset: self.perm_preset,
+            perm_input: self.perm_input,
+            perm_clip: self.perm_clip,
+            perm_files: self.perm_files,
+            perm_audio: self.perm_audio,
+            perm_term: self.perm_term,
+            allow_lan_discovery: self.allow_lan_discovery,
+            show_hud: self.show_hud,
+            adaptive_bitrate: self.adaptive_bitrate,
+            true_color_444: self.true_color_444,
+            reverse_scroll: self.reverse_scroll,
+            swap_mouse: self.swap_mouse,
+            lock_on_end: self.lock_on_end,
         };
         let _ = std::fs::create_dir_all(Self::cfg_dir());
         let _ = std::fs::write(&self.cfg_path, serde_json::to_string_pretty(&cfg).unwrap_or_default());
@@ -590,7 +703,7 @@ impl App {
         };
         let saved_direct = self.direct.clone();
         let mut auto_lan_msg: Option<String> = None;
-        if self.direct.trim().is_empty() && !self.device.trim().is_empty() {
+        if self.direct.trim().is_empty() && !self.device.trim().is_empty() && self.allow_lan_discovery {
             if let lan_probe::RouteDecision::LanDirect(lan) = lan_probe::choose_connection_route(
                 "",
                 &self.device,
@@ -1170,103 +1283,179 @@ impl eframe::App for App {
             }
         }
 
+        if self.theme_mode == 1 {
+            root.ctx().set_visuals(egui::Visuals::light());
+        } else if self.theme_mode == 2 {
+            root.ctx().set_visuals(egui::Visuals::dark());
+        }
         egui::CentralPanel::default().show(root, |ui| {
-            // 整页可滚动：内容（很长的失败提示 + 全部表单）在 720x520 的默认窗口里
-            // 会超过可视高度 —— 真机实测「开始远程控制」会被切在窗口外，点不到。
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                // 两页：这台机器去连别人 / 别人来连这台机器。UU 也是这么分的。
-                ui.horizontal(|ui| {
-                    // 切页签**不清 alert**：刷新失败的红字是在这一页发起的，切过去看就该还在
-                    // （真机踩过：清了以后状态栏那句「原因见上面那行红字」指向一行不存在的字）。
-                    // 提示由「我知道了」显式关掉。
-                    if ui.selectable_label(self.tab == 0, "🖥 远程控制").clicked() {
-                        self.tab = 0;
-                    }
-                    if ui.selectable_label(self.tab == 1, "📡 本机（被控端）信息").clicked() {
-                        self.tab = 1;
-                        self.local.reload();
-                    }
-                    ui.separator();
-                    if ui.checkbox(&mut self.autostart, "⚙ 开机自启").changed() {
-                        match autostart::set_autostart(self.autostart) {
-                            Ok(msg) => self.status = msg,
-                            Err(e) => {
-                                self.autostart = autostart::is_autostart_enabled();
-                                self.alert = e;
-                            }
-                        }
-                    }
-                    if ui.checkbox(&mut self.background_resident, "🖴 后台常驻").changed() {
-                        self.save_cfg();
-                    }
-                    if ui.button("⏻ 彻底退出").clicked() {
+            ui.horizontal(|ui| {
+                if ui.selectable_label(self.tab == 0, "🏠 主页").clicked() {
+                    self.tab = 0;
+                }
+                if ui.selectable_label(self.tab == 1, "⚙ 设置").clicked() {
+                    self.tab = 1;
+                    self.local.reload();
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("⏻ 退出").clicked() {
                         self.quit_requested = true;
                         ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                     }
+                    let node_name = self
+                        .relay_nodes
+                        .iter()
+                        .find(|n| relay_probe::relay_host_only(&n.addr) == relay_probe::relay_host_only(&self.relay))
+                        .map(|n| {
+                            let ms = self
+                                .probe_results
+                                .iter()
+                                .find(|r| r.node.addr == n.addr)
+                                .and_then(|r| r.rtt_ms)
+                                .map(|m| format!(" {m}ms"))
+                                .unwrap_or_default();
+                            format!("● {}{}", n.name, ms)
+                        })
+                        .unwrap_or_else(|| "● 局域网/直连".to_string());
+                    ui.colored_label(egui::Color32::from_rgb(46, 170, 100), node_name);
                 });
-                ui.separator();
-                // 失败提示**两页都渲染**：刷新是在这一页按的，结果不该因为切了页就不见。
-                if !self.alert.is_empty() {
-                    // 提示可能很长（带日志尾部的退出码说明，真机实测 6~8 行）：**给它自己的、
-                    // 封顶高度的滚动区**。否则 720x520 的窗口里「开始远程控制」会被顶到窗口外，
-                    // 用户连再试一次都点不到 —— 真机上就是一行 panic 尾巴把按钮挤出可视区的。
-                    egui::ScrollArea::vertical()
-                        .id_salt("alert-scroll")
-                        .max_height(110.0)
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            ui.colored_label(egui::Color32::from_rgb(200, 40, 40), &self.alert);
-                        });
-                    // 「我知道了」留在滚动区外面：关掉提示的办法不能被提示自己挤走。
-                    if ui.button("我知道了").clicked() {
-                        self.alert.clear();
-                    }
-                    ui.separator();
+            });
+            ui.separator();
+
+            if !self.alert.is_empty() {
+                egui::ScrollArea::vertical()
+                    .id_salt("alert-scroll")
+                    .max_height(96.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.colored_label(egui::Color32::from_rgb(200, 40, 40), &self.alert);
+                    });
+                if ui.button("我知道了").clicked() {
+                    self.alert.clear();
                 }
-                if self.tab == 1 {
-                    // eframe 默认只在有输入时重绘，所以必须显式约醒，否则这一屏永远停在旧值。
-                    // 用 repaint_after 而不是 repaint：后者等于连续重绘，空转把 CPU 拉满。
-                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(600));
-                    if std::time::Instant::now() >= self.local_next {
-                        self.local.reload();
-                        self.local_next = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                ui.separator();
+            }
+
+            if self.tab == 1 {
+                self.render_settings(ui);
+                return;
+            }
+            self.render_home(ui);
+        });
+    }
+}
+
+impl App {
+    fn render_home(&mut self, ui: &mut egui::Ui) {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(900));
+        if std::time::Instant::now() >= self.local_next {
+            self.local.reload();
+            self.local_next = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        }
+
+        ui.columns(2, |cols| {
+            // 左栏：你的桌面（大号本机 ID + 一次性密码 + 服务开关）
+            let left = &mut cols[0];
+            left.set_max_width(250.0);
+            left.group(|ui| {
+                ui.heading("你的桌面");
+                ui.label(egui::RichText::new("对方可通过下面的 ID 和密码访问本机。").weak().small());
+                ui.add_space(6.0);
+
+                let (cur_id, cur_temp, host_online) = {
+                    let online = self.local.host_state().1;
+                    let info = self.local.info.as_ref();
+                    (
+                        info.map(|i| i.id.clone()).unwrap_or_else(|| "-".into()),
+                        info.map(|i| i.temp.clone()).unwrap_or_else(|| "-".into()),
+                        online,
+                    )
+                };
+
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("本机 ID").weak().small());
+                    if ui.small_button(if self.editing_id { "取消" } else { "✎ 改ID" }).clicked() {
+                        self.editing_id = !self.editing_id;
+                        self.custom_id_input = if cur_id == "-" { String::new() } else { cur_id.clone() };
                     }
-                    if !self.local.info.as_ref().map(|i| i.temp.clone()).unwrap_or_default().is_empty() {
-                        ui.label(egui::RichText::new(
-                            "↑ 这一屏每两秒自动重读配置；临时码用一次即失效，念出去的那张用完就作废。",
-                        )
-                        .weak()
-                        .small());
-                    }
-                    // 先 clone 再传：&self.relay 与 self.local.ui(..) 会同时借 self，直接传过不了借用检查。
-                    let relay = self.relay.clone();
-                    let relay_key = self.effective_relay_key();
-                    self.local.ui(ui, &relay, &relay_key);
-                    return;
+                });
+                if self.editing_id {
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.custom_id_input)
+                                .desired_width(130.0)
+                                .hint_text("3~32位英文/数字"),
+                        );
+                        if ui.button("保存").clicked() {
+                            let relay = self.relay.clone();
+                            let key = self.effective_relay_key();
+                            match self.local.set_custom_device_id(&self.custom_id_input, &relay, &key) {
+                                Ok(msg) => {
+                                    self.editing_id = false;
+                                    self.status = msg;
+                                }
+                                Err(e) => self.alert = e,
+                            }
+                        }
+                    });
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(&cur_id).strong().size(22.0));
+                        if cur_id != "-" && ui.small_button("复制").clicked() {
+                            ui.ctx().copy_text(cur_id.clone());
+                            self.status = format!("已复制本机 ID：{cur_id}");
+                        }
+                    });
                 }
 
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new("一次性密码").weak().small());
+                ui.horizontal(|ui| {
+                    let shown_pw = if self.local.reveal { cur_temp.clone() } else { cur_temp.clone() };
+                    ui.label(egui::RichText::new(&shown_pw).strong().size(18.0));
+                    if cur_temp != "-" && ui.small_button("复制").clicked() {
+                        ui.ctx().copy_text(cur_temp);
+                        self.status = "已复制一次性密码".to_string();
+                    }
+                });
+
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let color = if host_online {
+                        egui::Color32::from_rgb(50, 185, 110)
+                    } else {
+                        egui::Color32::GRAY
+                    };
+                    ui.colored_label(color, if host_online { "● 本机在线" } else { "○ 本机未启动" });
+                    if host_online {
+                        if ui.small_button("停止").clicked() {
+                            self.local.stop_host();
+                        }
+                    } else if ui.small_button("开启被控").clicked() {
+                        let relay = self.relay.clone();
+                        let key = self.effective_relay_key();
+                        self.local.start_host(&relay, &key);
+                    }
+                });
+            });
+
+            // 右栏：控制远程桌面（极简大输入 + 蓝色连接 + 会话卡片）
+            let right = &mut cols[1];
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(right, |ui| {
                 if self.child.is_some() && !self.child_term {
                     ui.group(|ui| {
                         ui.horizontal_wrapped(|ui| {
                             ui.strong("⚡ 远程进行中 · 热切换控制");
-                            ui.separator();
-                            ui.label("分辨率：");
-                            for (label, s) in [("原画100%", "1.0"), ("高清75%", "0.75"), ("流畅50%", "0.5")] {
+                            for (label, s) in [("原画", "1.0"), ("高清75%", "0.75"), ("流畅50%", "0.5")] {
                                 if ui.button(label).clicked() {
-                                    let payload = format!(r#"{{"scale":{s}}}"#);
-                                    let _ = std::fs::write(Self::cfg_dir().join("live-video.json"), payload);
+                                    let _ = std::fs::write(Self::cfg_dir().join("live-video.json"), format!(r#"{{"scale":{s}}}"#));
                                     self.scale = s.to_string();
                                     self.status = format!("已热切换分辨率比例为 {label}");
                                 }
                             }
-                            ui.separator();
-                            ui.label("帧率：");
                             for f in [15u32, 24, 30, 60] {
                                 if ui.button(format!("{f}fps")).clicked() {
-                                    let payload = format!(r#"{{"fps":{f}}}"#);
-                                    let _ = std::fs::write(Self::cfg_dir().join("live-video.json"), payload);
+                                    let _ = std::fs::write(Self::cfg_dir().join("live-video.json"), format!(r#"{{"fps":{f}}}"#));
                                     self.fps = f.to_string();
                                     self.status = format!("已热切换目标帧率为 {f} fps");
                                 }
@@ -1275,291 +1464,357 @@ impl eframe::App for App {
                         if !self.relay_nodes.is_empty() {
                             let mut switch_to: Option<relay_probe::RelayNode> = None;
                             ui.horizontal_wrapped(|ui| {
-                                ui.label("热切中转：");
+                                ui.label("切换线路：");
                                 for node in &self.relay_nodes {
                                     let cur = relay_probe::normalize_relay_addr(&self.relay) == node.addr;
-                                    if ui.selectable_label(cur, format!("⇄ {}", node.name)).clicked() && !cur {
+                                    if ui.selectable_label(cur, &node.name).clicked() && !cur {
                                         switch_to = Some(node.clone());
                                     }
                                 }
-                                if ui.button("■ 断开远程").clicked() {
+                                if ui.button("■ 断开").clicked() {
                                     if let Some((mut ch, _, _)) = self.child.take() {
                                         let _ = ch.kill();
                                     }
-                                    self.status = "已主动断开当前远程会话。".to_string();
+                                    self.status = "已主动断开远程会话。".to_string();
                                 }
                             });
                             if let Some(node) = switch_to {
                                 if let Some((mut ch, _, _)) = self.child.take() {
                                     let _ = ch.kill();
                                 }
-                                apply_relay_preset(
-                                    &mut self.relay,
-                                    &mut self.relay_key,
-                                    &mut self.direct,
-                                    &node.addr,
-                                    &node.key,
-                                );
+                                apply_relay_preset(&mut self.relay, &mut self.relay_key, &mut self.direct, &node.addr, &node.key);
                                 self.save_cfg();
                                 self.launch(Mode::Desktop);
-                                self.status = format!("已切换中继节点至 {} 并重连…", node.name);
                             }
                         }
                     });
-                    ui.add_space(4.0);
+                    ui.add_space(6.0);
                 }
 
                 ui.group(|ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        let active_builtin_name = builtin_relay_nodes()
-                            .into_iter()
-                            .find(|n| relay_probe::relay_host_only(&n.addr) == relay_probe::relay_host_only(&self.relay))
-                            .map(|n| n.name);
-                        if let Some(name) = active_builtin_name {
-                            ui.label(format!("中继线路：🔒 已加密（{name}）"));
-                        } else {
-                            ui.label("中继地址");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.relay)
-                                    .desired_width(240.0)
-                                    .hint_text("例 relay.example.com:8443（留空=仅直连）"),
-                            );
-                        }
-                        // 刷新在后台线程里跑：这里只负责「按下」和「显示在跑」。
-                        let busy = self.refresh.is_some();
-                        let label = if busy { "刷新中…" } else { "🔄 刷新设备" };
-                        if ui.add_enabled(!busy, egui::Button::new(label)).clicked() {
-                            self.start_refresh();
-                        }
-                    });
-                    if !self.relay_nodes.is_empty() || self.show_add_node {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label("中继节点：");
-                            let nodes = self.relay_nodes.clone();
-                            for node in nodes {
-                                let rtt_tag = self
-                                    .probe_results
-                                    .iter()
-                                    .find(|r| r.node.addr == node.addr)
-                                    .map(|r| match r.rtt_ms {
-                                        Some(ms) => format!(" ({ms}ms)"),
-                                        None => " (超时)".to_string(),
-                                    })
-                                    .unwrap_or_default();
-                                let is_active = relay_probe::normalize_relay_addr(&self.relay) == node.addr
-                                    && self.direct.trim().is_empty();
-                                if ui
-                                    .selectable_label(is_active, format!("{}{}", node.name, rtt_tag))
-                                    .clicked()
-                                {
-                                    apply_relay_preset(
-                                        &mut self.relay,
-                                        &mut self.relay_key,
-                                        &mut self.direct,
-                                        &node.addr,
-                                        &node.key,
-                                    );
-                                    self.save_cfg();
-                                    if self.refresh.is_none() {
-                                        self.start_refresh();
-                                    }
-                                }
-                            }
-                            let probing = self.probe_rx.is_some();
-                            if ui
-                                .add_enabled(!probing, egui::Button::new(if probing { "测速中…" } else { "测速优选" }))
-                                .clicked()
-                            {
-                                self.probe_rx = Some(relay_probe::spawn_probe(self.relay_nodes.clone()));
-                            }
-                            if ui.button(if self.show_add_node { "收起添加" } else { "+ 添加中继" }).clicked() {
-                                self.show_add_node = !self.show_add_node;
-                            }
-                            if ui.button("清空（仅内网直连）").clicked() {
-                                self.relay.clear();
-                                self.relay_key.clear();
-                                self.devices.clear();
-                                self.save_cfg();
-                                self.status = "已清空默认中继，可填写「直连地址」直连。".to_string();
-                            }
-                        });
-                        if self.show_add_node {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label("名称");
-                                ui.add(egui::TextEdit::singleline(&mut self.new_node_name).desired_width(90.0).hint_text("如 区域节点"));
-                                ui.label("地址");
-                                ui.add(egui::TextEdit::singleline(&mut self.new_node_addr).desired_width(150.0).hint_text("域名或地址:端口"));
-                                ui.label("密钥");
-                                ui.add(egui::TextEdit::singleline(&mut self.new_node_key).password(true).desired_width(110.0));
-                                if ui.button("保存并测速").clicked() {
-                                    let addr = relay_probe::normalize_relay_addr(&self.new_node_addr);
-                                    if !addr.is_empty() {
-                                        let node = relay_probe::RelayNode {
-                                            name: self.new_node_name.trim().to_string(),
-                                            addr,
-                                            key: self.new_node_key.trim().to_string(),
-                                        };
-                                        self.relay_nodes = relay_probe::merge_relay_nodes(self.relay_nodes.clone(), &[node]);
-                                        self.new_node_name.clear();
-                                        self.new_node_addr.clear();
-                                        self.new_node_key.clear();
-                                        self.show_add_node = false;
-                                        self.save_cfg();
-                                        self.probe_rx = Some(relay_probe::spawn_probe(self.relay_nodes.clone()));
-                                    }
-                                }
-                            });
-                        }
-                    } else if ui.button("+ 添加中继节点").clicked() {
-                        self.show_add_node = true;
-                    }
-                    // 直连：填了就绕开中继。放这一行而不是新开一页，是因为它只是"换地址写法"，
-                    // 下面的选项、口令、按钮全部照用。
+                    ui.heading("控制远程桌面");
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.device)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("输入对方 ID（数字或英文）")
+                            .font(egui::TextStyle::Heading),
+                    );
+                    ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        ui.label("直连地址");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.direct)
-                                .hint_text("留空 = 经中继；例 192.168.1.20:21117")
-                                .desired_width(240.0),
-                        );
-                        if !self.direct.trim().is_empty() {
-                            ui.label(egui::RichText::new("不经中继，被控端需开着监听（默认 21117）").weak().small());
-                        }
-                    });
-                    // 第一行：设备 ID + 临时码/口令 + 记住口令
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label("设备 ID");
-                        ui.add(egui::TextEdit::singleline(&mut self.device).desired_width(130.0));
-                        // 措辞对齐现场说法：对方念给你的是**临时码**（一次性），
-                        // 永久口令只是备选。写"访问口令"会让人以为必须去翻口令文件。
-                        ui.label("临时码/口令");
                         ui.add(
                             egui::TextEdit::singleline(&mut self.password)
                                 .password(true)
-                                .desired_width(180.0),
+                                .desired_width(190.0)
+                                .hint_text("访问口令 / 一次性密码"),
                         );
-                        ui.checkbox(&mut self.remember_pw, "记住这条口令");
-                    });
-                    // 第二行：独立一行的「系统账户 + 登录密码」，避免被挤到行尾折行或截断
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label("系统账户(可选)");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.os_user)
-                                .hint_text("用户名（例 mis）")
-                                .desired_width(140.0),
-                        );
-                        ui.label("登录密码");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.os_password)
-                                .password(true)
-                                .hint_text("该系统账户的开机/登录密码")
-                                .desired_width(180.0),
-                        );
-                        if !self.os_user.trim().is_empty() && self.password.trim().is_empty() {
-                            // 这一句是给现场的人看的：填了系统账户就可以不填临时码。
-                            ui.label(egui::RichText::new("仅用系统账户认证（临时码可留空）").weak().small());
+                        ui.checkbox(&mut self.remember_pw, "记住");
+                        let btn = egui::Button::new(egui::RichText::new("连接").color(egui::Color32::WHITE).strong())
+                            .fill(egui::Color32::from_rgb(26, 115, 232));
+                        if ui.add_sized([88.0, 28.0], btn).clicked() {
+                            self.launch(Mode::Desktop);
+                        }
+                        if ui.button("终端").clicked() {
+                            self.launch(Mode::Term);
                         }
                     });
-                });
-
-                if !self.saved_peers.is_empty() {
-                    ui.add_space(6.0);
-                    ui.group(|ui| {
-                        ui.label("📜 最近连接记录（点击填入；局域网可达时自动免中转直连）");
-                        let peers_snap = self.saved_peers.clone();
-                        for p in peers_snap {
-                            let label = if p.name.is_empty() {
-                                if p.lan_addr.is_empty() {
-                                    p.device_id.clone()
-                                } else {
-                                    format!("{} (内网 {})", p.device_id, p.lan_addr)
-                                }
-                            } else if p.lan_addr.is_empty() {
-                                format!("{} ({})", p.name, p.device_id)
-                            } else {
-                                format!("{} ({} · 内网 {})", p.name, p.device_id, p.lan_addr)
-                            };
-                            if ui.selectable_label(self.device.trim() == p.device_id, label).clicked() {
-                                if !p.device_id.is_empty() {
-                                    self.device = p.device_id;
-                                }
-                                if !p.os_user.is_empty() {
-                                    self.os_user = p.os_user;
-                                }
-                                self.direct.clear();
-                                self.status = "已载入连接记录（启动时将自动判断局域网直连或走中继）。".to_string();
-                            }
-                        }
-                    });
-                }
-
-                ui.add_space(6.0);
-                ui.group(|ui| {
-                    ui.label("找到的设备（点一行就填进上面）");
-                    if self.devices.is_empty() {
-                        ui.label("（还没有 —— 点「刷新设备」）");
-                    }
-                    let mut picked: Option<String> = None;
-                    for d in &self.devices {
-                        ui.horizontal(|ui| {
-                            let dot = if d.online { "●" } else { "○" };
-                            let color = if d.online { egui::Color32::from_rgb(60, 200, 120) } else { egui::Color32::GRAY };
-                            ui.colored_label(color, dot);
-                            if ui.selectable_label(false, format!("{}  {}{}", d.id, d.name, if d.last { "  ← 上次" } else { "" })).clicked() {
-                                picked = Some(d.id.clone());
-                            }
+                    ui.collapsing("高级：系统账户认证 / 直连地址", |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("系统账户");
+                            ui.add(egui::TextEdit::singleline(&mut self.os_user).desired_width(110.0).hint_text("用户名"));
+                            ui.label("登录密码");
+                            ui.add(egui::TextEdit::singleline(&mut self.os_password).password(true).desired_width(130.0));
                         });
-                    }
-                    if let Some(id) = picked {
-                        self.device = id;
-                        self.save_cfg();
-                    }
-                });
-
-                ui.add_space(6.0);
-                ui.group(|ui| {
-                    ui.label("会话选项");
-                    ui.horizontal_wrapped(|ui| {
-                        ui.checkbox(&mut self.clipboard, "同步剪贴板");
-                        ui.checkbox(&mut self.audio, "听对面的声音");
-                        ui.checkbox(&mut self.mic, "把本机麦克风送过去");
-                        ui.checkbox(&mut self.capture, "捕获指针（F8 开关）");
+                        ui.horizontal(|ui| {
+                            ui.label("手动直连");
+                            ui.add(egui::TextEdit::singleline(&mut self.direct).desired_width(190.0).hint_text("留空=自动判断局域网/中继"));
+                        });
                     });
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label("画质");
-                        ui.radio_value(&mut self.quality, 0, "默认");
-                        ui.radio_value(&mut self.quality, 1, "流畅优先");
-                        ui.radio_value(&mut self.quality, 2, "清晰优先");
-                        ui.separator();
-                        ui.label("帧率");
-                        ui.add(egui::TextEdit::singleline(&mut self.fps).desired_width(50.0));
-                        ui.label("缩放");
-                        ui.add(egui::TextEdit::singleline(&mut self.scale).desired_width(60.0));
-                    });
-                });
-
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    let b1 = ui.add_sized([190.0, 40.0], egui::Button::new(egui::RichText::new("开始远程控制").strong().size(16.0)));
-                    if b1.clicked() {
-                        self.launch(Mode::Desktop);
-                    }
-                    let b2 = ui.add_sized([150.0, 40.0], egui::Button::new("开一个远端终端"));
-                    if b2.clicked() {
-                        self.launch(Mode::Term);
-                    }
                 });
 
                 ui.add_space(8.0);
-                if !self.log.is_empty() {
-                    ui.collapsing("最近的动作", |ui| {
-                        for l in self.log.iter().rev().take(12) {
-                            ui.label(egui::RichText::new(l.clone()).small());
+                ui.horizontal(|ui| {
+                    ui.strong("最近会话与在线设备");
+                    let busy = self.refresh.is_some();
+                    if ui.add_enabled(!busy, egui::Button::new(if busy { "刷新中…" } else { "🔄 刷新设备" })).clicked() {
+                        self.start_refresh();
+                    }
+                });
+                ui.add_space(4.0);
+
+                if !self.saved_peers.is_empty() {
+                    ui.group(|ui| {
+                        let peers_snap = self.saved_peers.clone();
+                        ui.horizontal_wrapped(|ui| {
+                            for p in peers_snap {
+                                let label = if p.name.is_empty() {
+                                    p.device_id.clone()
+                                } else {
+                                    format!("{} ({})", p.name, p.device_id)
+                                };
+                                if ui.selectable_label(self.device.trim() == p.device_id, label).clicked() {
+                                    self.device = p.device_id;
+                                    if !p.os_user.is_empty() {
+                                        self.os_user = p.os_user;
+                                    }
+                                    self.direct.clear();
+                                }
+                            }
+                        });
+                    });
+                }
+
+                if !self.devices.is_empty() {
+                    ui.add_space(4.0);
+                    ui.group(|ui| {
+                        let mut picked: Option<String> = None;
+                        for d in &self.devices {
+                            ui.horizontal(|ui| {
+                                let dot = if d.online { "●" } else { "○" };
+                                let color = if d.online { egui::Color32::from_rgb(50, 185, 110) } else { egui::Color32::GRAY };
+                                ui.colored_label(color, dot);
+                                if ui.selectable_label(self.device.trim() == d.id, format!("{}  {}", d.id, d.name)).clicked() {
+                                    picked = Some(d.id.clone());
+                                }
+                            });
                         }
+                        if let Some(id) = picked {
+                            self.device = id;
+                            self.save_cfg();
+                        }
+                    });
+                } else if self.saved_peers.is_empty() {
+                    ui.add_space(20.0);
+                    ui.centered_and_justified(|ui| {
+                        ui.label(egui::RichText::new("无最近会话，输入对方 ID 或点「刷新设备」开始连接！").weak());
                     });
                 }
             });
+        });
+    }
 
+    fn render_settings(&mut self, ui: &mut egui::Ui) {
+        ui.columns(2, |cols| {
+            let nav = &mut cols[0];
+            nav.set_max_width(150.0);
+            for (idx, title) in [(0, "⚙ 常规"), (1, "🛡 安全"), (2, "🌐 网络"), (3, "🖥 显示与默认")] {
+                if nav.selectable_label(self.settings_cat == idx, title).clicked() {
+                    self.settings_cat = idx;
+                }
+            }
+
+            let body = &mut cols[1];
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(body, |ui| {
+                match self.settings_cat {
+                    0 => {
+                        ui.group(|ui| {
+                            ui.strong("服务");
+                            let host_online = self.local.host_state().1;
+                            ui.horizontal(|ui| {
+                                if host_online {
+                                    if ui.button("停止本机被控服务").clicked() {
+                                        self.local.stop_host();
+                                    }
+                                } else if ui.button("启动本机被控服务").clicked() {
+                                    let r = self.relay.clone();
+                                    let k = self.effective_relay_key();
+                                    self.local.start_host(&r, &k);
+                                }
+                            });
+                            if ui.checkbox(&mut self.autostart, "开机自动启动（后台静默常驻）").changed() {
+                                match autostart::set_autostart(self.autostart) {
+                                    Ok(msg) => self.status = msg,
+                                    Err(e) => {
+                                        self.autostart = autostart::is_autostart_enabled();
+                                        self.alert = e;
+                                    }
+                                }
+                            }
+                            if ui.checkbox(&mut self.background_resident, "关闭主窗口时最小化到系统托盘常驻").changed() {
+                                self.save_cfg();
+                            }
+                        });
+                        ui.add_space(6.0);
+                        ui.group(|ui| {
+                            ui.strong("主题");
+                            let mut changed = false;
+                            changed |= ui.radio_value(&mut self.theme_mode, 0, "跟随系统").changed();
+                            changed |= ui.radio_value(&mut self.theme_mode, 1, "明亮").changed();
+                            changed |= ui.radio_value(&mut self.theme_mode, 2, "黑暗").changed();
+                            if changed {
+                                self.save_cfg();
+                            }
+                        });
+                        ui.add_space(6.0);
+                        ui.group(|ui| {
+                            ui.strong("硬件编解码与音频输入设备");
+                            if ui.checkbox(&mut self.hw_codec, "启用硬件编解码（优先 GPU/OpenH264）").changed() {
+                                self.save_cfg();
+                            }
+                            ui.horizontal(|ui| {
+                                ui.label("音频输入：");
+                                let mut c = false;
+                                c |= ui.radio_value(&mut self.audio_input_mode, 0, "系统音频").changed();
+                                c |= ui.radio_value(&mut self.audio_input_mode, 1, "麦克风").changed();
+                                c |= ui.radio_value(&mut self.audio_input_mode, 2, "静音").changed();
+                                if c {
+                                    self.audio = self.audio_input_mode == 0;
+                                    self.mic = self.audio_input_mode == 1;
+                                    self.save_cfg();
+                                }
+                            });
+                        });
+                    }
+                    1 => {
+                        ui.group(|ui| {
+                            ui.strong("权限控制");
+                            let mut pc = false;
+                            ui.horizontal(|ui| {
+                                pc |= ui.radio_value(&mut self.perm_preset, 0, "完全访问").changed();
+                                pc |= ui.radio_value(&mut self.perm_preset, 1, "仅查看").changed();
+                                pc |= ui.radio_value(&mut self.perm_preset, 2, "自定义").changed();
+                            });
+                            if pc && self.perm_preset == 0 {
+                                self.perm_input = true;
+                                self.perm_clip = true;
+                                self.perm_files = true;
+                                self.perm_audio = true;
+                                self.perm_term = true;
+                            } else if pc && self.perm_preset == 1 {
+                                self.perm_input = false;
+                                self.perm_clip = false;
+                                self.perm_files = false;
+                                self.perm_audio = false;
+                                self.perm_term = false;
+                            }
+                            let mut custom_c = false;
+                            custom_c |= ui.checkbox(&mut self.perm_input, "允许控制键盘/鼠标").changed();
+                            custom_c |= ui.checkbox(&mut self.perm_clip, "允许同步剪贴板").changed();
+                            custom_c |= ui.checkbox(&mut self.perm_files, "允许传输文件").changed();
+                            custom_c |= ui.checkbox(&mut self.perm_audio, "允许传输音频").changed();
+                            custom_c |= ui.checkbox(&mut self.perm_term, "启用远端终端").changed();
+                            if custom_c {
+                                self.perm_preset = 2;
+                            }
+                            if pc || custom_c {
+                                self.save_cfg();
+                            }
+                        });
+                        ui.add_space(6.0);
+                        ui.group(|ui| {
+                            ui.strong("密码与自定义 ID");
+                            ui.horizontal(|ui| {
+                                ui.label("自定义本机 ID（3~32位英文/数字/-/_）：");
+                                ui.add(egui::TextEdit::singleline(&mut self.custom_id_input).desired_width(140.0));
+                                if ui.button("更改 ID").clicked() {
+                                    let r = self.relay.clone();
+                                    let k = self.effective_relay_key();
+                                    match self.local.set_custom_device_id(&self.custom_id_input, &r, &k) {
+                                        Ok(msg) => self.status = msg,
+                                        Err(e) => self.alert = e,
+                                    }
+                                }
+                            });
+                            let r = self.relay.clone();
+                            let k = self.effective_relay_key();
+                            self.local.ui(ui, &r, &k);
+                        });
+                    }
+                    2 => {
+                        ui.group(|ui| {
+                            ui.strong("加密中继节点（已启用 TLS 1.3 + 国家名展示）");
+                            ui.horizontal_wrapped(|ui| {
+                                let nodes = self.relay_nodes.clone();
+                                for node in nodes {
+                                    let rtt_tag = self
+                                        .probe_results
+                                        .iter()
+                                        .find(|r| r.node.addr == node.addr)
+                                        .map(|r| match r.rtt_ms {
+                                            Some(ms) => format!(" ({ms}ms)"),
+                                            None => " (超时)".to_string(),
+                                        })
+                                        .unwrap_or_default();
+                                    let is_active = relay_probe::normalize_relay_addr(&self.relay) == node.addr;
+                                    if ui.selectable_label(is_active, format!("{}{}", node.name, rtt_tag)).clicked() {
+                                        apply_relay_preset(&mut self.relay, &mut self.relay_key, &mut self.direct, &node.addr, &node.key);
+                                        self.save_cfg();
+                                        if self.refresh.is_none() {
+                                            self.start_refresh();
+                                        }
+                                    }
+                                }
+                                let probing = self.probe_rx.is_some();
+                                if ui.add_enabled(!probing, egui::Button::new(if probing { "测速中…" } else { "测速优选" })).clicked() {
+                                    self.probe_rx = Some(relay_probe::spawn_probe(self.relay_nodes.clone()));
+                                }
+                            });
+                            if ui.checkbox(&mut self.allow_lan_discovery, "局域网内自动免中转加密直连").changed() {
+                                self.save_cfg();
+                            }
+                            if ui.button(if self.show_add_node { "收起自建节点" } else { "+ 添加自定义中继" }).clicked() {
+                                self.show_add_node = !self.show_add_node;
+                            }
+                            if self.show_add_node {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label("名称");
+                                    ui.add(egui::TextEdit::singleline(&mut self.new_node_name).desired_width(80.0));
+                                    ui.label("地址");
+                                    ui.add(egui::TextEdit::singleline(&mut self.new_node_addr).desired_width(140.0));
+                                    ui.label("密钥");
+                                    ui.add(egui::TextEdit::singleline(&mut self.new_node_key).password(true).desired_width(100.0));
+                                    if ui.button("保存").clicked() {
+                                        let addr = relay_probe::normalize_relay_addr(&self.new_node_addr);
+                                        if !addr.is_empty() {
+                                            let node = relay_probe::RelayNode {
+                                                name: self.new_node_name.trim().to_string(),
+                                                addr,
+                                                key: self.new_node_key.trim().to_string(),
+                                            };
+                                            self.relay_nodes = relay_probe::merge_relay_nodes(self.relay_nodes.clone(), &[node]);
+                                            self.new_node_name.clear();
+                                            self.new_node_addr.clear();
+                                            self.new_node_key.clear();
+                                            self.show_add_node = false;
+                                            self.save_cfg();
+                                            self.probe_rx = Some(relay_probe::spawn_probe(self.relay_nodes.clone()));
+                                        }
+                                    }
+                                });
+                            }
+                        });
+                    }
+                    _ => {
+                        ui.group(|ui| {
+                            ui.strong("画质与其它默认选项");
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label("画质：");
+                                ui.radio_value(&mut self.quality, 0, "默认(1080p30)");
+                                ui.radio_value(&mut self.quality, 1, "流畅优先");
+                                ui.radio_value(&mut self.quality, 2, "清晰优先");
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("默认帧率");
+                                ui.add(egui::TextEdit::singleline(&mut self.fps).desired_width(50.0).hint_text("30"));
+                                ui.label("默认缩放");
+                                ui.add(egui::TextEdit::singleline(&mut self.scale).desired_width(50.0).hint_text("1.0"));
+                            });
+                            let mut c = false;
+                            c |= ui.checkbox(&mut self.adaptive_bitrate, "自适应码率").changed();
+                            c |= ui.checkbox(&mut self.show_hud, "显示远程桌面右下角质量监测 (F9 开关)").changed();
+                            c |= ui.checkbox(&mut self.clipboard, "在会话间同步剪贴板").changed();
+                            c |= ui.checkbox(&mut self.capture, "默认捕获指针 (F8 开关)").changed();
+                            c |= ui.checkbox(&mut self.true_color_444, "真彩模式 (4:4:4)").changed();
+                            c |= ui.checkbox(&mut self.reverse_scroll, "鼠标滚轮反向").changed();
+                            c |= ui.checkbox(&mut self.swap_mouse, "交换鼠标左右键").changed();
+                            c |= ui.checkbox(&mut self.lock_on_end, "会话结束后锁定远程电脑").changed();
+                            if c {
+                                self.save_cfg();
+                            }
+                        });
+                    }
+                }
+            });
         });
     }
 }
@@ -1734,7 +1989,7 @@ fn main() {
         ..Default::default()
     };
     if let Err(e) = eframe::run_native(
-        "lanlink 远程控制 v0.9.0",
+        "lanlink 远程控制 v0.10.0",
         opts,
         Box::new(move |cc| {
             if let Ok(mut guard) = ui_ctx.lock() {

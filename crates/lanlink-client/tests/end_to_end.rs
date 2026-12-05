@@ -289,7 +289,7 @@ async fn repeated_wrong_passwords_lock_the_host() {
 #[tokio::test]
 async fn client_refuses_to_guess_a_malformed_device_id() {
     let addr = spawn_server().await;
-    for bad in ["", "123", "012345678", "abcdefghi"] {
+    for bad in ["", "12", "bad id!", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"] {
         let e = connect::connect(&addr, bad, "aB3dE5fG", "c", vec![],
             None,  // 集成测试都走中继
 ).await;

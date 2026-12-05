@@ -320,7 +320,7 @@ impl Drop for LocalPanel {
 impl LocalPanel {
     /// 本机现在的被控端状态。区分三种，因为**下线语义完全不同**：
     /// systemd 常驻服务关掉面板也不会下线；面板拉起的才会。
-    fn host_state(&mut self) -> (&'static str, bool) {
+    pub fn host_state(&mut self) -> (&'static str, bool) {
         // 自己拉起的进程先问它本人。
         if let Some(c) = self.host_child.as_mut() {
             match c.try_wait() {
@@ -447,6 +447,48 @@ impl LocalPanel {
             }
             Err(e) => self.status = format!("起不来 {}：{e}", host.display()),
         }
+    }
+
+    /// 校验并设置本机自定义设备 ID（3~32 位 ASCII 字母、数字、`-` 或 `_`），
+    /// 若本机被控端正由面板运行则自动重启使新 ID 立即向中继注册。
+    pub fn set_custom_device_id(&mut self, raw_id: &str, relay: &str, relay_key: &str) -> Result<String, String> {
+        let id = raw_id.trim();
+        let valid = (3..=32).contains(&id.len())
+            && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        if !valid {
+            return Err("设备 ID 须为 3~32 位英文、数字、- 或 _".to_string());
+        }
+        if Self::config_path().is_none() {
+            if let Some(host) = Self::host_exe() {
+                let mut init = Command::new(&host);
+                init.arg("--init");
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    init.creation_flags(0x0800_0000);
+                }
+                let _ = init.output();
+            }
+        }
+        let Some(cfg_path) = Self::config_path() else {
+            return Err("未找到被控端配置文件 host.json，请先启动一次本机服务。".to_string());
+        };
+        let raw = std::fs::read_to_string(&cfg_path)
+            .map_err(|e| format!("读取 {} 失败：{e}", cfg_path.display()))?;
+        let mut v: serde_json::Value = serde_json::from_str(&raw)
+            .map_err(|e| format!("解析 {} 失败：{e}", cfg_path.display()))?;
+        v["device_id"] = serde_json::Value::String(id.to_string());
+        let out = serde_json::to_string_pretty(&v).unwrap_or_default();
+        std::fs::write(&cfg_path, out)
+            .map_err(|e| format!("写入 {} 失败：{e}", cfg_path.display()))?;
+        self.reload();
+        if self.host_child.is_some() {
+            self.stop_host();
+            self.start_host(relay, relay_key);
+        }
+        let msg = format!("已将本机设备 ID 设为 {id}");
+        self.status = msg.clone();
+        Ok(msg)
     }
 
     pub fn stop_host(&mut self) {

@@ -115,8 +115,8 @@ async fn host_can_keep_its_own_device_id() {
 async fn illegal_device_id_is_replaced_not_echoed() {
     let addr = spawn_server().await.unwrap();
     // 首位 0，不合法 —— 服务端必须分配新的，而不是照抄。
-    let h = FakeHost::connect(&addr, Some("012345678".into())).await.unwrap();
-    assert_ne!(h.device_id, "012345678");
+    let h = FakeHost::connect(&addr, Some("bad id!".into())).await.unwrap();
+    assert_ne!(h.device_id, "bad id!");
     assert!(!h.device_id.starts_with('0'));
 }
 
@@ -138,7 +138,7 @@ async fn malformed_device_id_is_rejected_before_lookup() {
     let addr = spawn_server().await.unwrap();
     let mut c = TcpStream::connect(&addr).await.unwrap();
     // 位数不对：必须立刻报 bad_device_id，而不是当成「不在线」。
-    send(&mut c, &ToServer::ClientConnect { device_id: "123".into(), client_name: "c".into(), proto: PROTO_VERSION })
+    send(&mut c, &ToServer::ClientConnect { device_id: "x!".into(), client_name: "c".into(), proto: PROTO_VERSION })
         .await
         .unwrap();
     match recv(&mut c).await.unwrap() {

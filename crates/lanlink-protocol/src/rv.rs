@@ -233,14 +233,11 @@ pub fn gen_device_id() -> String {
     s
 }
 
-/// 校验设备 ID 格式：必须是 [`crate::DEVICE_ID_LEN`] 位纯数字且首位非 0。
-///
-/// 刻意严格 —— 用户从别人那里抄来的 ID 多一位少一位要立刻报错，
-/// 而不是当成一个「查不到的设备」再去远程查一圈。
+/// 校验设备 ID：3~32 位 ASCII 字母、数字、`-` 或 `_`（兼容传统 9 位数字与自定义英文/数字 ID）。
 pub fn is_valid_device_id(s: &str) -> bool {
-    s.len() == crate::DEVICE_ID_LEN
-        && s.bytes().all(|b| b.is_ascii_digit())
-        && !s.starts_with('0')
+    (3..=32).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 /// 生成会话票据。32 个十六进制字符，只在服务器内存里活 60 秒。
@@ -267,13 +264,14 @@ mod tests {
 
     #[test]
     fn device_id_validation_rejects_junk() {
-        assert!(!is_valid_device_id("12345678"));    // 太短
-        assert!(!is_valid_device_id("1234567890"));  // 太长
-        assert!(!is_valid_device_id("012345678"));   // 首位 0
-        assert!(!is_valid_device_id("12345678a"));   // 非数字
-        assert!(!is_valid_device_id(""));
+        assert!(!is_valid_device_id("ab"));           // 太短
+        assert!(!is_valid_device_id(""));             // 空
+        assert!(!is_valid_device_id("bad id!"));      // 含空格/非法符号
+        assert!(!is_valid_device_id("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")); // 33位太长
         assert!(is_valid_device_id("100000000"));
         assert!(is_valid_device_id("999999999"));
+        assert!(is_valid_device_id("office01"));
+        assert!(is_valid_device_id("znc_pc-2"));
     }
 
     #[test]
