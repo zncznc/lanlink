@@ -624,6 +624,7 @@ impl Server {
             &json_bytes(&ToEndpoint::ClientReady { session, device_id, device_name }),
         )
         .await?;
+        let _ = tokio::io::AsyncWriteExt::shutdown(&mut stream).await;
         Ok(())
     }
 
@@ -820,6 +821,7 @@ impl Server {
 async fn send_error(stream: &mut NetStream, code: ErrCode, message: &str) {
     let msg = ToEndpoint::Error { code, message: message.to_string() };
     let _ = write_frame(stream, FrameKind::Json, &json_bytes(&msg)).await;
+    let _ = tokio::io::AsyncWriteExt::shutdown(stream).await;
 }
 
 fn json_bytes(v: &ToEndpoint) -> Vec<u8> {
