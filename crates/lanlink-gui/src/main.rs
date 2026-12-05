@@ -54,7 +54,7 @@ fn builtin_relay_preset() -> Option<(&'static str, &'static str, &'static str)> 
     Some((name, addr, key))
 }
 
-fn builtin_relay_nodes() -> Vec<relay_probe::RelayNode> {
+pub(crate) fn builtin_relay_nodes() -> Vec<relay_probe::RelayNode> {
     let mut nodes = Vec::new();
     if let Some((name, addr, key)) = builtin_relay_preset() {
         nodes.push(relay_probe::RelayNode {
@@ -288,6 +288,9 @@ pub struct App {
     settings_cat: usize,
     editing_id: bool,
     custom_id_input: String,
+    editing_pw: bool,
+    custom_pw_input: String,
+    show_custom_pw: bool,
     theme_mode: u8,
     hw_codec: bool,
     audio_input_mode: u8,
@@ -367,6 +370,9 @@ impl App {
             settings_cat: 0,
             editing_id: false,
             custom_id_input: String::new(),
+            editing_pw: false,
+            custom_pw_input: String::new(),
+            show_custom_pw: false,
             theme_mode: cfg.theme_mode,
             hw_codec: cfg.hw_codec,
             audio_input_mode: cfg.audio_input_mode,
@@ -1353,21 +1359,26 @@ impl App {
             self.local_next = std::time::Instant::now() + std::time::Duration::from_secs(2);
         }
 
-        ui.columns(2, |cols| {
-            // 左栏：你的桌面（大号本机 ID + 一次性密码 + 服务开关）
-            let left = &mut cols[0];
-            left.set_max_width(250.0);
-            left.group(|ui| {
+        let total_h = ui.available_height().max(200.0);
+        ui.horizontal_top(|ui| {
+            // 左栏：固定 255px 你的桌面卡片
+            ui.allocate_ui_with_layout(
+                egui::vec2(255.0, total_h),
+                egui::Layout::top_down(egui::Align::Min),
+                |left| {
+                    left.group(|ui| {
+                        ui.set_min_width(235.0);
                 ui.heading("你的桌面");
                 ui.label(egui::RichText::new("对方可通过下面的 ID 和密码访问本机。").weak().small());
                 ui.add_space(6.0);
 
-                let (cur_id, cur_temp, host_online) = {
+                let (cur_id, cur_temp, cur_perm_pw, host_online) = {
                     let online = self.local.host_state().1;
                     let info = self.local.info.as_ref();
                     (
                         info.map(|i| i.id.clone()).unwrap_or_else(|| "-".into()),
                         info.map(|i| i.temp.clone()).unwrap_or_else(|| "-".into()),
+                        info.map(|i| i.password.clone()).unwrap_or_default(),
                         online,
                     )
                 };
@@ -1419,6 +1430,61 @@ impl App {
                     }
                 });
 
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("永久口令").weak().small());
+                    if ui.small_button(if self.editing_pw { "取消" } else { "✎ 改口令" }).clicked() {
+                        self.editing_pw = !self.editing_pw;
+                        if self.editing_pw {
+                            self.custom_pw_input = cur_perm_pw.clone();
+                        }
+                    }
+                });
+                if self.editing_pw {
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.custom_pw_input)
+                                .password(!self.show_custom_pw)
+                                .desired_width(110.0)
+                                .hint_text("4~64位英文/数字/符号"),
+                        );
+                        if ui.small_button(if self.show_custom_pw { "隐" } else { "显" }).clicked() {
+                            self.show_custom_pw = !self.show_custom_pw;
+                        }
+                        if ui.button("保存").clicked() {
+                            let relay = self.relay.clone();
+                            let key = self.effective_relay_key();
+                            match self.local.set_custom_password(&self.custom_pw_input, &relay, &key) {
+                                Ok(msg) => {
+                                    self.editing_pw = false;
+                                    self.status = msg;
+                                }
+                                Err(e) => self.alert = e,
+                            }
+                        }
+                    });
+                } else {
+                    ui.horizontal(|ui| {
+                        let shown = if cur_perm_pw.is_empty() {
+                            "-".to_string()
+                        } else if self.local.reveal {
+                            cur_perm_pw.clone()
+                        } else {
+                            "●".repeat(cur_perm_pw.chars().count().min(12))
+                        };
+                        ui.label(egui::RichText::new(&shown).strong().size(15.0));
+                        if !cur_perm_pw.is_empty() {
+                            if ui.small_button(if self.local.reveal { "隐藏" } else { "显示" }).clicked() {
+                                self.local.reveal = !self.local.reveal;
+                            }
+                            if ui.small_button("复制").clicked() {
+                                ui.ctx().copy_text(cur_perm_pw);
+                                self.status = "已复制永久口令".to_string();
+                            }
+                        }
+                    });
+                }
+
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     let color = if host_online {
@@ -1437,11 +1503,15 @@ impl App {
                         self.local.start_host(&relay, &key);
                     }
                 });
-            });
+                    });
+                },
+            );
+
+            ui.separator();
 
             // 右栏：控制远程桌面（极简大输入 + 蓝色连接 + 会话卡片）
-            let right = &mut cols[1];
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(right, |ui| {
+            ui.vertical(|right| {
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(right, |ui| {
                 if self.child.is_some() && !self.child_term {
                     ui.group(|ui| {
                         ui.horizontal_wrapped(|ui| {
@@ -1589,22 +1659,30 @@ impl App {
                         ui.label(egui::RichText::new("无最近会话，输入对方 ID 或点「刷新设备」开始连接！").weak());
                     });
                 }
+                });
             });
         });
     }
 
     fn render_settings(&mut self, ui: &mut egui::Ui) {
-        ui.columns(2, |cols| {
-            let nav = &mut cols[0];
-            nav.set_max_width(150.0);
-            for (idx, title) in [(0, "⚙ 常规"), (1, "🛡 安全"), (2, "🌐 网络"), (3, "🖥 显示与默认")] {
-                if nav.selectable_label(self.settings_cat == idx, title).clicked() {
-                    self.settings_cat = idx;
-                }
-            }
+        let total_h = ui.available_height().max(200.0);
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(
+                egui::vec2(130.0, total_h),
+                egui::Layout::top_down(egui::Align::Min),
+                |nav| {
+                    for (idx, title) in [(0, "⚙ 常规"), (1, "🛡 安全"), (2, "🌐 网络"), (3, "🖥 显示与默认")] {
+                        if nav.selectable_label(self.settings_cat == idx, title).clicked() {
+                            self.settings_cat = idx;
+                        }
+                    }
+                },
+            );
 
-            let body = &mut cols[1];
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(body, |ui| {
+            ui.separator();
+
+            ui.vertical(|body| {
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(body, |ui| {
                 match self.settings_cat {
                     0 => {
                         ui.group(|ui| {
@@ -1715,6 +1793,25 @@ impl App {
                                     }
                                 }
                             });
+                            ui.horizontal(|ui| {
+                                ui.label("自定义永久口令（4~64位英文/数字/字符）：");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.custom_pw_input)
+                                        .password(!self.show_custom_pw)
+                                        .desired_width(140.0),
+                                );
+                                if ui.small_button(if self.show_custom_pw { "隐藏" } else { "显示" }).clicked() {
+                                    self.show_custom_pw = !self.show_custom_pw;
+                                }
+                                if ui.button("更改口令").clicked() {
+                                    let r = self.relay.clone();
+                                    let k = self.effective_relay_key();
+                                    match self.local.set_custom_password(&self.custom_pw_input, &r, &k) {
+                                        Ok(msg) => self.status = msg,
+                                        Err(e) => self.alert = e,
+                                    }
+                                }
+                            });
                             let r = self.relay.clone();
                             let k = self.effective_relay_key();
                             self.local.ui(ui, &r, &k);
@@ -1814,6 +1911,7 @@ impl App {
                         });
                     }
                 }
+                });
             });
         });
     }
@@ -1989,7 +2087,7 @@ fn main() {
         ..Default::default()
     };
     if let Err(e) = eframe::run_native(
-        "lanlink 远程控制 v0.10.0",
+        "lanlink 远程控制 v0.11.0",
         opts,
         Box::new(move |cc| {
             if let Ok(mut guard) = ui_ctx.lock() {

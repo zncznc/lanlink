@@ -519,23 +519,14 @@ pub fn gen_password() -> String {
     String::from_utf8(out).expect("字符池全是 ASCII")
 }
 
-/// 校验密码强度：8–16 位，且必须同时含字母和数字。
-///
-/// 这条规则刻意与官方 UU 远程的自定义验证码一致 —— 用户已经习惯了那一套，
-/// 也免得出现「全是数字」这种能被穷举的密码。
+/// 校验密码强度：4–64 位可打印 ASCII 字符（支持数字、英文大小写字母与常见符号，不含空格）。
 pub fn validate_password(p: &str) -> Result<(), String> {
     let n = p.chars().count();
-    if !(8..=16).contains(&n) {
-        return Err(format!("长度必须是 8–16 位，当前 {n} 位"));
+    if !(4..=64).contains(&n) {
+        return Err(format!("长度必须是 4–64 位，当前 {n} 位"));
     }
-    if !p.chars().all(|c| c.is_ascii_alphanumeric()) {
-        return Err("只能包含大小写字母和数字".into());
-    }
-    if !p.chars().any(|c| c.is_ascii_alphabetic()) {
-        return Err("必须至少含一个字母".into());
-    }
-    if !p.chars().any(|c| c.is_ascii_digit()) {
-        return Err("必须至少含一个数字".into());
+    if !p.chars().all(|c| c.is_ascii_graphic()) {
+        return Err("只能包含英文、数字和可见 ASCII 符号（不能含空格或中文）".into());
     }
     Ok(())
 }
@@ -591,15 +582,15 @@ mod tests {
     #[test]
     fn password_rules_match_the_documented_contract() {
         assert!(validate_password("aB3dE5fG").is_ok());
-        assert!(validate_password("abcdefgh").is_err(), "全字母应被拒");
-        assert!(validate_password("12345678").is_err(), "全数字应被拒");
-        assert!(validate_password("aB3dE5f").is_err(), "7 位太短");
-        assert!(validate_password("aB3dE5fG7hJ9kL0mX").is_err(), "17 位太长");
-        assert!(validate_password("aB3dE5f!").is_err(), "含符号应被拒");
+        assert!(validate_password("abcdefgh").is_ok(), "纯英文应允许");
+        assert!(validate_password("12345678").is_ok(), "纯数字应允许");
+        assert!(validate_password("1234").is_ok(), "4 位应通过");
+        assert!(validate_password("Abc123!@#").is_ok(), "含 ASCII 符号应通过");
+        assert!(validate_password(&"A".repeat(64)).is_ok(), "64 位应通过");
+        assert!(validate_password("abc").is_err(), "3 位太短");
+        assert!(validate_password(&"A".repeat(65)).is_err(), "65 位太长");
+        assert!(validate_password("aB3 dE5f").is_err(), "含空格应被拒");
         assert!(validate_password("aB3dE5f中").is_err(), "含中文应被拒");
-        // 边界：恰好 8 和 16 位
-        assert!(validate_password("aB3dE5fG").is_ok(), "8 位应通过");
-        assert!(validate_password("aB3dE5fG7hJ9kL0m").is_ok(), "16 位应通过");
     }
 
     #[test]
@@ -675,7 +666,7 @@ mod tests {
         c.fps = 200;
         assert!(c.check().is_err());
         c.fps = 30;
-        c.password = "short".into();
+        c.password = "abc".into();
         assert!(c.check().is_err());
         c.password = gen_password();
         assert!(c.check().is_ok());
@@ -816,8 +807,9 @@ mod tests_users {
     #[test]
     fn add_user_validates_password_strength() {
         let mut c = HostConfig::default();
-        assert!(c.add_user("wang", "short1").is_err(), "8 位以下必须拒");
-        assert!(c.add_user("wang", "abcdefgh").is_err(), "纯字母必须拒（可穷举）");
+        assert!(c.add_user("wang", "abc").is_err(), "4 位以下必须拒");
+        assert!(c.add_user("wang", "abcdefgh").is_ok(), "纯英文应允许");
+        assert!(c.add_user("wang", "12345678").is_ok(), "纯数字应允许");
         assert!(c.add_user("", "abcd1234").is_err(), "空用户名必须拒");
         assert!(c.add_user("has space", "abcd1234").is_err(), "带空格的用户名会把日志分列搞坏");
         c.add_user("wang", "abcd1234").unwrap();

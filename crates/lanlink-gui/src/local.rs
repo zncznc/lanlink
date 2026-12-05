@@ -491,6 +491,55 @@ impl LocalPanel {
         Ok(msg)
     }
 
+    /// 校验自定义永久口令（4~64 位可见 ASCII 字符：数字、英文大小写字母及常见符号）。
+    pub fn validate_custom_password(raw_pw: &str) -> Result<String, String> {
+        let pw = raw_pw.trim();
+        let n = pw.chars().count();
+        if !(4..=64).contains(&n) {
+            return Err("永久口令须为 4~64 位英文、数字或 ASCII 字符".to_string());
+        }
+        if !pw.chars().all(|c| c.is_ascii_graphic()) {
+            return Err("永久口令仅支持英文、数字和可见 ASCII 符号（不能含空格或中文）".to_string());
+        }
+        Ok(pw.to_string())
+    }
+
+    /// 设置本机自定义永久口令，若本机被控端正由面板运行则自动重启使新口令立即生效。
+    pub fn set_custom_password(&mut self, raw_pw: &str, relay: &str, relay_key: &str) -> Result<String, String> {
+        let pw = Self::validate_custom_password(raw_pw)?;
+        if Self::config_path().is_none() {
+            if let Some(host) = Self::host_exe() {
+                let mut init = Command::new(&host);
+                init.arg("--init");
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    init.creation_flags(0x0800_0000);
+                }
+                let _ = init.output();
+            }
+        }
+        let Some(cfg_path) = Self::config_path() else {
+            return Err("未找到被控端配置文件 host.json，请先启动一次本机服务。".to_string());
+        };
+        let raw = std::fs::read_to_string(&cfg_path)
+            .map_err(|e| format!("读取 {} 失败：{e}", cfg_path.display()))?;
+        let mut v: serde_json::Value = serde_json::from_str(&raw)
+            .map_err(|e| format!("解析 {} 失败：{e}", cfg_path.display()))?;
+        v["password"] = serde_json::Value::String(pw);
+        let out = serde_json::to_string_pretty(&v).unwrap_or_default();
+        std::fs::write(&cfg_path, out)
+            .map_err(|e| format!("写入 {} 失败：{e}", cfg_path.display()))?;
+        self.reload();
+        if self.host_child.is_some() {
+            self.stop_host();
+            self.start_host(relay, relay_key);
+        }
+        let msg = "已更新本机永久口令".to_string();
+        self.status = msg.clone();
+        Ok(msg)
+    }
+
     pub fn stop_host(&mut self) {
         // 先把子进程**取出来**再动 self，否则 as_mut 的借用会罩住后面的赋值。
         if let Some(mut c) = self.host_child.take() {
@@ -802,7 +851,8 @@ impl LocalPanel {
                 ui.add_space(6.0);
                 Self::kv(ui, &ctx, "设备 ID", &info.id, true, true);
                 Self::kv(ui, &ctx, "名称", &info.name, false, false);
-                Self::kv(ui, &ctx, "中继地址", &info.server, false, false);
+                let masked_server = mask_relay_label(&info.server);
+                Self::kv(ui, &ctx, "中继地址", &masked_server, false, false);
             });
 
             root.add_space(6.0);
@@ -968,6 +1018,17 @@ impl LocalPanel {
     }
 }
 
+/// 把内置中继节点的真实 IP / 指纹隐藏为国家节点名称。
+fn mask_relay_label(raw: &str) -> String {
+    let norm = crate::relay_probe::normalize_relay_addr(raw);
+    for n in crate::builtin_relay_nodes() {
+        if crate::relay_probe::normalize_relay_addr(&n.addr) == norm || n.addr == raw.trim() {
+            return format!("{} (TLS 1.3)", n.name);
+        }
+    }
+    raw.to_string()
+}
+
 #[cfg(test)]
 mod hint_tests {
     use super::*;
@@ -1082,5 +1143,16 @@ mod hint_tests {
     fn all_virtual_falls_back_to_what_we_have() {
         let entries = vec![("vmnet8".to_string(), "172.16.96.1".to_string())];
         assert_eq!(lan_ips_from(&entries), vec!["172.16.96.1".to_string()]);
+    }
+
+    #[test]
+    fn custom_password_accepts_digits_letters_and_ascii_symbols() {
+        assert_eq!(LocalPanel::validate_custom_password("123456").unwrap(), "123456");
+        assert_eq!(LocalPanel::validate_custom_password("MyPass").unwrap(), "MyPass");
+        assert_eq!(LocalPanel::validate_custom_password("Abc_123!@#").unwrap(), "Abc_123!@#");
+        assert!(LocalPanel::validate_custom_password("123").is_err());
+        assert!(LocalPanel::validate_custom_password(&"x".repeat(65)).is_err());
+        assert!(LocalPanel::validate_custom_password("abc 123").is_err());
+        assert!(LocalPanel::validate_custom_password("口令1234").is_err());
     }
 }
