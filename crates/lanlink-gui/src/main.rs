@@ -187,6 +187,9 @@ struct GuiConfig {
     /// 原始直连模式（选中后不使用任何中转节点，仅直连）。
     #[serde(default)]
     direct_only: bool,
+    /// 启动程序时自动开启本机被控端服务。
+    #[serde(default = "default_true")]
+    auto_start_host: bool,
 }
 
 impl Default for GuiConfig {
@@ -218,6 +221,7 @@ impl Default for GuiConfig {
             swap_mouse: false,
             lock_on_end: false,
             direct_only: false,
+            auto_start_host: true,
         }
     }
 }
@@ -315,6 +319,7 @@ pub struct App {
     swap_mouse: bool,
     lock_on_end: bool,
     direct_only: bool,
+    auto_start_host: bool,
 }
 
 impl App {
@@ -347,7 +352,7 @@ impl App {
         } else {
             None
         };
-        Self {
+        let mut app = Self {
             cfg_path,
             relay,
             relay_key,
@@ -417,7 +422,14 @@ impl App {
             swap_mouse: cfg.swap_mouse,
             lock_on_end: cfg.lock_on_end,
             direct_only: cfg.direct_only,
+            auto_start_host: cfg.auto_start_host,
+        };
+        if app.auto_start_host && !app.local.host_state().1 {
+            let r = app.relay.clone();
+            let k = app.effective_relay_key();
+            app.local.start_host(&r, &k);
         }
+        app
     }
 
     /// 统一获取当前中继的有效密钥（自动从内置/已存节点补全）。
@@ -490,6 +502,7 @@ impl App {
             swap_mouse: self.swap_mouse,
             lock_on_end: self.lock_on_end,
             direct_only: self.direct_only,
+            auto_start_host: self.auto_start_host,
         };
         let _ = std::fs::create_dir_all(Self::cfg_dir());
         let _ = std::fs::write(&self.cfg_path, serde_json::to_string_pretty(&cfg).unwrap_or_default());
@@ -1951,6 +1964,9 @@ impl App {
                                     }
                                 }
                             }
+                            if ui.checkbox(&mut self.auto_start_host, "启动程序时自动开启本机被控端服务").changed() {
+                                self.save_cfg();
+                            }
                             if ui.checkbox(&mut self.background_resident, "关闭主窗口时最小化到系统托盘常驻").changed() {
                                 self.save_cfg();
                             }
@@ -2334,7 +2350,7 @@ fn main() {
         ..Default::default()
     };
     if let Err(e) = eframe::run_native(
-        "lanlink 远程控制 v0.16.0",
+        "lanlink 远程控制 v0.17.0",
         opts,
         Box::new(move |cc| {
             if let Ok(mut guard) = ui_ctx.lock() {
