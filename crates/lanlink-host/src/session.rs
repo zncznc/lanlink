@@ -2731,14 +2731,14 @@ mod tests {
         // 曾经的实现是在 None 处直接拒绝，这里的关键是**不返回 None**。
         let chk = os_checker(None);
         // 用一个必然不存在的账户验证"确实调到了校验器"，不触碰任何真实账户的失败计数。
-        // 平台差异要写明：麒麟/Linux 上 su 会因为账户不存在而干净失败（Ok(false)）；
-        // Windows 上根本没有 su，校验器只能报错（Err）。两者都不是"跳过校验"——
-        // 这条测试守的是"回落到系统 PAM 这一步不再被跳过"，而不是某个具体返回值。
+        // 平台差异要写明：Linux (su/PAM) 与 Windows (LogonUserW) 上账户不存在都会干净失败（Ok(false)）；
+        // 其它未支持平台只能报错（Err）。两者都不是"跳过校验"——
+        // 这条测试守的是"回落到系统校验器这一步不再被跳过"，而不是某个具体返回值。
         let v = chk("zzz-not-a-real-user", "x");
-        if cfg!(unix) {
-            assert_eq!(v, Ok(false), "Linux 上应当干净地判定为失败");
+        if cfg!(any(unix, windows)) {
+            assert_eq!(v, Ok(false), "Linux/Windows 上应当干净地判定为失败");
         } else {
-            assert!(v.is_err(), "非 unix 平台没有 su，应当报错而不是给出结论：{v:?}");
+            assert!(v.is_err(), "未支持平台应当报错而不是给出结论：{v:?}");
         }
     }
 

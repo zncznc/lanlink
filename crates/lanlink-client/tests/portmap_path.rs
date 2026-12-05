@@ -169,18 +169,19 @@ async fn forwards_bytes_to_a_loopback_target() {
         .expect("连本机监听超时")
         .expect("连本机监听失败");
 
-    sock.write_all(b"hello-lanlink-portmap").await.unwrap();
-    let mut buf = vec![0u8; 19];
+    let msg = b"hello-lanlink-portmap";
+    sock.write_all(msg).await.unwrap();
+    let mut buf = vec![0u8; msg.len()];
     timeout(Duration::from_secs(10), sock.read_exact(&mut buf))
         .await
         .expect("等回显超时")
         .expect("读回显失败");
-    assert_eq!(&buf, b"hello-lanlink-portmap", "回显内容必须逐字节一致");
+    assert_eq!(&buf, msg, "回显内容必须逐字节一致");
 
     let (conns, up, down) = fwd.stats();
     assert_eq!(conns, 1, "应当恰好报告一条转发连接");
-    assert_eq!(up, 19, "上行（本机→目标）字节数");
-    assert_eq!(down, 19, "下行（目标→本机）字节数");
+    assert_eq!(up, msg.len() as u64, "上行（本机→目标）字节数");
+    assert_eq!(down, msg.len() as u64, "下行（目标→本机）字节数");
     fwd.shutdown();
 }
 

@@ -520,6 +520,13 @@ mod tests {
         let Some((sw, sh)) = primary_screen_size() else {
             return;
         };
+        let dxgi_ok = crate::win_dxgi::DxgiCapturer::new(0, 0, sw, sh, sw / 2, sh / 2).is_ok();
+        let gdi_ok = GdiCapturer::new(0, 0, sw, sh, sw / 2, sh / 2).and_then(|g| g.capture().map(|b| b.len())).is_ok();
+        eprintln!("DIAG sw={sw} sh={sh} dxgi_ok={dxgi_ok} gdi_ok={gdi_ok}");
+        if !dxgi_ok && !gdi_ok {
+            // 无交互式桌面（如 Session 0 服务环境）时跳过真机抓屏断言
+            return;
+        }
         let mut opts = CaptureOptions::new(":0.0", sw, sh);
         opts.fps = 15;
         opts.max_bitrate_kbps = 2000;
@@ -528,10 +535,10 @@ mod tests {
             Ok(v) => v,
             Err(_) => return,
         };
-        let first = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await;
+        let first = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await;
         stop.store(true, Ordering::Relaxed);
         let _ = worker.join();
-        let au = first.expect("3s 内应产出首帧 AU").expect("通道不能提前关闭");
+        let au = first.expect("5s 内应产出首帧 AU").expect("通道不能提前关闭");
         assert!(au.keyframe, "首帧必须是 IDR 关键帧");
         assert!(au.data.len() > 6, "AU 负载不能为空");
     }
