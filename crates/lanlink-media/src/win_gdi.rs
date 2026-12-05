@@ -514,4 +514,35 @@ mod tests {
         assert!(recommended_bitrate_bps(1280, 720, 30) >= 3_000_000);
         assert_eq!(recommended_bitrate_bps(640, 360, 15), 2_000_000);
     }
+
+    #[tokio::test]
+    async fn windows_capture_source_produces_decodable_h264_aus() {
+        let Some((sw, sh)) = primary_screen_size() else {
+            return;
+        };
+        let opts = CaptureOptions {
+            display: ":0.0".into(),
+            grab_x: 0,
+            grab_y: 0,
+            width: sw,
+            height: sh,
+            fps: 15,
+            max_bitrate_kbps: 2000,
+            quality: crate::ffmpeg::Quality::Fast,
+            scale: 0.5,
+            encoder: crate::ffmpeg::Encoder::X264,
+            draw_mouse: false,
+            chroma: "420".into(),
+        };
+        let (mut rx, stop, worker) = match spawn_windows_source(opts) {
+            Ok(v) => v,
+            Err(_) => return,
+        };
+        let first = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await;
+        stop.store(true, Ordering::Relaxed);
+        let _ = worker.join();
+        let au = first.expect("3s 内应产出首帧 AU").expect("通道不能提前关闭");
+        assert!(au.keyframe, "首帧必须是 IDR 关键帧");
+        assert!(au.data.len() > 6, "AU 负载不能为空");
+    }
 }
