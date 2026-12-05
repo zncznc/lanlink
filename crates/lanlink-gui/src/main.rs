@@ -1809,65 +1809,108 @@ impl App {
 
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    ui.strong("局域网与在线设备");
-                    let busy = self.refresh.is_some();
-                    if ui.add_enabled(!busy, egui::Button::new(if busy { "刷新中…" } else { "🔄 刷新设备" })).clicked() {
+                    ui.strong(if self.direct_only { "局域网设备" } else { "设备列表" });
+                    let busy = self.refresh.is_some() || self.lan_scan_rx.is_some();
+                    let btn_txt = if busy {
+                        "扫描/刷新中…"
+                    } else if self.direct_only {
+                        "🔍 扫描局域网"
+                    } else {
+                        "🔄 刷新列表"
+                    };
+                    if ui.add_enabled(!busy, egui::Button::new(btn_txt)).clicked() {
                         self.start_refresh();
-                    }
-                    if self.allow_lan_discovery {
-                        let scanning = self.lan_scan_rx.is_some();
-                        if ui.add_enabled(!scanning, egui::Button::new(if scanning { "扫描中…" } else { "🔍 扫描局域网" })).clicked() {
-                            self.start_lan_scan();
-                        }
                     }
                 });
                 ui.add_space(4.0);
 
-                if (self.allow_lan_discovery || self.direct_only) && !self.lan_peers.is_empty() {
+                if self.direct_only || !self.lan_peers.is_empty() {
                     ui.group(|ui| {
-                        ui.label(egui::RichText::new("局域网在线设备（显示在线状态，直接点击连接）").small().weak());
-                        let lan_snap = self.lan_peers.clone();
-                        let mut connect_now = false;
-                        for p in lan_snap {
-                            let title = if p.name.is_empty() {
-                                format!("{} ({})", p.device_id, p.addr)
-                            } else if p.device_id.is_empty() {
-                                format!("{} ({})", p.name, p.addr)
-                            } else {
-                                format!("{} [{}] ({})", p.name, p.device_id, p.addr)
-                            };
-                            let selected = self.direct.trim() == p.addr
-                                || (!p.device_id.is_empty() && self.device.trim() == p.device_id && self.direct.trim() == p.addr);
+                        ui.label(egui::RichText::new("局域网在线设备（免中继，直接点击连接）").small().strong());
+                        if self.lan_peers.is_empty() {
+                            ui.label(
+                                egui::RichText::new("暂未发现局域网设备（请确认对方已开启被控端，且同一网段允许 UDP 21118 / TCP 21117）")
+                                    .small()
+                                    .weak(),
+                            );
+                        } else {
+                            let lan_snap = self.lan_peers.clone();
+                            let mut connect_now = false;
+                            for p in lan_snap {
+                                let title = if p.name.is_empty() {
+                                    format!("{} ({})", p.device_id, p.addr)
+                                } else if p.device_id.is_empty() {
+                                    format!("{} ({})", p.name, p.addr)
+                                } else {
+                                    format!("{} [{}] ({})", p.name, p.device_id, p.addr)
+                                };
+                                let selected = self.direct.trim() == p.addr
+                                    || (!p.device_id.is_empty() && self.device.trim() == p.device_id && self.direct.trim() == p.addr);
+                                ui.horizontal(|ui| {
+                                    let (dot, color) = if p.online {
+                                        ("● 在线", egui::Color32::from_rgb(50, 185, 110))
+                                    } else {
+                                        ("○ 离线", egui::Color32::GRAY)
+                                    };
+                                    ui.colored_label(color, dot);
+                                    if ui.selectable_label(selected, &title).clicked() {
+                                        if !p.device_id.is_empty() {
+                                            self.device = p.device_id.clone();
+                                        }
+                                        self.direct = p.addr.clone();
+                                        if let Some(sp) = self.saved_peers.iter().find(|s| s.device_id == p.device_id && !s.os_user.is_empty()) {
+                                            if self.os_user.trim().is_empty() {
+                                                self.os_user = sp.os_user.clone();
+                                            }
+                                        }
+                                        self.save_cfg();
+                                        if p.online && (!self.password.trim().is_empty() || (!self.os_user.trim().is_empty() && !self.os_password.trim().is_empty())) {
+                                            connect_now = true;
+                                        } else if p.online {
+                                            self.status = format!("已选中在线设备：{title}，请填写口令后点「连接」");
+                                        } else {
+                                            self.status = format!("设备当前离线：{title}");
+                                        }
+                                    }
+                                });
+                            }
+                            if connect_now {
+                                self.launch(Mode::Desktop);
+                            }
+                        }
+                    });
+                    ui.add_space(4.0);
+                }
+
+                if !self.direct_only && !self.devices.is_empty() {
+                    let cur_node = self
+                        .relay_nodes
+                        .iter()
+                        .find(|n| relay_probe::relay_host_only(&n.addr) == relay_probe::relay_host_only(&self.relay))
+                        .map(|n| n.name.clone())
+                        .unwrap_or_else(|| "当前中继".to_string());
+                    ui.group(|ui| {
+                        ui.label(egui::RichText::new(format!("中继在线设备（{cur_node}）")).small().strong());
+                        let mut picked: Option<String> = None;
+                        let local_id = self.local.info.as_ref().map(|i| i.id.clone()).unwrap_or_default();
+                        for d in &self.devices {
                             ui.horizontal(|ui| {
-                                let (dot, color) = if p.online {
+                                let (dot, color) = if d.online {
                                     ("● 在线", egui::Color32::from_rgb(50, 185, 110))
                                 } else {
                                     ("○ 离线", egui::Color32::GRAY)
                                 };
                                 ui.colored_label(color, dot);
-                                if ui.selectable_label(selected, &title).clicked() {
-                                    if !p.device_id.is_empty() {
-                                        self.device = p.device_id.clone();
-                                    }
-                                    self.direct = p.addr.clone();
-                                    if let Some(sp) = self.saved_peers.iter().find(|s| s.device_id == p.device_id && !s.os_user.is_empty()) {
-                                        if self.os_user.trim().is_empty() {
-                                            self.os_user = sp.os_user.clone();
-                                        }
-                                    }
-                                    self.save_cfg();
-                                    if p.online && (!self.password.trim().is_empty() || (!self.os_user.trim().is_empty() && !self.os_password.trim().is_empty())) {
-                                        connect_now = true;
-                                    } else if p.online {
-                                        self.status = format!("已选中在线设备：{title}，请填写口令后点「连接」");
-                                    } else {
-                                        self.status = format!("设备当前离线：{title}");
-                                    }
+                                let tag = if !local_id.is_empty() && d.id == local_id { " (本机)" } else { "" };
+                                if ui.selectable_label(self.device.trim() == d.id, format!("{}  {}{}", d.id, d.name, tag)).clicked() {
+                                    picked = Some(d.id.clone());
                                 }
                             });
                         }
-                        if connect_now {
-                            self.launch(Mode::Desktop);
+                        if let Some(id) = picked {
+                            self.device = id;
+                            self.direct.clear();
+                            self.save_cfg();
                         }
                     });
                     ui.add_space(4.0);
@@ -1875,13 +1918,22 @@ impl App {
 
                 if !self.saved_peers.is_empty() {
                     ui.group(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("最近连接").small().strong());
+                            if ui.small_button("清空").clicked() {
+                                self.saved_peers.clear();
+                                self.save_cfg();
+                            }
+                        });
                         let peers_snap = self.saved_peers.clone();
                         ui.horizontal_wrapped(|ui| {
                             for p in peers_snap {
-                                let label = if p.name.is_empty() {
+                                let label = if p.name.is_empty() && p.lan_addr.is_empty() {
                                     p.device_id.clone()
-                                } else {
+                                } else if p.lan_addr.is_empty() {
                                     format!("{} ({})", p.name, p.device_id)
+                                } else {
+                                    format!("{} [{}]", if p.name.is_empty() { &p.device_id } else { &p.name }, p.lan_addr)
                                 };
                                 if ui.selectable_label(self.device.trim() == p.device_id, label).clicked() {
                                     self.device = p.device_id;
@@ -1899,29 +1951,10 @@ impl App {
                     });
                 }
 
-                if !self.devices.is_empty() {
-                    ui.add_space(4.0);
-                    ui.group(|ui| {
-                        let mut picked: Option<String> = None;
-                        for d in &self.devices {
-                            ui.horizontal(|ui| {
-                                let dot = if d.online { "●" } else { "○" };
-                                let color = if d.online { egui::Color32::from_rgb(50, 185, 110) } else { egui::Color32::GRAY };
-                                ui.colored_label(color, dot);
-                                if ui.selectable_label(self.device.trim() == d.id, format!("{}  {}", d.id, d.name)).clicked() {
-                                    picked = Some(d.id.clone());
-                                }
-                            });
-                        }
-                        if let Some(id) = picked {
-                            self.device = id;
-                            self.save_cfg();
-                        }
-                    });
-                } else if self.saved_peers.is_empty() && self.lan_peers.is_empty() {
+                if !self.direct_only && self.saved_peers.is_empty() && self.devices.is_empty() && self.lan_peers.is_empty() {
                     ui.add_space(20.0);
                     ui.centered_and_justified(|ui| {
-                        ui.label(egui::RichText::new("无最近会话，输入对方 ID 或点「刷新设备」开始连接！").weak());
+                        ui.label(egui::RichText::new("无最近会话，输入对方 ID 或点「刷新列表」开始连接！").weak());
                     });
                 }
                 });
@@ -2375,7 +2408,7 @@ fn main() {
         ..Default::default()
     };
     if let Err(e) = eframe::run_native(
-        "lanlink 远程控制 v0.19.0",
+        "lanlink 远程控制 v0.20.0",
         opts,
         Box::new(move |cc| {
             if let Ok(mut guard) = ui_ctx.lock() {
