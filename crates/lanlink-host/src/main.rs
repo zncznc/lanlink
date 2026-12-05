@@ -411,6 +411,7 @@ async fn main() -> Result<()> {
         let addr = args.listen.clone().unwrap_or_else(|| "0.0.0.0:21117".to_string());
         match tokio::net::TcpListener::bind(&addr).await {
             Ok(l) => {
+                let direct_port = l.local_addr().map(|a| a.port()).unwrap_or(21117);
                 info!(%addr, "直连监听已开启（控制端：lanlink-client --direct <本机IP>:21117）");
                 let st = state.clone();
                 let ff = ffmpeg.clone();
@@ -419,6 +420,10 @@ async fn main() -> Result<()> {
                     if let Err(e) = serve_direct(st, ff, enc, l).await {
                         warn!(error = %e, "直连监听退出");
                     }
+                });
+                let st_lan = state.clone();
+                tokio::spawn(async move {
+                    serve_lan_discovery(st_lan, direct_port).await;
                 });
             }
             Err(e) => {
@@ -432,6 +437,36 @@ async fn main() -> Result<()> {
     }
 
     run_forever(state, ffmpeg, cfg, screen, encoder, args.once).await
+}
+
+/// 局域网 UDP 发现应答：监听 `0.0.0.0:21118`，收到 `LANLINK_DISCOVER_V1` 探测后
+/// 返回本机 `device_id`、`name` 与直连端口，供同一局域网的控制端在列表中直接点选连接。
+async fn serve_lan_discovery(state: Arc<HostState>, direct_port: u16) {
+    let sock = match tokio::net::UdpSocket::bind("0.0.0.0:21118").await {
+        Ok(s) => s,
+        Err(e) => {
+            warn!(error = %e, "局域网发现监听未开启（0.0.0.0:21118）");
+            return;
+        }
+    };
+    let mut buf = [0u8; 256];
+    loop {
+        let Ok((n, peer)) = sock.recv_from(&mut buf).await else {
+            continue;
+        };
+        if &buf[..n] != b"LANLINK_DISCOVER_V1" {
+            continue;
+        }
+        let snap = state.snapshot();
+        let reply = serde_json::json!({
+            "device_id": snap.device_id.unwrap_or_default(),
+            "name": snap.name,
+            "port": direct_port,
+        });
+        if let Ok(bytes) = serde_json::to_vec(&reply) {
+            let _ = sock.send_to(&bytes, peer).await;
+        }
+    }
 }
 
 /// 重连退避：1、2、4、8、15、30 秒，之后一直是 30 秒。

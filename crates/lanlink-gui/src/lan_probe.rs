@@ -4,8 +4,117 @@
 //! 端到端加密内网直连（不经过公网中继），否则无缝回落至公网中继。
 
 use serde::{Deserialize, Serialize};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::time::Duration;
+use std::collections::HashSet;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
+use std::sync::mpsc::{self, Receiver};
+use std::time::{Duration, Instant};
+
+pub const LAN_DISCOVER_PORT: u16 = 21118;
+pub const LAN_DISCOVER_MAGIC: &[u8] = b"LANLINK_DISCOVER_V1";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LanPeer {
+    pub device_id: String,
+    pub name: String,
+    pub addr: String,
+}
+
+#[derive(Deserialize)]
+struct LanDiscoverReply {
+    #[serde(default)]
+    device_id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    port: u16,
+}
+
+pub fn parse_lan_reply(raw: &[u8], src_ip: IpAddr) -> Option<LanPeer> {
+    let r: LanDiscoverReply = serde_json::from_slice(raw).ok()?;
+    if r.port == 0 {
+        return None;
+    }
+    let id = r.device_id.trim().to_string();
+    let name = r.name.trim().to_string();
+    if id.is_empty() && name.is_empty() {
+        return None;
+    }
+    let addr = match src_ip {
+        IpAddr::V4(v4) => format!("{v4}:{}", r.port),
+        IpAddr::V6(v6) => format!("[{v6}]:{}", r.port),
+    };
+    Some(LanPeer { device_id: id, name, addr })
+}
+
+fn candidate_broadcast_addrs() -> Vec<SocketAddr> {
+    let mut addrs = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push_ip = |ip: Ipv4Addr| {
+        if seen.insert(ip) {
+            addrs.push(SocketAddr::new(IpAddr::V4(ip), LAN_DISCOVER_PORT));
+        }
+    };
+    push_ip(Ipv4Addr::BROADCAST);
+    for probe_target in ["192.168.255.255:80", "10.255.255.255:80", "172.16.255.255:80"] {
+        if let Ok(s) = UdpSocket::bind("0.0.0.0:0") {
+            if s.connect(probe_target).is_ok() {
+                if let Ok(SocketAddr::V4(local)) = s.local_addr() {
+                    let o = local.ip().octets();
+                    if o[0] != 127 {
+                        push_ip(Ipv4Addr::new(o[0], o[1], o[2], 255));
+                    }
+                }
+            }
+        }
+    }
+    addrs
+}
+
+/// 通过 UDP 广播扫描同一局域网内开启直连监听的终端设备。
+pub fn discover_lan_peers(timeout: Duration, exclude_device_id: Option<&str>) -> Vec<LanPeer> {
+    let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else {
+        return Vec::new();
+    };
+    let _ = sock.set_broadcast(true);
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(80)));
+    for dst in candidate_broadcast_addrs() {
+        let _ = sock.send_to(LAN_DISCOVER_MAGIC, dst);
+    }
+
+    let exclude = exclude_device_id.map(str::trim).filter(|s| !s.is_empty());
+    let mut out = Vec::new();
+    let mut seen_addrs = HashSet::new();
+    let mut buf = [0u8; 1024];
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        match sock.recv_from(&mut buf) {
+            Ok((n, src)) => {
+                if let Some(peer) = parse_lan_reply(&buf[..n], src.ip()) {
+                    if let Some(ex) = exclude {
+                        if peer.device_id == ex {
+                            continue;
+                        }
+                    }
+                    if seen_addrs.insert(peer.addr.clone()) {
+                        out.push(peer);
+                    }
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name).then(a.device_id.cmp(&b.device_id)).then(a.addr.cmp(&b.addr)));
+    out
+}
+
+pub fn spawn_lan_scan(exclude_device_id: String) -> Receiver<Vec<LanPeer>> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let peers = discover_lan_peers(Duration::from_millis(450), Some(&exclude_device_id));
+        let _ = tx.send(peers);
+    });
+    rx
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedPeer {
@@ -152,5 +261,15 @@ mod tests {
         assert_eq!(peers[0].name, "A");
         assert_eq!(peers[0].lan_addr, "192.168.1.10:21117");
         assert_eq!(peers[0].os_user, "mis");
+    }
+
+    #[test]
+    fn parses_lan_discovery_reply_json() {
+        let raw = r#"{"device_id":"857134618","name":"麒麟真机","port":21117}"#.as_bytes();
+        let p = parse_lan_reply(raw, IpAddr::V4(Ipv4Addr::new(192, 168, 223, 15))).unwrap();
+        assert_eq!(p.device_id, "857134618");
+        assert_eq!(p.name, "麒麟真机");
+        assert_eq!(p.addr, "192.168.223.15:21117");
+        assert!(parse_lan_reply(br#"{"device_id":"1","name":"x","port":0}"#, IpAddr::V4(Ipv4Addr::LOCALHOST)).is_none());
     }
 }

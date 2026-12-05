@@ -279,6 +279,8 @@ pub struct App {
     refresh: Option<RefreshJob>,
     relay_nodes: Vec<relay_probe::RelayNode>,
     saved_peers: Vec<lan_probe::SavedPeer>,
+    lan_peers: Vec<lan_probe::LanPeer>,
+    lan_scan_rx: Option<Receiver<Vec<lan_probe::LanPeer>>>,
     probe_rx: Option<Receiver<Vec<relay_probe::ProbeResult>>>,
     probe_results: Vec<relay_probe::ProbeResult>,
     auto_pick_on_probe: bool,
@@ -329,6 +331,17 @@ impl App {
         } else {
             None
         };
+        let local_panel = LocalPanel::new();
+        let local_id_for_scan = local_panel
+            .info
+            .as_ref()
+            .map(|i| i.id.clone())
+            .unwrap_or_default();
+        let lan_scan_rx = if cfg.allow_lan_discovery {
+            Some(lan_probe::spawn_lan_scan(local_id_for_scan))
+        } else {
+            None
+        };
         Self {
             cfg_path,
             relay,
@@ -351,7 +364,7 @@ impl App {
             log: Vec::new(),
             alert: String::new(),
             tab: 0,
-            local: LocalPanel::new(),
+            local: local_panel,
             local_next: std::time::Instant::now(),
             relaunch,
             tray_quit,
@@ -363,6 +376,8 @@ impl App {
             refresh: None,
             relay_nodes,
             saved_peers: cfg.saved_peers,
+            lan_peers: Vec::new(),
+            lan_scan_rx,
             probe_rx,
             probe_results: Vec::new(),
             auto_pick_on_probe: !had_saved_relay,
@@ -589,7 +604,21 @@ impl App {
     /// `RvConn::connect` 的超时是 **10 秒**。以前它在 UI 线程里 `Command::output()` 等，
     /// 于是「中继地址填错 → 点刷新 → 整个窗口冻 10 秒」，桌面甚至弹「应用程序无响应」；
     /// 而按这个按钮的时刻，恰恰是地址还没填对的时候 —— 反馈越该来的时候越不来。
+    fn start_lan_scan(&mut self) {
+        if !self.allow_lan_discovery || self.lan_scan_rx.is_some() {
+            return;
+        }
+        let local_id = self
+            .local
+            .info
+            .as_ref()
+            .map(|i| i.id.clone())
+            .unwrap_or_default();
+        self.lan_scan_rx = Some(lan_probe::spawn_lan_scan(local_id));
+    }
+
     fn start_refresh(&mut self) {
+        self.start_lan_scan();
         if self.refresh.is_some() {
             // 已经在跑：重复点不排第二次（每次都要等满超时，排队只会更慢）。
             return;
@@ -1202,7 +1231,18 @@ impl eframe::App for App {
                 Err(TryRecvError::Disconnected) => {}
             }
         }
-        if self.refresh.is_some() || self.probe_rx.is_some() {
+        if let Some(rx) = self.lan_scan_rx.take() {
+            match rx.try_recv() {
+                Ok(peers) => {
+                    self.lan_peers = peers;
+                }
+                Err(TryRecvError::Empty) => {
+                    self.lan_scan_rx = Some(rx);
+                }
+                Err(TryRecvError::Disconnected) => {}
+            }
+        }
+        if self.refresh.is_some() || self.probe_rx.is_some() || self.lan_scan_rx.is_some() {
             root.ctx().request_repaint_after(std::time::Duration::from_millis(100));
         }
         if self.tray_quit.swap(false, Ordering::Relaxed) {
@@ -1629,6 +1669,19 @@ impl App {
                             self.launch(Mode::Term);
                         }
                     });
+                    if !self.direct.trim().is_empty() {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!("直连目标：{}（局域网免中转）", self.direct.trim()))
+                                    .small()
+                                    .color(egui::Color32::from_rgb(46, 170, 100)),
+                            );
+                            if ui.small_button("× 改走中继").clicked() {
+                                self.direct.clear();
+                                self.save_cfg();
+                            }
+                        });
+                    }
                     ui.collapsing("高级：系统账户认证 / 直连地址", |ui| {
                         ui.horizontal_wrapped(|ui| {
                             ui.label("系统账户");
@@ -1645,13 +1698,48 @@ impl App {
 
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    ui.strong("最近会话与在线设备");
+                    ui.strong("局域网与在线设备");
                     let busy = self.refresh.is_some();
                     if ui.add_enabled(!busy, egui::Button::new(if busy { "刷新中…" } else { "🔄 刷新设备" })).clicked() {
                         self.start_refresh();
                     }
+                    if self.allow_lan_discovery {
+                        let scanning = self.lan_scan_rx.is_some();
+                        if ui.add_enabled(!scanning, egui::Button::new(if scanning { "扫描中…" } else { "🔍 扫描局域网" })).clicked() {
+                            self.start_lan_scan();
+                        }
+                    }
                 });
                 ui.add_space(4.0);
+
+                if self.allow_lan_discovery && !self.lan_peers.is_empty() {
+                    ui.group(|ui| {
+                        ui.label(egui::RichText::new("局域网终端（点击直连，不走中继）").small().weak());
+                        let lan_snap = self.lan_peers.clone();
+                        ui.horizontal_wrapped(|ui| {
+                            for p in lan_snap {
+                                let title = if p.name.is_empty() {
+                                    format!("{} ({})", p.device_id, p.addr)
+                                } else if p.device_id.is_empty() {
+                                    format!("{} ({})", p.name, p.addr)
+                                } else {
+                                    format!("{} [{}] ({})", p.name, p.device_id, p.addr)
+                                };
+                                let selected = self.direct.trim() == p.addr
+                                    || (!p.device_id.is_empty() && self.device.trim() == p.device_id && self.direct.trim() == p.addr);
+                                if ui.selectable_label(selected, format!("● {title}")).clicked() {
+                                    if !p.device_id.is_empty() {
+                                        self.device = p.device_id.clone();
+                                    }
+                                    self.direct = p.addr.clone();
+                                    self.save_cfg();
+                                    self.status = format!("已选中局域网终端：{title}");
+                                }
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                }
 
                 if !self.saved_peers.is_empty() {
                     ui.group(|ui| {
@@ -1694,7 +1782,7 @@ impl App {
                             self.save_cfg();
                         }
                     });
-                } else if self.saved_peers.is_empty() {
+                } else if self.saved_peers.is_empty() && self.lan_peers.is_empty() {
                     ui.add_space(20.0);
                     ui.centered_and_justified(|ui| {
                         ui.label(egui::RichText::new("无最近会话，输入对方 ID 或点「刷新设备」开始连接！").weak());
@@ -2141,7 +2229,7 @@ fn main() {
         ..Default::default()
     };
     if let Err(e) = eframe::run_native(
-        "lanlink 远程控制 v0.12.0",
+        "lanlink 远程控制 v0.13.0",
         opts,
         Box::new(move |cc| {
             if let Ok(mut guard) = ui_ctx.lock() {
