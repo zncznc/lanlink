@@ -68,6 +68,12 @@ pub struct Overlay {
     pub phase: Phase,
     /// 阶段说明（断线原因 / 第几次重连）。
     pub note: String,
+    /// 传输协议标识（如 RELAY+CHACHA20 / DIRECT+CHACHA20）。
+    pub protocol: String,
+    /// 瞬时丢帧/丢包率（百分比 0..=100）。
+    pub loss_pct: f64,
+    /// 网络波动提示（高延迟 / 高丢包 / 重连中）。
+    pub jitter_warn: Option<String>,
 }
 
 impl Overlay {
@@ -101,6 +107,9 @@ impl Overlay {
         if self.locked {
             // 仅提示当前处于锁屏界面，不再暂停键鼠。
             s.push_str(" · 已锁屏");
+        }
+        if let Some(w) = &self.jitter_warn {
+            s.push_str(&format!(" · 网络波动({w})"));
         }
         // 断线/重连中排在锁屏之后：画面不动的时候，先解释「为什么不动」。
         if !self.phase.label().is_empty() {
@@ -142,6 +151,8 @@ struct App {
     capture: crate::capture::CaptureCtl,
     /// 启动参数 `--capture`：窗口建好即尝试进入捕获模式。
     capture_start: bool,
+    /// 右下角透明性能监控浮窗开关（F9 切换）。
+    hud_enabled: bool,
     /// 上报了多少条键鼠消息（收工时的证据数字）。
     input_sent: u64,
 }
@@ -173,6 +184,7 @@ impl App {
             wheel: WheelAccum::default(),
             capture: crate::capture::CaptureCtl::new(),
             capture_start,
+            hud_enabled: true,
             input_sent: 0,
         }
     }
@@ -302,6 +314,29 @@ impl App {
                 self.buf[drow + (ox + x) as usize] = (r << 16) | (g << 8) | b;
             }
         }
+        if self.hud_enabled {
+            let proto = if self.overlay.protocol.is_empty() {
+                "RELAY+CHACHA20"
+            } else {
+                self.overlay.protocol.as_str()
+            };
+            let tstr = crate::hud::format_hms_utc8();
+            let rtt_ms = (self.overlay.rtt_samples > 0)
+                .then_some(self.overlay.rtt_local_us as f64 / 1000.0);
+            let hud = crate::hud::HudData {
+                protocol: proto,
+                time_str: &tstr,
+                res_w: frame.width,
+                res_h: frame.height,
+                fps: self.overlay.fps,
+                host_fps: self.overlay.host_fps,
+                kbps: self.overlay.kbps,
+                rtt_ms,
+                loss_pct: self.overlay.loss_pct,
+                jitter_msg: self.overlay.jitter_warn.as_deref(),
+            };
+            crate::hud::draw_bottom_right_hud(&mut self.buf, ww, wh, &hud);
+        }
     }
 
     fn redraw(&mut self) {
@@ -374,9 +409,15 @@ impl App {
         let s = self.live.stats().snapshot();
         let el = self.overlay_since.elapsed().as_secs_f64().max(1e-6);
         let d_decoded = s.decoded.saturating_sub(self.prev.decoded) as f64;
+        let d_dropped = s.dropped.saturating_sub(self.prev.dropped) as f64;
         let d_bytes = s.bytes.saturating_sub(self.prev.bytes) as f64;
         self.overlay.fps = d_decoded / el;
         self.overlay.kbps = d_bytes * 8.0 / el / 1000.0;
+        self.overlay.loss_pct = if d_decoded + d_dropped > 0.0 {
+            (d_dropped * 100.0) / (d_decoded + d_dropped)
+        } else {
+            0.0
+        };
         self.overlay.dropped = s.dropped;
         self.overlay.first_frame_ms = (s.first_frame_ms > 0).then_some(s.first_frame_ms);
         self.overlay.host_fps = s.host_fps_x10 as f32 / 10.0;
@@ -393,6 +434,15 @@ impl App {
             // 不能因为它不说话就把用户的键鼠标成暂停。
             self.overlay.locked = h.known && h.locked;
         }
+        self.overlay.jitter_warn = if !self.overlay.phase.label().is_empty() {
+            Some("RECONNECTING".to_string())
+        } else if self.overlay.rtt_samples > 0 && self.overlay.rtt_local_us > 150_000 {
+            Some("HIGH RTT".to_string())
+        } else if self.overlay.loss_pct > 3.0 {
+            Some("PACKET LOSS".to_string())
+        } else {
+            None
+        };
         self.prev = s;
         self.overlay_since = std::time::Instant::now();
         window.set_title(&self.shown_title(ww, wh));
@@ -498,6 +548,17 @@ impl ApplicationHandler for App {
                 {
                     let want = !self.capture.enabled();
                     self.set_capture_on(want, "F8");
+                    return;
+                }
+                if event.state == ElementState::Pressed
+                    && !event.repeat
+                    && matches!(event.physical_key, PhysicalKey::Code(KeyCode::F9))
+                {
+                    self.hud_enabled = !self.hud_enabled;
+                    self.last_frame_at = None;
+                    if let Some(w) = &self.window {
+                        w.request_redraw();
+                    }
                     return;
                 }
                 let vk = match event.physical_key {

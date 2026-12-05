@@ -1172,6 +1172,11 @@ async fn main() -> Result<()> {
         let overlay = lanlink_client::window::Overlay {
             host_name: format!("{}({})", c.host.name, c.host.os),
             screen: (c.host.screen.w, c.host.screen.h),
+            protocol: if args.direct.is_some() {
+                "DIRECT+CHACHA20".to_string()
+            } else {
+                "RELAY+CHACHA20".to_string()
+            },
             ..Default::default()
         };
         println!(

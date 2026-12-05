@@ -25,6 +25,7 @@
 
 mod autostart;
 mod local;
+mod relay_probe;
 use local::LocalPanel;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
@@ -50,6 +51,31 @@ fn builtin_relay_preset() -> Option<(&'static str, &'static str, &'static str)> 
         .filter(|s| !s.is_empty())
         .unwrap_or("内置公网中继");
     Some((name, addr, key))
+}
+
+fn builtin_relay_nodes() -> Vec<relay_probe::RelayNode> {
+    let mut nodes = Vec::new();
+    if let Some((name, addr, key)) = builtin_relay_preset() {
+        nodes.push(relay_probe::RelayNode {
+            name: name.to_string(),
+            addr: addr.to_string(),
+            key: key.to_string(),
+        });
+    }
+    let addr2 = option_env!("LANLINK_BUILTIN_RELAY_2").unwrap_or("").trim();
+    if !addr2.is_empty() {
+        let key2 = option_env!("LANLINK_BUILTIN_RELAY_2_KEY").unwrap_or("").trim();
+        let name2 = option_env!("LANLINK_BUILTIN_RELAY_2_NAME")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("备用公网中继");
+        nodes.push(relay_probe::RelayNode {
+            name: name2.to_string(),
+            addr: addr2.to_string(),
+            key: key2.to_string(),
+        });
+    }
+    nodes
 }
 
 fn resolve_initial_relay(
@@ -108,6 +134,9 @@ struct GuiConfig {
     /// 关闭主窗口时最小化到后台托盘常驻（默认开启）。
     #[serde(default = "default_true")]
     background_resident: bool,
+    /// 已配置的多 VPS 中继节点列表（用于启动测速优选与热切换）。
+    #[serde(default)]
+    relay_nodes: Vec<relay_probe::RelayNode>,
 }
 
 impl Default for GuiConfig {
@@ -120,6 +149,7 @@ impl Default for GuiConfig {
             remember_pw: false,
             password: String::new(),
             background_resident: true,
+            relay_nodes: Vec::new(),
         }
     }
 }
@@ -183,6 +213,13 @@ pub struct App {
     /// 连不上时最长等 10 秒 —— UI 线程卡 10 秒，桌面就会判窗口「无响应」，
     /// 而按这个按钮的时刻恰恰是「地址可能还没填对」的时候。
     refresh: Option<RefreshJob>,
+    relay_nodes: Vec<relay_probe::RelayNode>,
+    probe_rx: Option<Receiver<Vec<relay_probe::ProbeResult>>>,
+    probe_results: Vec<relay_probe::ProbeResult>,
+    show_add_node: bool,
+    new_node_name: String,
+    new_node_addr: String,
+    new_node_key: String,
 }
 
 impl App {
@@ -191,6 +228,12 @@ impl App {
         let cfg = load_cfg(&cfg_path);
         let (relay, relay_key) =
             resolve_initial_relay(&cfg.relay, &cfg.relay_key, builtin_relay_preset());
+        let relay_nodes = relay_probe::merge_relay_nodes(builtin_relay_nodes(), &cfg.relay_nodes);
+        let probe_rx = if !relay_nodes.is_empty() {
+            Some(relay_probe::spawn_probe(relay_nodes.clone()))
+        } else {
+            None
+        };
         Self {
             cfg_path,
             relay,
@@ -209,7 +252,7 @@ impl App {
             fps: String::new(),
             scale: String::new(),
             devices: Vec::new(),
-            status: "就绪。填中继地址，点「刷新设备」。".to_string(),
+            status: "就绪。正在对中继节点自动测速优选…".to_string(),
             log: Vec::new(),
             alert: String::new(),
             tab: 0,
@@ -223,6 +266,13 @@ impl App {
             child: None,
             child_term: false,
             refresh: None,
+            relay_nodes,
+            probe_rx,
+            probe_results: Vec::new(),
+            show_add_node: false,
+            new_node_name: String::new(),
+            new_node_addr: String::new(),
+            new_node_key: String::new(),
         }
     }
 
@@ -264,6 +314,7 @@ impl App {
             remember_pw: self.remember_pw,
             password: if self.remember_pw { self.password.clone() } else { String::new() },
             background_resident: self.background_resident,
+            relay_nodes: self.relay_nodes.clone(),
         };
         let _ = std::fs::create_dir_all(Self::cfg_dir());
         let _ = std::fs::write(&self.cfg_path, serde_json::to_string_pretty(&cfg).unwrap_or_default());
@@ -936,7 +987,40 @@ impl eframe::App for App {
         root.ctx().request_repaint_after(std::time::Duration::from_millis(1000));
         // 刷新任务的结果在这一帧落地；在跑的时候 100 ms 醒一次，让「已 N 秒」真的在走。
         self.poll_refresh();
-        if self.refresh.is_some() {
+        if let Some(rx) = self.probe_rx.take() {
+            match rx.try_recv() {
+                Ok(results) => {
+                    self.probe_results = results;
+                    if let Some(best_i) = relay_probe::pick_best_index(&self.probe_results) {
+                        let best = self.probe_results[best_i].clone();
+                        let ms = best.rtt_ms.unwrap_or(0);
+                        apply_relay_preset(
+                            &mut self.relay,
+                            &mut self.relay_key,
+                            &mut self.direct,
+                            &best.node.addr,
+                            &best.node.key,
+                        );
+                        self.save_cfg();
+                        if ms > 180 {
+                            self.status = format!("⚠ 测速完成：{} ({ms}ms，延迟偏高有波动)", best.node.name);
+                        } else {
+                            self.status = format!("已自动优选最佳中继：{} ({ms}ms)", best.node.name);
+                        }
+                        if self.refresh.is_none() {
+                            self.start_refresh();
+                        }
+                    } else if !self.probe_results.is_empty() {
+                        self.status = "⚠ 所有预设中继节点均超时不可达，请检查网络或切换节点。".to_string();
+                    }
+                }
+                Err(TryRecvError::Empty) => {
+                    self.probe_rx = Some(rx);
+                }
+                Err(TryRecvError::Disconnected) => {}
+            }
+        }
+        if self.refresh.is_some() || self.probe_rx.is_some() {
             root.ctx().request_repaint_after(std::time::Duration::from_millis(100));
         }
         if self.tray_quit.swap(false, Ordering::Relaxed) {
@@ -1119,27 +1203,48 @@ impl eframe::App for App {
                             self.start_refresh();
                         }
                     });
-                    if let Some((preset_name, preset_addr, preset_key)) = builtin_relay_preset() {
+                    if !self.relay_nodes.is_empty() || self.show_add_node {
                         ui.horizontal_wrapped(|ui| {
-                            ui.label("快速选择：");
-                            let is_active = self.relay.trim() == preset_addr
-                                && self.relay_key == preset_key
-                                && self.direct.trim().is_empty();
+                            ui.label("中继节点：");
+                            let nodes = self.relay_nodes.clone();
+                            for node in nodes {
+                                let rtt_tag = self
+                                    .probe_results
+                                    .iter()
+                                    .find(|r| r.node.addr == node.addr)
+                                    .map(|r| match r.rtt_ms {
+                                        Some(ms) => format!(" ({ms}ms)"),
+                                        None => " (超时)".to_string(),
+                                    })
+                                    .unwrap_or_default();
+                                let is_active = relay_probe::normalize_relay_addr(&self.relay) == node.addr
+                                    && self.direct.trim().is_empty();
+                                if ui
+                                    .selectable_label(is_active, format!("{}{}", node.name, rtt_tag))
+                                    .clicked()
+                                {
+                                    apply_relay_preset(
+                                        &mut self.relay,
+                                        &mut self.relay_key,
+                                        &mut self.direct,
+                                        &node.addr,
+                                        &node.key,
+                                    );
+                                    self.save_cfg();
+                                    if self.refresh.is_none() {
+                                        self.start_refresh();
+                                    }
+                                }
+                            }
+                            let probing = self.probe_rx.is_some();
                             if ui
-                                .selectable_label(is_active, format!("{preset_name}（免填调用）"))
+                                .add_enabled(!probing, egui::Button::new(if probing { "测速中…" } else { "测速优选" }))
                                 .clicked()
                             {
-                                apply_relay_preset(
-                                    &mut self.relay,
-                                    &mut self.relay_key,
-                                    &mut self.direct,
-                                    preset_addr,
-                                    preset_key,
-                                );
-                                self.save_cfg();
-                                if self.refresh.is_none() {
-                                    self.start_refresh();
-                                }
+                                self.probe_rx = Some(relay_probe::spawn_probe(self.relay_nodes.clone()));
+                            }
+                            if ui.button(if self.show_add_node { "收起添加" } else { "+ 添加VPS" }).clicked() {
+                                self.show_add_node = !self.show_add_node;
                             }
                             if ui.button("清空（仅内网直连）").clicked() {
                                 self.relay.clear();
@@ -1149,6 +1254,35 @@ impl eframe::App for App {
                                 self.status = "已清空默认中继，可填写「直连地址」直连。".to_string();
                             }
                         });
+                        if self.show_add_node {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label("名称");
+                                ui.add(egui::TextEdit::singleline(&mut self.new_node_name).desired_width(90.0).hint_text("如 备用VPS"));
+                                ui.label("地址");
+                                ui.add(egui::TextEdit::singleline(&mut self.new_node_addr).desired_width(150.0).hint_text("IP 或 IP:21116"));
+                                ui.label("密钥");
+                                ui.add(egui::TextEdit::singleline(&mut self.new_node_key).password(true).desired_width(110.0));
+                                if ui.button("保存并测速").clicked() {
+                                    let addr = relay_probe::normalize_relay_addr(&self.new_node_addr);
+                                    if !addr.is_empty() {
+                                        let node = relay_probe::RelayNode {
+                                            name: self.new_node_name.trim().to_string(),
+                                            addr,
+                                            key: self.new_node_key.trim().to_string(),
+                                        };
+                                        self.relay_nodes = relay_probe::merge_relay_nodes(self.relay_nodes.clone(), &[node]);
+                                        self.new_node_name.clear();
+                                        self.new_node_addr.clear();
+                                        self.new_node_key.clear();
+                                        self.show_add_node = false;
+                                        self.save_cfg();
+                                        self.probe_rx = Some(relay_probe::spawn_probe(self.relay_nodes.clone()));
+                                    }
+                                }
+                            });
+                        }
+                    } else if ui.button("+ 添加VPS节点").clicked() {
+                        self.show_add_node = true;
                     }
                     // 直连：填了就绕开中继。放这一行而不是新开一页，是因为它只是"换地址写法"，
                     // 下面的选项、口令、按钮全部照用。
@@ -1440,7 +1574,7 @@ fn main() {
         ..Default::default()
     };
     if let Err(e) = eframe::run_native(
-        "lanlink 远程控制 v0.6.0",
+        "lanlink 远程控制 v0.7.0",
         opts,
         Box::new(move |cc| {
             if let Ok(mut guard) = ui_ctx.lock() {

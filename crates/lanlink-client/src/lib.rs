@@ -18,6 +18,7 @@ pub mod connect;
 pub mod control;
 pub mod forward;
 pub mod fsx;
+pub mod hud;
 pub mod recent;
 pub mod tree;
 pub mod inject;
