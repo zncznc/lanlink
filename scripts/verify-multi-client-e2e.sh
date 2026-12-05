@@ -19,25 +19,25 @@
 #   只有两条以上真连接同时压才看得出来；本机的假被控端造不出真 X11/x264。
 #
 # 用法：
-#   UULAN_CLIENT=D:/uulan-bin/uulan-client.exe bash scripts/verify-multi-client-e2e.sh
-# 可覆盖：KYLIN_TARGET / KYLIN_IP / UULAN_MC_PORT(默认 21987) / UULAN_MC_LP1(默认 23361)
-#         UULAN_MC_BYTES(默认 1048576) / UULAN_MC_SECONDS(默认 20)
+#   LANLINK_CLIENT=D:/lanlink-bin/lanlink-client.exe bash scripts/verify-multi-client-e2e.sh
+# 可覆盖：KYLIN_TARGET / KYLIN_IP / LANLINK_MC_PORT(默认 21987) / LANLINK_MC_LP1(默认 23361)
+#         LANLINK_MC_BYTES(默认 1048576) / LANLINK_MC_SECONDS(默认 20)
 # 退出码：0 = 全过；1 = 断言失败（产品问题）；2 = 台架/环境给不出判据（别记成产品缺陷）。
 set -u
 
 KY="${KYLIN_TARGET:-kylin}"
 KY_IP="${KYLIN_IP:-192.168.223.15}"
-PORT="${UULAN_MC_PORT:-21987}"
+PORT="${LANLINK_MC_PORT:-21987}"
 E1=$((PORT + 1))                        # 三个会话共同打这一个回环 echo 目标
-LP1="${UULAN_MC_LP1:-23361}"
+LP1="${LANLINK_MC_LP1:-23361}"
 LP2=$((LP1 + 1))
 LP3=$((LP1 + 2))
-BYTES="${UULAN_MC_BYTES:-1048576}"
-SECS="${UULAN_MC_SECONDS:-20}"
-CLI="${UULAN_CLIENT:?要 UULAN_CLIENT=<工作区外的 Windows 控制端 exe，D:/ 形式>}"
+BYTES="${LANLINK_MC_BYTES:-1048576}"
+SECS="${LANLINK_MC_SECONDS:-20}"
+CLI="${LANLINK_CLIENT:?要 LANLINK_CLIENT=<工作区外的 Windows 控制端 exe，D:/ 形式>}"
 TS=$(date +%Y%m%d-%H%M%S)
-WORKW="D:/uulan-bin/mc.$TS"
-WORKK="/tmp/uulan-mc.$TS"
+WORKW="D:/lanlink-bin/mc.$TS"
+WORKK="/tmp/lanlink-mc.$TS"
 NO_COLOR=1
 export NO_COLOR
 
@@ -55,7 +55,7 @@ mkdir -p "$WORKW" || env_out "建不了 $WORKW"
 cat > "$WORKW/remote.sh" <<'RSH'
 #!/usr/bin/env bash
 set -u
-BIN="$HOME/.local/uulan/src/target/release"
+BIN="$HOME/.local/lanlink/src/target/release"
 WORK="$1"; PORT="$2"; E1="$3"
 export DISPLAY=:0
 mkdir -p "$WORK" || exit 1
@@ -92,7 +92,7 @@ SZH=$(xdpyinfo 2>/dev/null | awk '/dimensions:/{split($2,a,"x"); print a[2]; exi
 echo "${SZW:-0}x${SZH:-0}" > "$WORK/screen"
 (
   while true; do
-    "$BIN/uulan-server" --bind "0.0.0.0:$PORT" --state "$WORK/devices.json" >>"$WORK/server.log" 2>&1 &
+    "$BIN/lanlink-server" --bind "0.0.0.0:$PORT" --state "$WORK/devices.json" >>"$WORK/server.log" 2>&1 &
     sp=$!
     echo "$sp" > "$WORK/srvpid"
     wait "$sp"
@@ -104,7 +104,7 @@ for _ in $(seq 1 100); do
   (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null && { exec 3>&-; break; }
   sleep 0.1
 done
-RUST_LOG=info NO_COLOR=1 "$BIN/uulan-host" --server "127.0.0.1:$PORT" --config "$WORK/host.json" \
+RUST_LOG=info NO_COLOR=1 "$BIN/lanlink-host" --server "127.0.0.1:$PORT" --config "$WORK/host.json" \
   --capture "x11::0.0" --name mc-bench >"$WORK/host.log" 2>&1 &
 echo $! >> "$WORK/supid"
 echo $! > "$WORK/hostpid"
@@ -131,10 +131,10 @@ fi
 if [ -f "$W/srvpid" ]; then kill "$(cat "$W/srvpid")" 2>/dev/null; fi
 if [ -f "$W/port" ]; then
   P=$(cat "$W/port")
-  for pid in $(pgrep -f "uulan-server --bind 0.0.0.0:$P" 2>/dev/null); do kill "$pid" 2>/dev/null; done
+  for pid in $(pgrep -f "lanlink-server --bind 0.0.0.0:$P" 2>/dev/null); do kill "$pid" 2>/dev/null; done
 fi
-for pid in $(pgrep -x uulan-client 2>/dev/null); do
-  tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -q "uulan-mc" && kill "$pid" 2>/dev/null
+for pid in $(pgrep -x lanlink-client 2>/dev/null); do
+  tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -q "lanlink-mc" && kill "$pid" 2>/dev/null
 done
 # 口令落盘纪律：台架目录里的 pw / host.json 收尾就删，别在 /tmp 留现网口令副本
 python3 - "$W" <<'PY'
@@ -369,8 +369,8 @@ else
 fi
 ALIVE=$(ssh "$KY" "kill -0 $HOSTPID0 2>/dev/null && echo YES || echo NO" 2>/dev/null | tail -1)
 [ "$ALIVE" = "YES" ] && ok "被控端进程仍是同一个 PID $HOSTPID0（没崩、没被拉起）" || bad "被控端进程不在了（原 PID $HOSTPID0）"
-NCL=$(ssh "$KY" "pgrep -c -x uulan-client || true" 2>/dev/null | tail -1)
-[ "${NCL:-0}" = "0" ] && ok "真机上没有残留的 uulan-client" || skip "真机上还有 ${NCL} 个 uulan-client（可能是别的会话）"
+NCL=$(ssh "$KY" "pgrep -c -x lanlink-client || true" 2>/dev/null | tail -1)
+[ "${NCL:-0}" = "0" ] && ok "真机上没有残留的 lanlink-client" || skip "真机上还有 ${NCL} 个 lanlink-client（可能是别的会话）"
 
 echo
 echo "==== 结果：$PASS 通过 / $FAIL 失败 / $SKIP 跳过 ===="

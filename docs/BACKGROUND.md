@@ -1,4 +1,4 @@
-# uulan · 背景与外部借鉴
+# lanlink · 背景与外部借鉴
 
 > 记录时间：2026-11-01。项目处于暂停状态（夜间批已停），本文只是归档背景，不含代码改动。
 
@@ -14,17 +14,17 @@
 3. **Linux 版本排期靠后**，作者的说法是"多点人力出来搞 Linux 版本，快点端上来"；
 4. 无广告工具免费运营两三年难以持续，商业化本身被这位用户期待。
 
-### 对 uulan 的意义（为什么值得记）
+### 对 lanlink 的意义（为什么值得记）
 
-这三点恰好落在 uulan 已经做完并**在真麒麟上验过**的地方：
+这三点恰好落在 lanlink 已经做完并**在真麒麟上验过**的地方：
 
-| UU 的短板 | uulan 现状（真机实测） |
+| UU 的短板 | lanlink 现状（真机实测） |
 |---|---|
 | Linux 版本靠后 | 被控端本来就是麒麟 V10 SP1；控制端在麒麟上也能编、能装、能跑（29.7 fps / `painted=870` / 相关系数 0.9998） |
 | 终端可能收费 | PTY 终端已通：真 ConPTY（Windows）与真 `/dev/pts`+termios+SIGHUP→SIGKILL（麒麟），退出码原样回来 |
-| 跨境成本高 | uulan 定位物理隔离**内网**，中继自建、可直连，不存在跨境成本 |
+| 跨境成本高 | lanlink 定位物理隔离**内网**，中继自建、可直连，不存在跨境成本 |
 
-**不要过度解读**：这是市场动向的参考，不是立项理由。uulan 的立项理由是内网环境里没有可用的合规远控。
+**不要过度解读**：这是市场动向的参考，不是立项理由。lanlink 的立项理由是内网环境里没有可用的合规远控。
 
 ## 二、技术借鉴：vercel-labs/agent-desktop
 
@@ -47,10 +47,10 @@
    `clipboard-get` / `clipboard-set` / `clipboard-clear`，以及 `check`/`uncheck`/`expand`/`collapse`
    这类语义动作。Hermes 的 `computer_use` 目前没有通知类动作，剪贴板要靠 PowerShell 绕。
 
-### 对 uulan 注入层的直接启示
+### 对 lanlink 注入层的直接启示
 
 第 1 条与 **M3 的键鼠注入**是同一个问题：注入动作必须**可安全重放**，且"这次注入到底生效没有"
-不能靠调用方猜。uulan 现在被控端用 `InputStats`（移动/按键/点击/滚轮 + 未送出 + 被控端拒绝）回报，
+不能靠调用方猜。lanlink 现在被控端用 `InputStats`（移动/按键/点击/滚轮 + 未送出 + 被控端拒绝）回报，
 方向是对的；若要继续做，可以照这个思路把"**这次操作是否幂等、失败能否重试**"写进协议回执，
 而不是让控制端凭经验重发。
 
@@ -58,5 +58,5 @@
 
 - 推文：`https://x.com/cheery9998/status/2116795015141990864`（内容为二手转述 + 一条引用推文）
 - 仓库：`https://github.com/vercel-labs/agent-desktop`
-- 我们的对应实现：Hermes skill `computer-use`（`computer_use` 动作词表）、uulan 的
-  `crates/uulan-protocol/src/msg.rs`（`C2H::Mouse*`/`Key*`）与 `crates/uulan-host/src/input/`
+- 我们的对应实现：Hermes skill `computer-use`（`computer_use` 动作词表）、lanlink 的
+  `crates/lanlink-protocol/src/msg.rs`（`C2H::Mouse*`/`Key*`）与 `crates/lanlink-host/src/input/`

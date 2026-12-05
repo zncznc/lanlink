@@ -9,8 +9,8 @@
 # （2026-11-22 首次人工验收时就是这么判的，这里把它固化成脚本。）
 #
 # 用法：bash scripts/verify-gui-term-e2e.sh
-# 前置：· 这台机器就是被控端本身（有 ~/.config/uulan/host.json，正式服务在跑或不在跑都行）；
-#       · ~/.local/uulan/bin/uulan-gui 与 uulan-client 都是 HEAD 构建；
+# 前置：· 这台机器就是被控端本身（有 ~/.config/lanlink/host.json，正式服务在跑或不在跑都行）；
+#       · ~/.local/lanlink/bin/lanlink-gui 与 lanlink-client 都是 HEAD 构建；
 #       · 必须在图形会话里（DISPLAY=:0），xdotool / ffmpeg / 一个终端模拟器可用。
 # 退出码：0 = 全过；1 = 断言失败（产品问题）；2 = 环境给不出判据（别记成产品缺陷）。
 #
@@ -19,12 +19,12 @@
 set -u
 export DISPLAY="${DISPLAY:-:0}"
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
-BIN="${UULAN_BIN:-$HOME/.local/uulan/bin}"
-GUI="$BIN/uulan-gui"
-CLI="$BIN/uulan-client"
-CFG="$HOME/.config/uulan"
+BIN="${LANLINK_BIN:-$HOME/.local/lanlink/bin}"
+GUI="$BIN/lanlink-gui"
+CLI="$BIN/lanlink-client"
+CFG="$HOME/.config/lanlink"
 RID="$(date +%Y%m%d-%H%M%S)"
-MARK="/tmp/uulan-gui-term-$RID.txt"
+MARK="/tmp/lanlink-gui-term-$RID.txt"
 LOG="$CFG/gui-actions.log"
 
 PASS=0; FAIL=0; SKIP=0
@@ -47,10 +47,10 @@ done
 # 判「终端窗口起来了」不能靠 pgrep -x <终端名>：x-terminal-emulator 是 alternatives 的壳
 # （readlink 指到 mate-terminal.wrapper），而内核 comm 只留 15 字符（`mate-terminal.w`），
 # 按全名精确匹配必然落空 —— 第一版就吃了这个假红。判据改成**控制端进程的 argv**：
-# 只有「终端把控制端拉起来」才会出现 `uulan-client … --term`。
-term_client_pid() { pgrep -f "uulan-client.*--term" 2>/dev/null | grep -v "^$$\$" | head -1; }
-term_client_pids() { pgrep -f "uulan-client.*--term" 2>/dev/null | tr '\n' ' '; }
-term_host_pid()   { pgrep -f "terminal.*-e .*uulan-client.*--term|-x .*uulan-client.*--term" 2>/dev/null | head -1; }
+# 只有「终端把控制端拉起来」才会出现 `lanlink-client … --term`。
+term_client_pid() { pgrep -f "lanlink-client.*--term" 2>/dev/null | grep -v "^$$\$" | head -1; }
+term_client_pids() { pgrep -f "lanlink-client.*--term" 2>/dev/null | tr '\n' ' '; }
+term_host_pid()   { pgrep -f "terminal.*-e .*lanlink-client.*--term|-x .*lanlink-client.*--term" 2>/dev/null | head -1; }
 echo "      面板=$GUI 终端=$TERM_BIN 标记=$MARK"
 # 上一轮遗留的 --term 进程会让「这次真的拉起来了」变成假绿：先清掉，清不掉就别跑。
 STALE=$(term_client_pids)
@@ -65,15 +65,15 @@ fi
 BK=""
 restore() {
   # 收尾：停面板 → 还原 gui.json → 重启面板（留一台在跑，与验收前一致）
-  for p in $(pgrep -x uulan-gui); do kill "$p" 2>/dev/null; done
+  for p in $(pgrep -x lanlink-gui); do kill "$p" 2>/dev/null; done
   sleep 1
   if [ -n "${BK:-}" ] && [ -f "$BK" ]; then cp -a "$BK" "$CFG/gui.json"; fi
   # 备份用完就删：每跑一轮留一个 gui.json.bak-<RID> 会在配置目录里越堆越多。
   [ -n "${BK:-}" ] && python3 -c "import os,sys; p=sys.argv[1]; os.remove(p) if os.path.exists(p) else None" "$BK" 2>/dev/null
   # 面板按设计会把口令写进 gui-current.pw（0600）。台架预置的是生产口令，收尾一并删掉：
   # gui.json 已还原成不含口令的默认，面板下次真要口令时会自己重写。
-  python3 -c "import os;p=os.path.expanduser('~/.config/uulan/gui-current.pw');os.remove(p) if os.path.exists(p) else None" 2>/dev/null
-  setsid nohup "$GUI" >/tmp/uulan-gui-after-$RID.log 2>&1 < /dev/null &
+  python3 -c "import os;p=os.path.expanduser('~/.config/lanlink/gui-current.pw');os.remove(p) if os.path.exists(p) else None" 2>/dev/null
+  setsid nohup "$GUI" >/tmp/lanlink-gui-after-$RID.log 2>&1 < /dev/null &
   rm -f "$MARK" 2>/dev/null
 }
 trap restore EXIT
@@ -82,7 +82,7 @@ echo "== 1. 预置表单（口令从 host.json 读，不上屏）=="
 [ -f "$CFG/gui.json" ] && { BK="$CFG/gui.json.bak-$RID"; cp -a "$CFG/gui.json" "$BK"; }
 python3 - <<'PY' || env_out "写不了 gui.json（权限？）"
 import json, os
-cfg = os.path.expanduser('~/.config/uulan')
+cfg = os.path.expanduser('~/.config/lanlink')
 host = json.load(open(os.path.join(cfg, 'host.json')))
 g = {"relay": "127.0.0.1:21116", "device": host.get('device_id', ''), "direct": "",
      "remember_pw": True, "password": host['password']}
@@ -92,14 +92,14 @@ PY
 echo "      表单已预置（设备 ID + 记住口令；口令不进 argv）"
 
 echo "== 2. 起面板 =="
-for p in $(pgrep -x uulan-gui); do kill "$p" 2>/dev/null; done
+for p in $(pgrep -x lanlink-gui); do kill "$p" 2>/dev/null; done
 sleep 1
-pgrep -x uulan-gui >/dev/null && env_out "旧面板杀不掉（按 PID 查 comm 截断问题）"
-shots="$HOME/.cache/uulan-verify"; mkdir -p "$shots"
-setsid nohup "$GUI" >/tmp/uulan-gui-$RID.log 2>&1 < /dev/null &
+pgrep -x lanlink-gui >/dev/null && env_out "旧面板杀不掉（按 PID 查 comm 截断问题）"
+shots="$HOME/.cache/lanlink-verify"; mkdir -p "$shots"
+setsid nohup "$GUI" >/tmp/lanlink-gui-$RID.log 2>&1 < /dev/null &
 sleep 6
-PID=$(pgrep -x uulan-gui | head -1)
-[ -n "${PID:-}" ] || env_out "面板没起来（看 /tmp/uulan-gui-$RID.log）"
+PID=$(pgrep -x lanlink-gui | head -1)
+[ -n "${PID:-}" ] || env_out "面板没起来（看 /tmp/lanlink-gui-$RID.log）"
 WID=$(xdotool search --pid "$PID" 2>/dev/null | head -1)
 [ -n "${WID:-}" ] || env_out "面板进程在，但找不到窗口（GL 起不来？）"
 ok "面板起来了（PID $PID，窗口 $WID）"
@@ -123,7 +123,7 @@ for _ in $(seq 1 20); do
 done
 if [ -n "${CPID:-}" ]; then
   ok "终端把控制端拉起来了（控制端 PID $CPID）"
-  pgrep -af "uulan-client.*--term" | grep -q -- "--password-file" \
+  pgrep -af "lanlink-client.*--term" | grep -q -- "--password-file" \
     && ok "argv 里有口令文件、没有明文口令（与桌面模式同一条纪律）" \
     || skip "argv 形状不像本面板拼的（人工起的会话？）"
   TPID=$(term_host_pid)
@@ -133,7 +133,7 @@ else
 fi
 NEWLOG=$(tail -n +$((LOG_BEFORE + 1)) "$LOG" 2>/dev/null | grep "执行：")
 echo "      面板新行：$(echo "$NEWLOG" | tr '\n' ' ')"
-echo "$NEWLOG" | grep -qE "-e uulan-client|-x .*uulan-client" \
+echo "$NEWLOG" | grep -qE "-e lanlink-client|-x .*lanlink-client" \
   && ok "面板的「最近的动作」记的是「终端 -e 控制端 …」" \
   || bad "面板动作行不像终端宿主：${NEWLOG:-（没有新行）}"
 
@@ -142,7 +142,7 @@ TWID=""
 [ -n "${CPID:-}" ] && TWID=$(xdotool search --pid "$CPID" 2>/dev/null | tail -1)
 if [ -n "${TWID:-}" ]; then
   xdotool windowactivate "$TWID"; sleep 1
-  xdotool type --delay 40 "echo UULAN-GUI-TERM-OK > $MARK"
+  xdotool type --delay 40 "echo LANLINK-GUI-TERM-OK > $MARK"
   xdotool key Return
   for _ in $(seq 1 15); do sleep 1; [ -f "$MARK" ] && break; done
   if [ -f "$MARK" ]; then
@@ -168,7 +168,7 @@ if [ -n "${TWID:-}" ]; then
   xdotool key Return
 fi
 CLOSED=0
-for _ in $(seq 1 20); do sleep 1; pgrep -f "uulan-client.*--term" > /dev/null || { CLOSED=1; break; }; done
+for _ in $(seq 1 20); do sleep 1; pgrep -f "lanlink-client.*--term" > /dev/null || { CLOSED=1; break; }; done
 [ "$CLOSED" = "1" ] && ok "终端里那条会话结束了（--term 进程退出）" || bad "exit 5 之后 --term 进程还在"
 for _ in $(seq 1 15); do
   tail -n +$((LINES_BEFORE + 1)) "$LOG" 2>/dev/null | grep -q "远端终端窗口已关闭" && break
@@ -184,11 +184,11 @@ echo "== 6. 桌面模式回归（同一条 spawn 路径，改过就必须一起�
 DESK_OK=0
 # 干净的窗口：上一阶段结束时面板可能挂着一条红字提示，那会把按钮行顶下去，
 # 按固定相对坐标点就会落空（第二版就吃了这个假红）。
-for p in $(pgrep -x uulan-gui); do kill "$p" 2>/dev/null; done
+for p in $(pgrep -x lanlink-gui); do kill "$p" 2>/dev/null; done
 sleep 1
-setsid nohup "$GUI" >/tmp/uulan-gui-desk-$RID.log 2>&1 < /dev/null &
+setsid nohup "$GUI" >/tmp/lanlink-gui-desk-$RID.log 2>&1 < /dev/null &
 sleep 6
-PID=$(pgrep -x uulan-gui | head -1)
+PID=$(pgrep -x lanlink-gui | head -1)
 WID=$(xdotool search --pid "$PID" 2>/dev/null | head -1)
 if [ -z "${WID:-}" ]; then
   skip "新面板没有窗口，跳过桌面模式回归"
@@ -196,18 +196,18 @@ else
   xdotool windowsize "$WID" 1100 780; sleep 2
   eval "$(xdotool getwindowgeometry --shell "$WID")"
   xdotool mousemove $((X + 110)) $((Y + 355)) click 1
-  for _ in $(seq 1 25); do sleep 1; pgrep -x uulan-client >/dev/null && break; done
-  if pgrep -x uulan-client >/dev/null; then
+  for _ in $(seq 1 25); do sleep 1; pgrep -x lanlink-client >/dev/null && break; done
+  if pgrep -x lanlink-client >/dev/null; then
     ok "桌面模式起了控制端进程"
     # 画面统计是**会话收尾时**才落盘的（`窗口已关闭。收到 AU … 解出帧 …`），
     # 所以先让它跑够十几秒，再关窗，然后才读数 —— 中途读日志只会读到「已连上」。
     sleep 14
-    CWID=$(xdotool search --pid "$(pgrep -x uulan-client | head -1)" 2>/dev/null | tail -1)
+    CWID=$(xdotool search --pid "$(pgrep -x lanlink-client | head -1)" 2>/dev/null | tail -1)
     if [ -n "${CWID:-}" ] && command -v wmctrl >/dev/null; then wmctrl -ic "$CWID"; fi
-    for _ in $(seq 1 10); do sleep 1; pgrep -x uulan-client >/dev/null || break; done
-    if pgrep -x uulan-client >/dev/null; then
+    for _ in $(seq 1 10); do sleep 1; pgrep -x lanlink-client >/dev/null || break; done
+    if pgrep -x lanlink-client >/dev/null; then
       # 台架收尾：WM 关不掉就直接结束它（这一步验的不是关窗，别让它挡住汇总）
-      for p in $(pgrep -x uulan-client); do kill "$p" 2>/dev/null; done
+      for p in $(pgrep -x lanlink-client); do kill "$p" 2>/dev/null; done
       sleep 2
     fi
     SESS=$(sed -E 's/\x1b\[[0-9;]*m//g' "$CFG/gui-session.log" 2>/dev/null | grep "窗口已关闭")

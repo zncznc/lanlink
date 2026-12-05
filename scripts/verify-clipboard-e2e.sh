@@ -12,15 +12,15 @@
 # 退出码：0 = 剪贴板确实同步了；1 = 断言失败；2 = 环境问题；3 = 跳过（非文本剪贴板）
 set -u
 
-PORT="${UULAN_PORT:-21993}"
-WORK="${UULAN_STAGE:-D:/uulan-bin/clip-e2e-$(date +%Y%m%d-%H%M%S)}"
+PORT="${LANLINK_PORT:-21993}"
+WORK="${LANLINK_STAGE:-D:/lanlink-bin/clip-e2e-$(date +%Y%m%d-%H%M%S)}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 export NO_COLOR=1
 
 mkdir -p "$WORK" || exit 2
-cp -f "$ROOT"/target/release/uulan-server.exe \
-      "$ROOT"/target/release/uulan-host.exe \
-      "$ROOT"/target/release/uulan-client.exe "$WORK"/ || exit 2
+cp -f "$ROOT"/target/release/lanlink-server.exe \
+      "$ROOT"/target/release/lanlink-host.exe \
+      "$ROOT"/target/release/lanlink-client.exe "$WORK"/ || exit 2
 
 PREV=$(powershell.exe -NoProfile -Command "Get-Clipboard -Raw" 2>/dev/null | tr -d '\r')
 if [ -z "$PREV" ]; then
@@ -39,12 +39,12 @@ cleanup() {
 }
 trap cleanup EXIT
 
-RUST_LOG=info "$WORK/uulan-server.exe" --bind "127.0.0.1:$PORT" --state "$WORK/devices.json" \
+RUST_LOG=info "$WORK/lanlink-server.exe" --bind "127.0.0.1:$PORT" --state "$WORK/devices.json" \
   >"$WORK/server.log" 2>&1 &
 SERVER_PID=$!
 sleep 1
 
-RUST_LOG=info "$WORK/uulan-host.exe" --server "127.0.0.1:$PORT" --config "$WORK/host.json" \
+RUST_LOG=info "$WORK/lanlink-host.exe" --server "127.0.0.1:$PORT" --config "$WORK/host.json" \
   --capture "lavfi:testsrc2=size=640x480:rate=10" --name clip-host --once \
   >"$WORK/host.log" 2>&1 &
 HOST_PID=$!
@@ -64,13 +64,13 @@ fi
 PW=$(sed -n 's/.*"password": *"\([^"]*\)".*/\1/p' "$WORK/host.json" | head -1)
 [ -n "$PW" ] || { echo "host.json 里没有 password"; exit 2; }
 
-RUST_LOG=info "$WORK/uulan-client.exe" --server "127.0.0.1:$PORT" --device "$DEVICE" \
+RUST_LOG=info "$WORK/lanlink-client.exe" --server "127.0.0.1:$PORT" --device "$DEVICE" \
   --password "$PW" --name clip-client --seconds 12 >"$WORK/client.log" 2>&1 &
 CLIENT_PID=$!
 
 # 会话稳定后，模拟用户在控制端 / 被控端按下 Ctrl+C。
 sleep 4
-MARKER="uulan-e2e-clip-marker-42"
+MARKER="lanlink-e2e-clip-marker-42"
 powershell.exe -NoProfile -Command "Set-Clipboard -Value '$MARKER'" >/dev/null
 wait "$CLIENT_PID"
 

@@ -1,4 +1,4 @@
-# uulan 项目交接给接手 agent
+# lanlink 项目交接给接手 agent
 
 > 这份文档是**自包含**的：接手方（Google Antigravity 上的 agent）没有历史上下文，
 > 读完这一份就能接上。写于 2026-11-23，对应仓库 `1849b01`。
@@ -9,10 +9,10 @@
 被控端面向**银河麒麟 V10 SP1**，控制端支持麒麟与 Windows。
 不依赖任何公网服务：信令、中继、加密全部自己实现，一台内网机器当服务器即可。
 
-- 仓库：`https://github.com/zncznc/uulan`（**公开**，MIT）
+- 仓库：`https://github.com/zncznc/lanlink`（**公开**，MIT）
 - 规模：9 个 crate、约 4.4 万行 Rust、200 个提交
 - 测试：`cargo test --workspace` → **578 通过 / 0 失败 / 1 忽略**（45 个目标）
-- 本地路径（原开发机）：`D:\default-workspace\uulan`
+- 本地路径（原开发机）：`D:\default-workspace\lanlink`
 - 真机：麒麟 V10 SP1 @ `192.168.223.15`，用户 `mis`
 
 ## 1. 你现在接手的是什么状态
@@ -33,7 +33,7 @@
 ## 2. 用户的硬性要求（都是本人原话，请严格遵守）
 
 1. **中文回复。** 一律中文。
-2. **省 token。** 用户明确说过"以后 uulan 不需要输出太多的结果文字给我"、
+2. **省 token。** 用户明确说过"以后 lanlink 不需要输出太多的结果文字给我"、
    "尽量精简输入输出"。**只给结论、关键数字、失败点**，不要长篇复述过程。
 3. **GUI 是交付要求。** 用户原话："一定要用命令才能使用吗？我需要的是和原版一样的
    图形化界面"、"可不可以改成原生那种，直接随系统启动，主控端直接输 IP，
@@ -57,13 +57,13 @@
 
 | crate | 职责 |
 |---|---|
-| `uulan-protocol` | 线格式、帧编解码、加密会话、PAKE（CPace/Ristretto255）、中继协议 |
-| `uulan-server` | 中继：设备台账 + 盲转发（不认识内容，只 `copy_bidirectional`） |
-| `uulan-host` | 被控端：采集/编码/注入/剪贴板/PTY/文件/端口映射/音频 |
-| `uulan-client` | 控制端：解码显示、事件上报、窗口、终端、文件 |
-| `uulan-gui` | 图形面板（egui，Windows 与麒麟同一份代码） |
-| `uulan-media` | ffmpeg 子进程、AU 切分 |
-| `uulan-clip` / `uulan-fs` / `uulan-bulk` | 剪贴板后端 / 文件系统 / 多路复用 |
+| `lanlink-protocol` | 线格式、帧编解码、加密会话、PAKE（CPace/Ristretto255）、中继协议 |
+| `lanlink-server` | 中继：设备台账 + 盲转发（不认识内容，只 `copy_bidirectional`） |
+| `lanlink-host` | 被控端：采集/编码/注入/剪贴板/PTY/文件/端口映射/音频 |
+| `lanlink-client` | 控制端：解码显示、事件上报、窗口、终端、文件 |
+| `lanlink-gui` | 图形面板（egui，Windows 与麒麟同一份代码） |
+| `lanlink-media` | ffmpeg 子进程、AU 切分 |
+| `lanlink-clip` / `lanlink-fs` / `lanlink-bulk` | 剪贴板后端 / 文件系统 / 多路复用 |
 
 **六条关键设计决策（踩过坑的结论，理由在 `docs/DESIGN.md`）：**
 1. **不用 WebRTC** —— 内网延迟 <1ms、无 NAT，ICE/SDP/DTLS/SRTP 是纯负担。
@@ -119,27 +119,27 @@ cargo test --workspace
 - **统计不要用管道聚合**：本层 shell 里 `awk`/`grep -c` 汇总 `test result` 会返回空或错值。
   一律写文件后用 Python `re.findall(r"test result: ok\. (\d+) passed")` 统计。
 - 部署后**立刻比哈希**（`sha256sum`），别信 `cp` 成功的回显。
-- 单条测试的重复跑要 `--test-threads=1`（真剪贴板测试还需 `UULAN_CLIPBOARD_TESTS=1`）。
+- 单条测试的重复跑要 `--test-threads=1`（真剪贴板测试还需 `LANLINK_CLIPBOARD_TESTS=1`）。
 
 ## 6. 部署与真机
 
 ```bash
 # 离线包（含 GUI）
-bash deploy/make-package.sh --with-gui     # 产出 uulan-<日期>-x86_64-linux.tar.gz
+bash deploy/make-package.sh --with-gui     # 产出 lanlink-<日期>-x86_64-linux.tar.gz
 
 # 麒麟上装（普通用户，无需 root）
 bash install.sh --userland
 bash scripts/install-kylin-gui.sh          # 装桌面图标 + 菜单项
 
 # 被控端服务（用户单元）
-systemctl --user status uulan-host
+systemctl --user status lanlink-host
 # 中继（系统单元）
-systemctl status uulan-server
+systemctl status lanlink-server
 ```
 
-真机 `192.168.223.15` 的现状：`uulan-host.service`（用户单元，`ExecStart` 带
-`--listen 0.0.0.0:21117`，中继+直连两开）、`uulan-server.service`（系统单元）。
-配置 `~/.config/uulan/host.json`（`auth_os=true`、`pam.allow_users=["mis"]`）。
+真机 `192.168.223.15` 的现状：`lanlink-host.service`（用户单元，`ExecStart` 带
+`--listen 0.0.0.0:21117`，中继+直连两开）、`lanlink-server.service`（系统单元）。
+配置 `~/.config/lanlink/host.json`（`auth_os=true`、`pam.allow_users=["mis"]`）。
 
 ## 7. 已知限制（不要当 bug 修）
 
@@ -158,12 +158,12 @@ systemctl status uulan-server
    sshd 收连接后不给 banner、中继与直连都 `early eof`（端口本身照常 accept，
    说明是用户态资源耗尽）。恢复命令：
    ```bash
-   rm -rf ~/.local/uulan/srcE/target ~/.local/uulan/srcF/target
-   systemctl --user restart uulan-host
+   rm -rf ~/.local/lanlink/srcE/target ~/.local/lanlink/srcF/target
+   systemctl --user restart lanlink-host
    sudo systemctl restart sshd      # 若仍不给 banner
    ```
    **教训：那台是海光 8 核，不要并发构建，一次只跑一个，先看 `free -h` / `df -h`。**
-3. **D 盘整理被用户喊停**（他说"暂停"）。原开发机 D 盘根有 24 个 `uulan-*` 目录约 12 GB，
+3. **D 盘整理被用户喊停**（他说"暂停"）。原开发机 D 盘根有 24 个 `lanlink-*` 目录约 12 GB，
    多为带 `target/` 的陈旧源码副本。**未动任何文件**。用户如果要继续，做法是
    "先列名单 → 只搬不删 → 搬完逐项核对"，动手前先把清单给他看。
 4. 余项是硬件与调参边界（见 `docs/milestones/` 里 M8 之后各篇的"未做的"段落）。
@@ -186,9 +186,9 @@ systemctl status uulan-server
 2. `docs/DESIGN.md` —— 总体设计、协议、为什么不用 WebRTC/GTK
 3. `docs/DEPLOY-KYLIN.md` —— 真机部署全过程、每一个坑的根因
 4. `docs/milestones/` —— 90 篇里程碑实测记录（按日期）
-5. `crates/uulan-host/src/session.rs` —— 会话与认证主线（OS 模式改动都在这）
-6. `crates/uulan-host/src/pam.rs` —— PAM 第二因素
-7. `crates/uulan-gui/src/main.rs` + `local.rs` —— 图形面板两页
+5. `crates/lanlink-host/src/session.rs` —— 会话与认证主线（OS 模式改动都在这）
+6. `crates/lanlink-host/src/pam.rs` —— PAM 第二因素
+7. `crates/lanlink-gui/src/main.rs` + `local.rs` —— 图形面板两页
 
 ## 11. 开源与许可
 

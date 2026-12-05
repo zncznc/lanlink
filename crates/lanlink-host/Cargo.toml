@@ -1,0 +1,44 @@
+[package]
+name = "lanlink-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "lanlink 被控端（麒麟/Linux X11；采集走 ffmpeg 子进程，因此在任何平台都能编译与自测）"
+
+[lib]
+name = "lanlink_host"
+path = "src/lib.rs"
+
+[[bin]]
+name = "lanlink-host"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+bytes = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+rand = { workspace = true }
+base64 = { workspace = true }
+lanlink-protocol = { workspace = true }
+lanlink-media = { path = "../lanlink-media" }
+lanlink-clip = { path = "../lanlink-clip" }
+lanlink-fs = { path = "../lanlink-fs" }
+lanlink-bulk = { path = "../lanlink-bulk" }
+portable-pty = "0.9"
+
+# 只有 unix 需要：`portable-pty` 的 kill() 是 SIGHUP，硬杀要自己发 SIGKILL。
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+# Windows 被控端内置 OpenH264 编码 + GDI 抓屏，零 ffmpeg.exe 依赖。
+[target.'cfg(windows)'.dependencies]
+lanlink-media = { path = "../lanlink-media", features = ["builtin-h264"] }
+
+[dev-dependencies]
+tokio = { workspace = true }
+lanlink-server = { path = "../lanlink-server" }

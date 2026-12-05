@@ -1,0 +1,20 @@
+[package]
+name = "lanlink-bulk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "lanlink 的 bulk 连接多路复用：读任务分派 / 写任务串行 / 每条流一个业务任务"
+
+[lib]
+name = "lanlink_bulk"
+path = "src/lib.rs"
+
+[dependencies]
+bytes = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+lanlink-protocol = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["full", "test-util"] }

@@ -14,24 +14,24 @@
 #
 # 用法：
 #   bash scripts/verify-portmap-e2e.sh
-#   UULAN_PORT=21991 UULAN_STAGE=D:/uulan-bin-pm bash scripts/verify-portmap-e2e.sh
+#   LANLINK_PORT=21991 LANLINK_STAGE=D:/lanlink-bin-pm bash scripts/verify-portmap-e2e.sh
 #
 # 退出码：0 = 通过；1 = 断言失败；2 = 环境问题（端口占着 / 进程没起来）。
 set -u
 
-PORT="${UULAN_PORT:-21997}"
-TARGET_PORT="${UULAN_TARGET_PORT:-21998}"
-LOCAL_PORT="${UULAN_LOCAL_PORT:-21999}"
-BYTES="${UULAN_BYTES:-262144}"
+PORT="${LANLINK_PORT:-21997}"
+TARGET_PORT="${LANLINK_TARGET_PORT:-21998}"
+LOCAL_PORT="${LANLINK_LOCAL_PORT:-21999}"
+BYTES="${LANLINK_BYTES:-262144}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-WORK="${UULAN_STAGE:-D:/uulan-bin/pm-$(date +%Y%m%d-%H%M%S)}"
+WORK="${LANLINK_STAGE:-D:/lanlink-bin/pm-$(date +%Y%m%d-%H%M%S)}"
 NO_COLOR=1
 export NO_COLOR
 
 mkdir -p "$WORK" || { echo "建不了 $WORK"; exit 2; }
-cp -f "$ROOT"/target/release/uulan-server.exe \
-      "$ROOT"/target/release/uulan-host.exe \
-      "$ROOT"/target/release/uulan-client.exe "$WORK"/ || {
+cp -f "$ROOT"/target/release/lanlink-server.exe \
+      "$ROOT"/target/release/lanlink-host.exe \
+      "$ROOT"/target/release/lanlink-client.exe "$WORK"/ || {
   echo "拷二进制失败（上一轮还在跑？）"; exit 2; }
 echo "工作目录：$WORK  中继端口：$PORT  目标端口：$TARGET_PORT  本机监听：$LOCAL_PORT"
 
@@ -89,9 +89,9 @@ cleanup() {
   [ -n "$SERVER_PID" ] && kill "$SERVER_PID" 2>/dev/null
   [ -n "$ECHO_PID" ] && kill "$ECHO_PID" 2>/dev/null
   # MSYS 的路径转换是关的：`//F` 会被原样传给 taskkill 而报参数错，必须显式关掉转换。
-  MSYS2_ARG_CONV_EXCL='*' taskkill /F /IM uulan-host.exe >/dev/null 2>&1
-  MSYS2_ARG_CONV_EXCL='*' taskkill /F /IM uulan-server.exe >/dev/null 2>&1
-  MSYS2_ARG_CONV_EXCL='*' taskkill /F /IM uulan-client.exe >/dev/null 2>&1
+  MSYS2_ARG_CONV_EXCL='*' taskkill /F /IM lanlink-host.exe >/dev/null 2>&1
+  MSYS2_ARG_CONV_EXCL='*' taskkill /F /IM lanlink-server.exe >/dev/null 2>&1
+  MSYS2_ARG_CONV_EXCL='*' taskkill /F /IM lanlink-client.exe >/dev/null 2>&1
 }
 trap cleanup EXIT
 
@@ -108,7 +108,7 @@ for _ in $(seq 1 100); do
 done
 check $? "echo 目标已在 127.0.0.1:$TARGET_PORT 监听"
 
-RUST_LOG=info "$WORK/uulan-server.exe" --bind "127.0.0.1:$PORT" \
+RUST_LOG=info "$WORK/lanlink-server.exe" --bind "127.0.0.1:$PORT" \
   --state "$WORK/devices.json" >"$WORK/server.log" 2>&1 &
 SERVER_PID=$!
 for _ in $(seq 1 100); do
@@ -117,7 +117,7 @@ for _ in $(seq 1 100); do
 done
 grep -q "" "$WORK/server.log" 2>/dev/null || { echo "服务器没起来"; exit 2; }
 
-RUST_LOG=info "$WORK/uulan-host.exe" --server "127.0.0.1:$PORT" --config "$WORK/host.json" \
+RUST_LOG=info "$WORK/lanlink-host.exe" --server "127.0.0.1:$PORT" --config "$WORK/host.json" \
   --capture "lavfi:testsrc2=size=640x360:rate=5" --name e2e-pm \
   >"$WORK/host.log" 2>&1 &
 HOST_PID=$!
@@ -140,7 +140,7 @@ PW=$(sed -n 's/.*"password": *"\([^"]*\)".*/\1/p' "$WORK/host.json" | head -1)
 [ -n "$PW" ] || { echo "host.json 里没有 password 字段"; exit 2; }
 
 echo "──────── ② 控制端起监听（真 --forward）────────"
-"$WORK/uulan-client.exe" --server "127.0.0.1:$PORT" --device "$DEVICE" \
+"$WORK/lanlink-client.exe" --server "127.0.0.1:$PORT" --device "$DEVICE" \
   --password "$PW" --name e2e-pm-client \
   --forward "127.0.0.1:$LOCAL_PORT:127.0.0.1:$TARGET_PORT" --seconds 30 \
   >"$WORK/client.log" 2>&1 &

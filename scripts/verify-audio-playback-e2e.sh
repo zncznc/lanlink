@@ -13,15 +13,15 @@
 # 经 pulse 插件落到同一个信宿 —— 对照组（没人播时录回来）证明测到的确实是这条路上播的东西。
 #
 # 用法（真机上）：bash scripts/verify-audio-playback-e2e.sh
-#   可覆盖：UULAN_BIN=<二进制目录> UULAN_SECONDS=10 UULAN_PORT=21998
+#   可覆盖：LANLINK_BIN=<二进制目录> LANLINK_SECONDS=10 LANLINK_PORT=21998
 # 退出码：0 = 全过；1 = 断言失败（产品问题）；2 = 环境给不出这条判据（台架问题，别记成缺陷）。
 set -u
 
-BIN="${UULAN_BIN:-$HOME/.local/uulan/src/target/release}"
-PORT="${UULAN_PORT:-21998}"
-RUN_SECS="${UULAN_SECONDS:-10}"
+BIN="${LANLINK_BIN:-$HOME/.local/lanlink/src/target/release}"
+PORT="${LANLINK_PORT:-21998}"
+RUN_SECS="${LANLINK_SECONDS:-10}"
 TS=$(date +%Y%m%d-%H%M%S)
-WORK="/tmp/uulan-audio-play.$TS"
+WORK="/tmp/lanlink-audio-play.$TS"
 NO_COLOR=1
 export NO_COLOR
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
@@ -34,10 +34,10 @@ env_out() { echo "  [环境] $*"; echo "退出码 2：这台机器此刻给不�
 
 mkdir -p "$WORK" || { echo "建不了 $WORK"; exit 2; }
 
-SRV="$BIN/uulan-server"; HOST="$BIN/uulan-host"; CLI="$BIN/uulan-client"
+SRV="$BIN/lanlink-server"; HOST="$BIN/lanlink-host"; CLI="$BIN/lanlink-client"
 echo "== 0. 预检 =="
 for f in "$SRV" "$HOST" "$CLI"; do
-  [ -x "$f" ] || env_out "缺可执行文件 $f（先 cargo build --release -p uulan-server -p uulan-host -p uulan-client）"
+  [ -x "$f" ] || env_out "缺可执行文件 $f（先 cargo build --release -p lanlink-server -p lanlink-host -p lanlink-client）"
 done
 echo "  二进制构建时间：server $(stat -c %y "$SRV" 2>/dev/null | cut -d. -f1)"
 echo "                  host   $(stat -c %y "$HOST" 2>/dev/null | cut -d. -f1)"

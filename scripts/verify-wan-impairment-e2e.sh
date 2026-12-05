@@ -12,17 +12,17 @@
 # 退出码：0 = 全过；1 = 断言失败；2 = 环境问题。
 set -u
 
-KYLIN="${UULAN_KYLIN:-mis@192.168.223.15}"
+KYLIN="${LANLINK_KYLIN:-mis@192.168.223.15}"
 KYLIN_IP="${KYLIN#*@}"
-RPORT="${UULAN_WAN_RPORT:-21986}"
-ECHO_PORT="${UULAN_WAN_ECHO:-21987}"
-LOCAL_PORT="${UULAN_WAN_LOCAL:-21988}"
-PXA="${UULAN_WAN_PXA:-23381}"
-SECS="${UULAN_WAN_SECS:-8}"
+RPORT="${LANLINK_WAN_RPORT:-21986}"
+ECHO_PORT="${LANLINK_WAN_ECHO:-21987}"
+LOCAL_PORT="${LANLINK_WAN_LOCAL:-21988}"
+PXA="${LANLINK_WAN_PXA:-23381}"
+SECS="${LANLINK_WAN_SECS:-8}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TS="$(date +%Y%m%d-%H%M%S)"
-WORK="${UULAN_STAGE:-C:/Users/chaoc/AppData/Local/uulan/stage/wanimp-$TS}"
-RWORK="/tmp/uulan-wanimp.$TS"
+WORK="${LANLINK_STAGE:-C:/Users/chaoc/AppData/Local/lanlink/stage/wanimp-$TS}"
+RWORK="/tmp/lanlink-wanimp.$TS"
 NO_COLOR=1
 export NO_COLOR
 
@@ -35,7 +35,7 @@ SSH_OPTS="-o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=no -o Lo
 rsh() { ssh $SSH_OPTS "$KYLIN" "$@"; }
 
 mkdir -p "$WORK" || env_out "建不了 $WORK"
-cp -f "$ROOT/target/release/uulan-client.exe" "$WORK/uulan-client.exe" || env_out "拷 uulan-client.exe 失败"
+cp -f "$ROOT/target/release/lanlink-client.exe" "$WORK/lanlink-client.exe" || env_out "拷 lanlink-client.exe 失败"
 echo "本机工作目录：$WORK  真机目录：$RWORK  中继 $KYLIN_IP:$RPORT"
 
 PA=""; FPID=""
@@ -50,7 +50,7 @@ cleanup() {
 trap cleanup EXIT
 
 echo "== 0. 前置检查 =="
-rsh "mkdir -p '$RWORK' && test -x \$HOME/.local/uulan/bin/uulan-host && test -x \$HOME/.local/uulan/bin/uulan-server" \
+rsh "mkdir -p '$RWORK' && test -x \$HOME/.local/lanlink/bin/lanlink-host && test -x \$HOME/.local/lanlink/bin/lanlink-server" \
   || env_out "真机不可达或缺少二进制"
 
 rsh "cat > '$RWORK/clean.sh' <<'EOF'
@@ -94,9 +94,9 @@ while True:
     threading.Thread(target=h, args=(c,), daemon=True).start()
 PY
 nohup python3 '$RWORK/echo.py' $ECHO_PORT >'$RWORK/echo.log' 2>&1 </dev/null & echo \$! >'$RWORK/echo.pid'
-RUST_LOG=info nohup \$HOME/.local/uulan/bin/uulan-server --bind 0.0.0.0:$RPORT --state '$RWORK/devices.json' >'$RWORK/server.log' 2>&1 </dev/null & echo \$! >'$RWORK/server.pid'
+RUST_LOG=info nohup \$HOME/.local/lanlink/bin/lanlink-server --bind 0.0.0.0:$RPORT --state '$RWORK/devices.json' >'$RWORK/server.log' 2>&1 </dev/null & echo \$! >'$RWORK/server.pid'
 sleep 0.4
-DISPLAY=:0 RUST_LOG=info NO_COLOR=1 nohup \$HOME/.local/uulan/bin/uulan-host --config '$RWORK/host.json' --server 127.0.0.1:$RPORT --bulk-window 64 --name wanimp-bench >'$RWORK/host.log' 2>&1 </dev/null & echo \$! >'$RWORK/host.pid'"
+DISPLAY=:0 RUST_LOG=info NO_COLOR=1 nohup \$HOME/.local/lanlink/bin/lanlink-host --config '$RWORK/host.json' --server 127.0.0.1:$RPORT --bulk-window 64 --name wanimp-bench >'$RWORK/host.log' 2>&1 </dev/null & echo \$! >'$RWORK/host.pid'"
 
 DEVID=""
 for _ in $(seq 1 80); do
@@ -132,7 +132,7 @@ run_video() {
   local out="$WORK/vid-$label.log"
   local ppm="$WORK/vid-$label.ppm"
   rm -f "$out" "$ppm"
-  "$WORK/uulan-client.exe" \
+  "$WORK/lanlink-client.exe" \
     --server "127.0.0.1:$PXA" \
     --device "$DEVID" \
     --password-file "$WORK/pw.txt" \
@@ -181,7 +181,7 @@ run_bulk() {
   local win="$2"
   local out="$WORK/bulk-$label.log"
   rm -f "$out"
-  "$WORK/uulan-client.exe" \
+  "$WORK/lanlink-client.exe" \
     --server "127.0.0.1:$PXA" \
     --device "$DEVID" \
     --password-file "$WORK/pw.txt" \

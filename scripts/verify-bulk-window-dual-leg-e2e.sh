@@ -23,20 +23,20 @@
 #
 # 用法：
 #   bash scripts/verify-bulk-window-dual-leg-e2e.sh
-# 可覆盖：UULAN_DL_DELAYS("0 25 50") / UULAN_DL_WINDOWS("16 64") / UULAN_DL_MIB(4)
+# 可覆盖：LANLINK_DL_DELAYS("0 25 50") / LANLINK_DL_WINDOWS("16 64") / LANLINK_DL_MIB(4)
 # 退出码：0 = 全过；1 = 断言失败；2 = 环境问题（端口占用 / 进程没起来）。
 set -u
 
-PORT="${UULAN_DL_PORT:-21981}"          # 中继
-TARGET_PORT="${UULAN_DL_TARGET:-21982}" # 被控端侧 echo 目标
-LOCAL_PORT="${UULAN_DL_LOCAL:-21983}"   # 控制端本地监听
-PXA="${UULAN_DL_PXA:-23361}"            # 控制端腿延迟代理
-PXB="${UULAN_DL_PXB:-23362}"            # 被控端腿延迟代理
-DELAYS="${UULAN_DL_DELAYS:-0 25 50}"
-WINDOWS="${UULAN_DL_WINDOWS:-16 64}"
-MIB="${UULAN_DL_MIB:-4}"
+PORT="${LANLINK_DL_PORT:-21981}"          # 中继
+TARGET_PORT="${LANLINK_DL_TARGET:-21982}" # 被控端侧 echo 目标
+LOCAL_PORT="${LANLINK_DL_LOCAL:-21983}"   # 控制端本地监听
+PXA="${LANLINK_DL_PXA:-23361}"            # 控制端腿延迟代理
+PXB="${LANLINK_DL_PXB:-23362}"            # 被控端腿延迟代理
+DELAYS="${LANLINK_DL_DELAYS:-0 25 50}"
+WINDOWS="${LANLINK_DL_WINDOWS:-16 64}"
+MIB="${LANLINK_DL_MIB:-4}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-WORK="${UULAN_STAGE:-D:/uulan-bin/dual-leg-$(date +%Y%m%d-%H%M%S)}"
+WORK="${LANLINK_STAGE:-D:/lanlink-bin/dual-leg-$(date +%Y%m%d-%H%M%S)}"
 NO_COLOR=1
 export NO_COLOR
 
@@ -47,9 +47,9 @@ skip() { echo "  [SKIP] $*"; SKIP=$((SKIP+1)); }
 env_out() { echo "  [环境] $*"; echo "退出码 2：这台机器此刻给不出这条判据，别把它记成产品缺陷"; exit 2; }
 
 mkdir -p "$WORK" || env_out "建不了 $WORK"
-cp -f "$ROOT"/target/release/uulan-server.exe \
-      "$ROOT"/target/release/uulan-host.exe \
-      "$ROOT"/target/release/uulan-client.exe "$WORK"/ 2>/dev/null || env_out "拷二进制失败（上一轮还在跑？）"
+cp -f "$ROOT"/target/release/lanlink-server.exe \
+      "$ROOT"/target/release/lanlink-host.exe \
+      "$ROOT"/target/release/lanlink-client.exe "$WORK"/ 2>/dev/null || env_out "拷二进制失败（上一轮还在跑？）"
 echo "工作目录：$WORK  中继 :$PORT  echo :$TARGET_PORT  本地监听 :$LOCAL_PORT  代理 :$PXA/$PXB"
 
 cat >"$WORK/echo.py" <<'PY'
@@ -129,7 +129,7 @@ ECHO=$!
 for _ in $(seq 1 60); do grep -aq echo-ready "$WORK/echo.log" 2>/dev/null && break; sleep 0.1; done
 grep -aq echo-ready "$WORK/echo.log" 2>/dev/null && ok "echo 目标在 127.0.0.1:$TARGET_PORT" || env_out "echo 没起来"
 
-RUST_LOG=info "$WORK/uulan-server.exe" --bind "127.0.0.1:$PORT" --state "$WORK/devices.json" \
+RUST_LOG=info "$WORK/lanlink-server.exe" --bind "127.0.0.1:$PORT" --state "$WORK/devices.json" \
   >"$WORK/server.log" 2>&1 &
 SPID=$!
 for _ in $(seq 1 100); do
@@ -164,7 +164,7 @@ start_proxies() {  # start_proxies <delay_ms>
 start_host() {  # start_host <win>
   local w="$1"
   [ -n "$HPID" ] && { kill "$HPID" 2>/dev/null; python scripts/kill-pid.py "$HPID" >/dev/null 2>&1; HPID=""; sleep 0.5; }
-  RUST_LOG=info "$WORK/uulan-host.exe" --server "$HOSTLEG" --config "$WORK/host.json" \
+  RUST_LOG=info "$WORK/lanlink-host.exe" --server "$HOSTLEG" --config "$WORK/host.json" \
     --capture "lavfi:testsrc2=size=640x360:rate=10" --name dual-leg --bulk-window "$w" \
     >"$WORK/host-w$w.log" 2>&1 &
   HPID=$!
@@ -194,14 +194,14 @@ check_host_window() {  # check_host_window <win> <tag>
   done
   hl=$(grep -a "window=Some" "$WORK/host-w$w.log" 2>/dev/null | tail -1)
   case "$hl" in
-    *"window=Some($w)"*"client_frames=$w"*"host_frames=$w"*) ok "$tag：被控端对上（${hl#*uulan_host::session: }）" ;;
+    *"window=Some($w)"*"client_frames=$w"*"host_frames=$w"*) ok "$tag：被控端对上（${hl#*lanlink_host::session: }）" ;;
     *) bad "$tag：被控端协商结果不符：${hl:-（没有 window=Some 行）}" ;;
   esac
 }
 
 run_level() {  # run_level <delay_ms> <win>
   local d="$1" w="$2" tag="d${1}-w${2}"
-  "$WORK/uulan-client.exe" --server "$CLIENTLEG" --device "$DEVICE" --password "$PW" \
+  "$WORK/lanlink-client.exe" --server "$CLIENTLEG" --device "$DEVICE" --password "$PW" \
     --name dual-leg-client --bulk-window "$w" \
     --forward "127.0.0.1:$LOCAL_PORT:127.0.0.1:$TARGET_PORT" --seconds 18 \
     >"$WORK/fwd-$tag.out" 2>"$WORK/fwd-$tag.err" &
@@ -236,7 +236,7 @@ measure_setup_cost() {  # measure_setup_cost <delay_ms> <win> —— 一次「�
   local d="$1" w="$2" tag="d${1}-w${2}"
   local t0 t1 ms
   t0=$(date +%s%N)
-  "$WORK/uulan-client.exe" --server "$CLIENTLEG" --device "$DEVICE" --password "$PW" \
+  "$WORK/lanlink-client.exe" --server "$CLIENTLEG" --device "$DEVICE" --password "$PW" \
     --name dual-leg-ls --bulk-window "$w" --ls ":/" >"$WORK/ls-$tag.log" 2>&1
   local rc=$?
   t1=$(date +%s%N)
@@ -257,11 +257,11 @@ run_fs() {  # run_fs <delay_ms> <win>
   local remote="$sub/up.bin" back="$WORK/back-$tag.bin"
   local t0 t1 t2
   t0=$(date +%s%N)
-  "$WORK/uulan-client.exe" --server "$CLIENTLEG" --device "$DEVICE" --password "$PW" \
+  "$WORK/lanlink-client.exe" --server "$CLIENTLEG" --device "$DEVICE" --password "$PW" \
     --name dual-leg-fs --bulk-window "$w" --put "$src" "$remote" >"$WORK/put-$tag.log" 2>&1
   local rc=$?
   t1=$(date +%s%N)
-  "$WORK/uulan-client.exe" --server "$CLIENTLEG" --device "$DEVICE" --password "$PW" \
+  "$WORK/lanlink-client.exe" --server "$CLIENTLEG" --device "$DEVICE" --password "$PW" \
     --name dual-leg-fs --bulk-window "$w" --get "$remote" "$back" >"$WORK/get-$tag.log" 2>&1
   local rc2=$?
   t2=$(date +%s%N)

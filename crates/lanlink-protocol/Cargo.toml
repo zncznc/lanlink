@@ -1,0 +1,24 @@
+[package]
+name = "lanlink-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "lanlink 线协议：长度前缀帧 + 控制消息 + 会合(rendezvous)协议"
+
+[dependencies]
+tokio = { workspace = true }
+bytes = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+rand = { workspace = true }
+hex = { workspace = true }
+sha2 = { workspace = true }
+x25519-dalek = { workspace = true }
+curve25519-dalek = { workspace = true }
+chacha20poly1305 = { workspace = true }
+hkdf = { workspace = true }
+hmac = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["full", "test-util"] }

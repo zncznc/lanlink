@@ -8,24 +8,24 @@
 #     锁屏探测全都是真的，只是桌面内容不是用户那一个。因此**锁不锁屏都能跑**，
 #     可以放进无人值守的夜批。跳过的只有「UKUI 真实桌面上的窗口管理器行为」。
 #
-# 判据（xev 与 uulan 无关，它只打印收到的事件）：
+# 判据（xev 与 lanlink 无关，它只打印收到的事件）：
 #   点一下 → ButtonPress(1)；type:hello → 5 个 KeyPress，keysym 依次 h e l l o；
 #   按住左键拖 90,60 → ButtonPress → MotionNotify(state 0x100) → ButtonRelease；
 #   moverel:DX,DY → xdotool getmouselocation 前后差 = (DX,DY)（相对移动**不经画幅换算**，
 #     独立判据只能是指针增量本身 —— 这也是 `C2H::MouseMoveRel` 的发送半边接线的那条）。
 #
 # 用法：bash scripts/verify-input-app-e2e.sh
-# 环境变量：UULAN_CLIENT（本地控制端 exe）/ UULAN_SSH / UULAN_HOST_BIN（远端前缀）/ UULAN_APP_PORT
+# 环境变量：LANLINK_CLIENT（本地控制端 exe）/ LANLINK_SSH / LANLINK_HOST_BIN（远端前缀）/ LANLINK_APP_PORT
 # 退出码：0 = 全部判据通过；1 = 有判据不达标
 set -uo pipefail
 
-SSH=${UULAN_SSH:-ssh -o ConnectTimeout=12 kylin}
-SCP=${UULAN_SCP:-scp -q}
-CLIENT=${UULAN_CLIENT:-/d/uulan-bin/uulan-client.exe}
-SERVER=${UULAN_SERVER:-192.168.223.15}
-PORT=${UULAN_APP_PORT:-21995}
-GEOM=${UULAN_APP_GEOM:-420x300+100+100}
-KEEP=${UULAN_KEEP_TESTBED:-0}
+SSH=${LANLINK_SSH:-ssh -o ConnectTimeout=12 kylin}
+SCP=${LANLINK_SCP:-scp -q}
+CLIENT=${LANLINK_CLIENT:-/d/lanlink-bin/lanlink-client.exe}
+SERVER=${LANLINK_SERVER:-192.168.223.15}
+PORT=${LANLINK_APP_PORT:-21995}
+GEOM=${LANLINK_APP_GEOM:-420x300+100+100}
+KEEP=${LANLINK_KEEP_TESTBED:-0}
 HERE=$(cd "$(dirname "$0")" && pwd)
 
 pass=0; fail=0
@@ -35,7 +35,7 @@ bad() { fail=$((fail+1)); echo "  FAIL $1"; }
 tmpms=${TMPDIR:-/tmp}
 mkdir -p "$tmpms"
 tmpwin=$(cygpath -m "$tmpms" 2>/dev/null || echo "$tmpms")
-PW="$tmpwin/uulan-app-pw.txt"
+PW="$tmpwin/lanlink-app-pw.txt"
 
 cleanup() {
   rm -f "$PW"
@@ -62,7 +62,7 @@ CX=$(( PX + W/2 )); CY=$(( PY + H/2 )); DX=$(( CX + 90 )); DY=$(( CY + 60 ))
 echo "  设备 ID=$DEV  xev 窗口 $WID 在 $PX,$PY ${W}x${H} → 点 ($CX,$CY)、拖到 ($DX,$DY)"
 
 echo "== 2) 取测试台的访问口令（只落文件，不上屏）=="
-$SSH "python3 -c \"import json;print(json.load(open('/tmp/uulan-input-app/host.json'))['password'])\"" \
+$SSH "python3 -c \"import json;print(json.load(open('/tmp/lanlink-input-app/host.json'))['password'])\"" \
   2>/dev/null | tr -d '\r' | tail -1 > "$PW"
 [ -s "$PW" ] || { echo "FAIL 没拿到口令"; exit 1; }
 echo "  口令文件 $(wc -c < "$PW" | tr -d ' ') 字节（内容不上屏）"

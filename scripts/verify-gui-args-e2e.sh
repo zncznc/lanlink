@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # GUI → 控制端 这条接缝的验收：面板到底会拼出什么命令行，拼出来的能不能用。
 #
-# 为什么需要它：`uulan-gui` v1 不接管画面，它只是 spawn 同一个 `uulan-client`。
+# 为什么需要它：`lanlink-gui` v1 不接管画面，它只是 spawn 同一个 `lanlink-client`。
 # 于是「面板能不能用」整个落在那份 argv 上 —— 而 GUI 子系统没有控制台，参数错一个，
 # 现场只看到「点了没反应」，日志里也没有任何东西。这条缝以前唯一的证据是「人点了一下，
 # 窗口出来了」，机器查不到。
@@ -22,14 +22,14 @@
 set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-WORK="${UULAN_STAGE:-D:/uulan-bin/gui-args-$(date +%Y%m%d-%H%M%S)}"
-RPORT="${UULAN_RPORT:-21972}"
-DPORT="${UULAN_DPORT:-21973}"
+WORK="${LANLINK_STAGE:-D:/lanlink-bin/gui-args-$(date +%Y%m%d-%H%M%S)}"
+RPORT="${LANLINK_RPORT:-21972}"
+DPORT="${LANLINK_DPORT:-21973}"
 NO_COLOR=1
 export NO_COLOR
 
 mkdir -p "$WORK" || { echo "建不了 $WORK"; exit 2; }
-for b in uulan-server uulan-host uulan-client uulan-gui; do
+for b in lanlink-server lanlink-host lanlink-client lanlink-gui; do
   [ -x "$ROOT/target/release/$b.exe" ] || { echo "缺少 $ROOT/target/release/$b.exe —— 先 cargo build --release"; exit 2; }
   cp -f "$ROOT/target/release/$b.exe" "$WORK/" || { echo "拷 $b 失败（上一轮还在跑？）"; exit 2; }
 done
@@ -44,7 +44,7 @@ SERVER_PID=""; HOST_PID=""
 cleanup() {
   [ -n "$HOST_PID" ] && kill "$HOST_PID" 2>/dev/null
   [ -n "$SERVER_PID" ] && kill "$SERVER_PID" 2>/dev/null
-  # MSYS 的 kill 对**原生 Windows** 进程常常无效（第一版收尾后台上真留着两个 uulan-host，
+  # MSYS 的 kill 对**原生 Windows** 进程常常无效（第一版收尾后台上真留着两个 lanlink-host，
   # 下一轮端口被占、cp 新 exe 还会 Device or resource busy）。用 Win32 TerminateProcess 兜底：
   # 无人值守会话里 taskkill /F 会被命令守卫拦下，这条路不经过它。
   sleep 0.3
@@ -52,7 +52,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-RUST_LOG=info "$WORK/uulan-server.exe" --bind "127.0.0.1:$RPORT" --state "$WORK/devices.json" \
+RUST_LOG=info "$WORK/lanlink-server.exe" --bind "127.0.0.1:$RPORT" --state "$WORK/devices.json" \
   >"$WORK/server.log" 2>&1 &
 SERVER_PID=$!
 for _ in $(seq 1 100); do
@@ -61,7 +61,7 @@ for _ in $(seq 1 100); do
 done
 kill -0 "$SERVER_PID" 2>/dev/null || { echo "中继没起来"; sed -n 1,10p "$WORK/server.log"; exit 2; }
 
-RUST_LOG=info "$WORK/uulan-host.exe" --server "127.0.0.1:$RPORT" --config "$WORK/host.json" \
+RUST_LOG=info "$WORK/lanlink-host.exe" --server "127.0.0.1:$RPORT" --config "$WORK/host.json" \
   --capture "lavfi:testsrc2=size=320x240:rate=15" --name e2e-host --listen "127.0.0.1:$DPORT" \
   >"$WORK/host.log" 2>&1 &
 HOST_PID=$!
@@ -79,8 +79,8 @@ PW=$(sed -n 's/.*"password": *"\([^"]*\)".*/\1/p' "$WORK/host.json" | head -1)
 
 echo
 echo "── A：经中继 + 口令 —— 面板拼的 argv 必须真能跑出画面 ──"
-LOCALAPPDATA="$WORK/cfgA" UULAN_GUI_PASSWORD="$PW" \
-  "$WORK/uulan-gui.exe" --print-args --relay "127.0.0.1:$RPORT" --device "$DEVICE" \
+LOCALAPPDATA="$WORK/cfgA" LANLINK_GUI_PASSWORD="$PW" \
+  "$WORK/lanlink-gui.exe" --print-args --relay "127.0.0.1:$RPORT" --device "$DEVICE" \
   --argv-out "$WORK/argv-a.txt" >"$WORK/print-a.txt" 2>&1
 RC=$?
 [ "$RC" = 0 ] && ok "print-args 退出码 0" || bad "print-args 退出码 $RC（$(cat "$WORK/print-a.txt")）"
@@ -89,7 +89,7 @@ grep -qx -- "--device" "$WORK/argv-a.txt" && ok "argv 里带 --device" || bad "a
 if grep -qF -- "$PW" "$WORK/print-a.txt"; then bad "print-args 把口令打上屏了"; else ok "print-args 没把口令打上屏（脱敏生效）"; fi
 
 mapfile -t ARGS < "$WORK/argv-a.txt"
-"$WORK/uulan-client.exe" "${ARGS[@]}" --headless --seconds 6 >"$WORK/client-a.log" 2>&1
+"$WORK/lanlink-client.exe" "${ARGS[@]}" --headless --seconds 6 >"$WORK/client-a.log" 2>&1
 CRC=$?
 # 统计行长这样：「  收到 AU    : 22554」/「  解出帧     : 22550（本进程渲染 22548）」——
 # 冒号两侧的空格数不定，按固定空格数去 grep 会像本轮第一版那样报「AU=? 解出=?」的假红。
@@ -101,8 +101,8 @@ else bad "解出帧不足（AU=${AU:-?} 解出=${DEC:-?}）"; strip "$WORK/clien
 
 echo
 echo "── B：直连 + 系统账户（没有访问口令）—— 不许出现 --password-file ──"
-LOCALAPPDATA="$WORK/cfgB" UULAN_GUI_OS_PASSWORD="NotARealPass9" \
-  "$WORK/uulan-gui.exe" --print-args --direct "127.0.0.1:$DPORT" --os-user mis \
+LOCALAPPDATA="$WORK/cfgB" LANLINK_GUI_OS_PASSWORD="NotARealPass9" \
+  "$WORK/lanlink-gui.exe" --print-args --direct "127.0.0.1:$DPORT" --os-user mis \
   --argv-out "$WORK/argv-b.txt" >"$WORK/print-b.txt" 2>&1
 RC=$?
 [ "$RC" = 0 ] && ok "print-args 退出码 0" || bad "print-args 退出码 $RC（$(cat "$WORK/print-b.txt")）"
@@ -113,7 +113,7 @@ grep -qx -- "--os-user" "$WORK/argv-b.txt" && ok "argv 里带 --os-user" || bad 
 grep -qx -- "--os-password-file" "$WORK/argv-b.txt" && ok "argv 里带 --os-password-file" || bad "argv 里没有 --os-password-file"
 
 mapfile -t ARGSB < "$WORK/argv-b.txt"
-"$WORK/uulan-client.exe" "${ARGSB[@]}" --headless --seconds 6 >"$WORK/client-b.log" 2>&1
+"$WORK/lanlink-client.exe" "${ARGSB[@]}" --headless --seconds 6 >"$WORK/client-b.log" 2>&1
 CRCB=$?
 if strip "$WORK/client-b.log" | grep -qE "第一行是空的|读不了 --password-file"; then
   bad "控制端死在参数解析上（$(strip "$WORK/client-b.log" | grep -E "第一行是空的|读不了" | head -1)）"
@@ -129,7 +129,7 @@ else bad "控制端既没成功也没被拒，停在哪？"; strip "$WORK/client
 
 # 反面对照：旧形状（空口令文件也递过去）必须当场报错，否则上面那条「没带就没事」是空话。
 : > "$WORK/empty.pw"
-"$WORK/uulan-client.exe" --direct "127.0.0.1:$DPORT" --password-file "$WORK/empty.pw" \
+"$WORK/lanlink-client.exe" --direct "127.0.0.1:$DPORT" --password-file "$WORK/empty.pw" \
   --os-user mis --os-password-file "$WORK/os.pw" --headless --seconds 3 >"$WORK/client-neg.log" 2>&1
 if strip "$WORK/client-neg.log" | grep -q "第一行是空的"; then
   ok "反面对照：递空口令文件 → 参数阶段就退出（这正是本脚本要挡的形状）"
@@ -137,8 +137,8 @@ else bad "反面对照没有复现参数错误"; strip "$WORK/client-neg.log" | 
 
 echo
 echo "── C：设备 ID 与直连必填项 ──"
-LOCALAPPDATA="$WORK/cfgC" UULAN_GUI_PASSWORD="TestPass123" \
-  "$WORK/uulan-gui.exe" --print-args --direct "127.0.0.1:$DPORT" --argv-out "$WORK/argv-c.txt" \
+LOCALAPPDATA="$WORK/cfgC" LANLINK_GUI_PASSWORD="TestPass123" \
+  "$WORK/lanlink-gui.exe" --print-args --direct "127.0.0.1:$DPORT" --argv-out "$WORK/argv-c.txt" \
   >"$WORK/print-c.txt" 2>&1
 RC=$?
 [ "$RC" = 0 ] && ok "直连 + 空设备 ID：表单放行（提示说「那时不用设备 ID」，就该真不用）" \
@@ -146,8 +146,8 @@ RC=$?
 grep -qx -- "--direct" "$WORK/argv-c.txt" 2>/dev/null && ok "argv 里是 --direct" || bad "argv 里没有 --direct"
 if grep -qx -- "--device" "$WORK/argv-c.txt" 2>/dev/null; then bad "直连还带了 --device"; else ok "直连没有带 --device"; fi
 
-LOCALAPPDATA="$WORK/cfgC" UULAN_GUI_PASSWORD="TestPass123" \
-  "$WORK/uulan-gui.exe" --print-args --relay "127.0.0.1:$RPORT" >"$WORK/print-c2.txt" 2>&1
+LOCALAPPDATA="$WORK/cfgC" LANLINK_GUI_PASSWORD="TestPass123" \
+  "$WORK/lanlink-gui.exe" --print-args --relay "127.0.0.1:$RPORT" >"$WORK/print-c2.txt" 2>&1
 RC=$?
 [ "$RC" = 2 ] && ok "经中继 + 空设备 ID：表单拦下（退出码 2）" || bad "经中继 + 空设备 ID 的退出码是 $RC（应为 2）"
 grep -q "设备 ID" "$WORK/print-c2.txt" && ok "拒绝理由说得清楚（提到设备 ID）" || bad "拒绝理由没提到设备 ID"

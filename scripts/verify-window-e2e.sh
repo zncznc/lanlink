@@ -5,27 +5,27 @@
 #
 # 为什么要拷出去跑：位于 D:/default-workspace/ 之下的 exe 在这台开发机上
 # **写不了任何文件**（被控端要写自己的 host.json，会直接失败）。把三个 exe
-# 拷到工作区外（默认 D:/uulan-bin/run-*）再执行，与代码无关。
+# 拷到工作区外（默认 D:/lanlink-bin/run-*）再执行，与代码无关。
 #
 # 用法：
 #   bash scripts/verify-window-e2e.sh              # 8 秒
-#   UULAN_SECONDS=15 bash scripts/verify-window-e2e.sh
-#   UULAN_PORT=21995 UULAN_STAGE=D:/uulan-bin2 bash scripts/verify-window-e2e.sh
+#   LANLINK_SECONDS=15 bash scripts/verify-window-e2e.sh
+#   LANLINK_PORT=21995 LANLINK_STAGE=D:/lanlink-bin2 bash scripts/verify-window-e2e.sh
 #
 # 退出码：0 = 窗口真的呈现了帧；1 = 断言失败；2 = 环境问题（端口占着 / 进程没起来）。
 set -u
 
-PORT="${UULAN_PORT:-21990}"
-RUN_SECS="${UULAN_SECONDS:-8}"
+PORT="${LANLINK_PORT:-21990}"
+RUN_SECS="${LANLINK_SECONDS:-8}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-WORK="${UULAN_STAGE:-D:/uulan-bin/run-$(date +%Y%m%d-%H%M%S)}"
+WORK="${LANLINK_STAGE:-D:/lanlink-bin/run-$(date +%Y%m%d-%H%M%S)}"
 NO_COLOR=1
 export NO_COLOR
 
 mkdir -p "$WORK" || { echo "建不了 $WORK"; exit 2; }
-cp -f "$ROOT"/target/release/uulan-server.exe \
-      "$ROOT"/target/release/uulan-host.exe \
-      "$ROOT"/target/release/uulan-client.exe "$WORK"/ || { echo "拷二进制失败（是不是上一轮还在跑？）"; exit 2; }
+cp -f "$ROOT"/target/release/lanlink-server.exe \
+      "$ROOT"/target/release/lanlink-host.exe \
+      "$ROOT"/target/release/lanlink-client.exe "$WORK"/ || { echo "拷二进制失败（是不是上一轮还在跑？）"; exit 2; }
 echo "工作目录：$WORK  端口：$PORT  时长：${RUN_SECS}s"
 
 SERVER_PID=""; HOST_PID=""
@@ -35,7 +35,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-RUST_LOG=info "$WORK/uulan-server.exe" --bind "127.0.0.1:$PORT" \
+RUST_LOG=info "$WORK/lanlink-server.exe" --bind "127.0.0.1:$PORT" \
   --state "$WORK/devices.json" >"$WORK/server.log" 2>&1 &
 SERVER_PID=$!
 
@@ -46,7 +46,7 @@ for _ in $(seq 1 100); do
 done
 if ! grep -q "" "$WORK/server.log" 2>/dev/null; then echo "服务器没起来"; exit 2; fi
 
-RUST_LOG=info "$WORK/uulan-host.exe" --server "127.0.0.1:$PORT" --config "$WORK/host.json" \
+RUST_LOG=info "$WORK/lanlink-host.exe" --server "127.0.0.1:$PORT" --config "$WORK/host.json" \
   --capture "lavfi:testsrc2=size=1280x720:rate=30" --name e2e-host --once \
   >"$WORK/host.log" 2>&1 &
 HOST_PID=$!
@@ -69,7 +69,7 @@ fi
 PW=$(sed -n 's/.*"password": *"\([^"]*\)".*/\1/p' "$WORK/host.json" | head -1)
 [ -n "$PW" ] || { echo "host.json 里没有 password 字段"; exit 2; }
 
-RUST_LOG=info "$WORK/uulan-client.exe" --server "127.0.0.1:$PORT" --device "$DEVICE" \
+RUST_LOG=info "$WORK/lanlink-client.exe" --server "127.0.0.1:$PORT" --device "$DEVICE" \
   --password "$PW" --name e2e-client --seconds "$RUN_SECS" >"$WORK/client.log" 2>&1
 CLIENT_RC=$?
 

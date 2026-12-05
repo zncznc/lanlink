@@ -1,6 +1,6 @@
 # 在银河麒麟 V10 SP1 真机上部署与实测
 
-本文记录 uulan 第一次在**真实麒麟机器**上跑通的全过程：机器实况、编译方法、
+本文记录 lanlink 第一次在**真实麒麟机器**上跑通的全过程：机器实况、编译方法、
 实测数字、以及踩到的每一个坑和它的根因。以后往第二台、第三台麒麟上部署时
 照着走即可。
 
@@ -76,15 +76,15 @@ EOF
 
 # 3. 编译
 export PATH=$HOME/.cargo/bin:$PATH
-cd ~/.local/uulan/src && cargo build --release
+cd ~/.local/lanlink/src && cargo build --release
 ```
 
-产物放在 `~/.local/uulan/src/target/release/`，三个静态链接度很高的 ELF：
+产物放在 `~/.local/lanlink/src/target/release/`，三个静态链接度很高的 ELF：
 
 ```
-uulan-server  1.6 MB
-uulan-host    2.0 MB
-uulan-client  1.8 MB
+lanlink-server  1.6 MB
+lanlink-host    2.0 MB
+lanlink-client  1.8 MB
 ```
 
 `ldd` 只需要 `libc/libm/libdl/libpthread/libgcc_s`，没有任何第三方运行时依赖。
@@ -118,7 +118,7 @@ xdpyinfo | head -3      # 直接就能通
 我一开始把 `DISPLAY=:0` 只加在前一条命令上，截图那条没带，报
 `unable to open X server ''` —— 那是命令写错，不是权限问题。
 
-实测采集参数（与 `crates/uulan-media/src/ffmpeg.rs` 的 `encode_args` 逐字一致）：
+实测采集参数（与 `crates/lanlink-media/src/ffmpeg.rs` 的 `encode_args` 逐字一致）：
 
 ```bash
 ffmpeg -hide_banner -loglevel error -nostdin \
@@ -174,19 +174,19 @@ H.264 有损压缩本身的代价，说明**送过去的就是真实桌面，不
 
 ```bash
 # 源码传过去（排除 target，保留远端已有的 target 做增量编译）
-tar czf uulan-src.tgz --exclude=target --exclude=.git --exclude='*.log' .
-scp uulan-src.tgz mis@192.168.223.15:~/
-ssh mis@192.168.223.15 'mkdir -p ~/.local/uulan/src && tar xzf ~/uulan-src.tgz -C ~/.local/uulan/src'
+tar czf lanlink-src.tgz --exclude=target --exclude=.git --exclude='*.log' .
+scp lanlink-src.tgz mis@192.168.223.15:~/
+ssh mis@192.168.223.15 'mkdir -p ~/.local/lanlink/src && tar xzf ~/lanlink-src.tgz -C ~/.local/lanlink/src'
 
 # 编译
-ssh mis@192.168.223.15 'export PATH=$HOME/.cargo/bin:$PATH; cd ~/.local/uulan/src && cargo build --release'
+ssh mis@192.168.223.15 'export PATH=$HOME/.cargo/bin:$PATH; cd ~/.local/lanlink/src && cargo build --release'
 
 # 中继（0.0.0.0 才能让别的机器连）
-~/.local/uulan/src/target/release/uulan-server --bind 0.0.0.0:21116 --state ~/.local/uulan/devices.json
+~/.local/lanlink/src/target/release/lanlink-server --bind 0.0.0.0:21116 --state ~/.local/lanlink/devices.json
 
 # 被控端（必须带上 DISPLAY）
 export DISPLAY=:0
-~/.local/uulan/src/target/release/uulan-host --server 192.168.223.15:21116 --name 麒麟真机
+~/.local/lanlink/src/target/release/lanlink-host --server 192.168.223.15:21116 --name 麒麟真机
 ```
 
 仓库里的 `tools/kylin/run.sh` 就是这套的封装（`server` / `host` / `stop` / `status`）。
@@ -194,12 +194,12 @@ export DISPLAY=:0
 ### 进程管理的坑：别用 `pkill -f`
 
 ```bash
-pkill -f uulan-server      # ❌ 会把自己也杀掉
-pkill -x uulan-server      # ✅ 按进程名精确匹配
+pkill -f lanlink-server      # ❌ 会把自己也杀掉
+pkill -x lanlink-server      # ✅ 按进程名精确匹配
 ```
 
 `pkill -f` 匹配**整条命令行**，而你执行这条 pkill 的 shell，其命令行里正好就含
-`uulan-server` 这个字符串 —— 于是它把自己也杀了。表现出来是「命令毫无输出地消失」，
+`lanlink-server` 这个字符串 —— 于是它把自己也杀了。表现出来是「命令毫无输出地消失」，
 非常难查。
 
 ---
@@ -211,7 +211,7 @@ pkill -x uulan-server      # ✅ 按进程名精确匹配
 真机上暴露的第一个致命 bug：
 
 ```
-WARN uulan_host: 心跳失败 error=期望 Pong，收到 Incoming { session: "...", client_name: "Windows控制端" }
+WARN lanlink_host: 心跳失败 error=期望 Pong，收到 Incoming { session: "...", client_name: "Windows控制端" }
 Error: 期望 Pong，收到 Incoming {...}
 ```
 
@@ -225,7 +225,7 @@ Error: 期望 Pong，收到 Incoming {...}
 
 **修法**：`RvConn::into_split()` 把连接拆成读写两半。读端由一个循环独占、永不取消；
 写端独立成任务、只写不读；`Pong` 由读端记录，没有人再死等它。
-回归测试见 `crates/uulan-server/tests/heartbeat_interleave.rs`（3 条）。
+回归测试见 `crates/lanlink-server/tests/heartbeat_interleave.rs`（3 条）。
 
 ### P1：首帧要等 1.7 秒
 
@@ -276,7 +276,7 @@ Error: 期望 Pong，收到 Incoming {...}
 | `actual_fps` | ✅ 被控端 1 秒窗口 `FpsMeter`，每 2 秒用 `VideoCfg.actual_fps` 推（真机自报 30.0 fps） |
 | 端到端加密 + PAKE | ✅ 强制加密（协议 v3 / 加密层 v2）；主动 MITM 既解不开也撞不了口令 |
 | systemd 自启（用户态装） | ✅ `enabled`+`active`+`Linger=yes`，`kill -s KILL` 后自动拉起；**整机重启后的自启 ✅（2026-10-31 实测）** |
-| root 系统装（/opt/uulan） | ✅ 2026-11-12 用户授权后代跑通过（中继=系统单元、被控端=用户单元；见 `milestones/M5-系统装root-2026-11-12.txt`） |
+| root 系统装（/opt/lanlink） | ✅ 2026-11-12 用户授权后代跑通过（中继=系统单元、被控端=用户单元；见 `milestones/M5-系统装root-2026-11-12.txt`） |
 
 ## 8. 输入注入（M3）在麒麟上的编译与验证
 
@@ -294,9 +294,9 @@ cargo build --release
 
 ```
 # 1) 后端是否就绪：日志里必须有这一行，sink 名是 xtest 而不是 none
-RUST_LOG=info ./uulan-host --config host.json
-#   → INFO uulan_host::session: 键鼠注入后端 sink="xtest"
-#   → INFO uulan_host::input::x11: XTest 注入后端已就绪 ... autorepeat_turned_off=true
+RUST_LOG=info ./lanlink-host --config host.json
+#   → INFO lanlink_host::session: 键鼠注入后端 sink="xtest"
+#   → INFO lanlink_host::input::x11: XTest 注入后端已就绪 ... autorepeat_turned_off=true
 
 # 2) 控制端连过去，依次验：鼠标移动（点不准 = 坐标问题）、左键单击、
 #    滚轮上下、单个字母、Ctrl+C、按着字母不放看连发速率、中文输入
@@ -317,9 +317,9 @@ RUST_LOG=info ./uulan-host --config host.json
 
 ```
 # 1) 后端就绪：日志必须有这一行，backend 是 x11 而不是 none
-RUST_LOG=info ./uulan-host --config host.json
-#   → INFO uulan_host::session: 剪贴板后端 backend="x11" available=true
-#   → INFO uulan_clip::x11: X11 剪贴板后端已就绪
+RUST_LOG=info ./lanlink-host --config host.json
+#   → INFO lanlink_host::session: 剪贴板后端 backend="x11" available=true
+#   → INFO lanlink_clip::x11: X11 剪贴板后端已就绪
 
 # 2) 四个方向都要过一遍（每条都要真的粘贴出来看）：
 #    a. 控制端 Ctrl+C 一段中文 → 麒麟上 Ctrl+V
@@ -349,7 +349,7 @@ RUST_LOG=info ./uulan-host --config host.json
 
 ```bash
 bash scripts/verify-term-e2e.sh
-#   ① 远端 shell 执行 echo uulan-term-ok；② backend="portable-pty"；
+#   ① 远端 shell 执行 echo lanlink-term-ok；② backend="portable-pty"；
 #   ③ 日志有「终端会话已开启 / 结束」；④ 控制端无 panic
 ```
 
@@ -357,10 +357,10 @@ bash scripts/verify-term-e2e.sh
 
 ```
 # 1) 被控端日志：这一轮起会有这两行（说明后端真的选上了 portable-pty）
-RUST_LOG=info ./uulan-host --config host.json
-#   → INFO uulan_host::term: 终端服务已就绪 backend="portable-pty" shell="/bin/bash"
+RUST_LOG=info ./lanlink-host --config host.json
+#   → INFO lanlink_host::term: 终端服务已就绪 backend="portable-pty" shell="/bin/bash"
 # 2) 控制端开一个终端：
-./uulan-client --server <中继>:21116 --device <9位ID> --password <密码> --term
+./lanlink-client --server <中继>:21116 --device <9位ID> --password <密码> --term
 # 3) 进去之后依次做（每一步都要看结果，别只看「没报错」）：
 echo $SHELL; tput cols; tput lines     # PTY 的尺寸应当等于控制端窗口
 ls -l /                                 # 回显与颜色/转义序列正常
@@ -409,7 +409,7 @@ DISPLAY=:99 xdotool search --name "Event Tester" | head -1        # 记下窗口
 DISPLAY=:99 xdotool windowfocus <窗口号>
 
 # ③ 第二个被控端实例，采集/注入都指向 :99（配置另放，别动 805747189 那个）
-setsid nohup ~/.local/uulan/src/target/release/uulan-host \
+setsid nohup ~/.local/lanlink/src/target/release/lanlink-host \
   --config /tmp/host99.json --server 127.0.0.1:21116 \
   --capture x11::99 --name xvfb99 > /tmp/host99.log 2>&1 &
 grep -E "设备 ID" /tmp/host99.log                                # 拿 ID
@@ -419,7 +419,7 @@ python3 -c 'import json;print(json.load(open("/tmp/host99.json"))["password"])'
 控制端（Windows 或任意机器）：
 
 ```bash
-uulan-client --server 192.168.223.15:21116 --device <ID> --password <口令> \
+lanlink-client --server 192.168.223.15:21116 --device <ID> --password <口令> \
   --inject "move:300,200; click:left; type:hello; tap:0x41; wheel:down; move:400,300"
 # 退出码 0 = 全部注入成功；3 = 被控端报了注入错误
 ```
@@ -455,14 +455,14 @@ sleep 1
 
 ```bash
 printf 'tty; echo "SHELL=$0"; stty -a | head -3; echo OK-$((6*7)); exit 7\n' \
-  | uulan-client --server ... --term --term-shell /bin/bash ; echo "client exit=$?"
+  | lanlink-client --server ... --term --term-shell /bin/bash ; echo "client exit=$?"
 # 期望：/dev/pts/N、/bin/bash、rows/columns 与 --term-size 一致、OK-42、client exit=7
 ```
 
 收尾要连着测一次「忽略 SIGHUP 的进程」：
 
 ```bash
-printf 'bash -c "trap \\"\\" HUP; sleep 300" &\n' | uulan-client ... --term   # 关会话后
+printf 'bash -c "trap \\"\\" HUP; sleep 300" &\n' | lanlink-client ... --term   # 关会话后
 pgrep -af "sleep 300"     # 会活下来 —— nohup 语义，不是 bug；用完自己 kill
 pgrep -af "^sleep 300"    # 对照：普通 `sleep 300 &` 关会话后应当被清干净
 ```
@@ -471,7 +471,7 @@ pgrep -af "^sleep 300"    # 对照：普通 `sleep 300 &` 关会话后应当被�
 
 ```bash
 pkill -x xev; pkill -x Xvfb
-pkill -x uulan-host   # 会连 :0 那个一起停；之后 bash ~/.local/uulan/run.sh host 拉起来
+pkill -x lanlink-host   # 会连 :0 那个一起停；之后 bash ~/.local/lanlink/run.sh host 拉起来
 ```
 ---
 
@@ -484,43 +484,43 @@ pkill -x uulan-host   # 会连 :0 那个一起停；之后 bash ~/.local/uulan/r
 
 ```bash
 export PATH=$HOME/.cargo/bin:$PATH
-cd ~/.local/uulan/src
+cd ~/.local/lanlink/src
 bash deploy/make-package.sh --version 0.3.0
-# → /tmp/uulan-0.3.0-x86_64-linux.tar.gz   2.2 MB（sha256 会打出来）
-# 包内：bin/{uulan-host,uulan-server,uulan-wait-x}  systemd/{3 个 .service}
+# → /tmp/lanlink-0.3.0-x86_64-linux.tar.gz   2.2 MB（sha256 会打出来）
+# 包内：bin/{lanlink-host,lanlink-server,lanlink-wait-x}  systemd/{3 个 .service}
 #       install.sh  uninstall.sh  README.md  doc/{DESIGN,DEPLOY-KYLIN}.md
 ```
 
 ### 13.2 装（两种，按有没有 root 选）
 
 ```bash
-tar xzf uulan-0.3.0-x86_64-linux.tar.gz && cd uulan-0.3.0-x86_64-linux
+tar xzf lanlink-0.3.0-x86_64-linux.tar.gz && cd lanlink-0.3.0-x86_64-linux
 
-# A. 有 root：/opt/uulan + 中继系统单元 + 被控端用户单元
+# A. 有 root：/opt/lanlink + 中继系统单元 + 被控端用户单元
 sudo bash install.sh --user mis --server 192.168.223.15:21116
 
 # B. 没有 root（本机 sudo 是要口令的，真机验收走的就是这条）：
 bash install.sh --userland --server 192.168.223.15:21116
-#    → 全部在 ~/.local/uulan，中继与被控端都是 systemd **用户**单元
+#    → 全部在 ~/.local/lanlink，中继与被控端都是 systemd **用户**单元
 ```
 
 装完的状态（2026-10-23 实测）：
 
 ```
-systemctl --user is-enabled uulan-server uulan-host     → enabled / enabled
-systemctl --user is-active  uulan-server uulan-host     → active  / active
+systemctl --user is-enabled lanlink-server lanlink-host     → enabled / enabled
+systemctl --user is-active  lanlink-server lanlink-host     → active  / active
 loginctl show-user mis | grep Linger                    → Linger=yes
-pgrep -a uulan
-  ~/.local/uulan/bin/uulan-server --bind 0.0.0.0:21116 --state ~/.local/uulan/state/devices.json
-  ~/.local/uulan/bin/uulan-host --server 192.168.223.15:21116
-journalctl --user -u uulan-host
-  "X :0 已就绪（等了 0s）"            ← ExecStartPre=uulan-wait-x 真的等到显示就绪
+pgrep -a lanlink
+  ~/.local/lanlink/bin/lanlink-server --bind 0.0.0.0:21116 --state ~/.local/lanlink/state/devices.json
+  ~/.local/lanlink/bin/lanlink-host --server 192.168.223.15:21116
+journalctl --user -u lanlink-host
+  "X :0 已就绪（等了 0s）"            ← ExecStartPre=lanlink-wait-x 真的等到显示就绪
 ```
 
 崩溃自愈（真测，不是推断）：
 
 ```bash
-systemctl --user kill -s KILL uulan-host
+systemctl --user kill -s KILL lanlink-host
 # MainPID 602447 → 603430，NRestarts=1，is-active=active
 # journal 里重新出现「已用原有设备 ID 上线 device_id=805747189」
 ```
@@ -529,7 +529,7 @@ systemctl --user kill -s KILL uulan-host
 2026-10-23 夜间批复核过：真机上 `sudo -n -l` 直接回「需要密码」，`systemctl reboot` 走 polkit
 也要认证 —— 无人值守不能重启那台机器（也不该动别人的桌面会话）。
 有 root 口令的人可以这样收尾：`sudo systemctl reboot`，等 40 秒，再
-`systemctl --user is-active uulan-server uulan-host` + `loginctl show-user mis | grep Linger`；
+`systemctl --user is-active lanlink-server lanlink-host` + `loginctl show-user mis | grep Linger`；
 预期两个单元都自己起来、`ExecStartPre` 等到 `:0` 就绪。
 
 ### 13.3 为什么被控端必须是用户单元
@@ -538,19 +538,19 @@ systemctl --user kill -s KILL uulan-host
 系统单元跑在 root 下、没有会话 → X11 授权拦住，抓出来是黑屏。
 用户单元天然在会话里，`loginctl enable-linger mis` 又保证**开机不等登录**就把用户管理器拉起来。
 
-开机顺序由 `ExecStartPre=.../uulan-wait-x 300` 兜住：等 `xdpyinfo` 能打开 `:0`，
+开机顺序由 `ExecStartPre=.../lanlink-wait-x 300` 兜住：等 `xdpyinfo` 能打开 `:0`，
 超时以 1 退出 → `Restart=always` 再等一轮。所以「先开机、后登录」也能在登录后自己追上，
 **不需要 autologin**。
 
 ### 13.4 口令不进 journal（M6 脱敏，真机硬证据）
 
 ```bash
-PW=$(~/.local/uulan/bin/uulan-host --show | sed -n 's/.*访问密码: //p')
-journalctl --user -u uulan-host --no-pager | grep -cF "$PW"    # → 0
-~/.local/uulan/bin/uulan-host --show | grep -cF "$PW"          # → 1（显式 --show 才打）
+PW=$(~/.local/lanlink/bin/lanlink-host --show | sed -n 's/.*访问密码: //p')
+journalctl --user -u lanlink-host --no-pager | grep -cF "$PW"    # → 0
+~/.local/lanlink/bin/lanlink-host --show | grep -cF "$PW"          # → 1（显式 --show 才打）
 ```
 
-journal 里的横幅是：`访问密码: （已隐藏 —— 输出不是终端；在终端里跑 uulan-host --show 查看）`。
+journal 里的横幅是：`访问密码: （已隐藏 —— 输出不是终端；在终端里跑 lanlink-host --show 查看）`。
 
 ### 13.4b 会话票据脱敏（2026-10-23 真机复核）
 
@@ -560,7 +560,7 @@ journal 里的横幅是：`访问密码: （已隐藏 —— 输出不是终端�
 真机复核（从换上带脱敏的二进制那一刻起算）：
 
 ```bash
-journalctl --user -u uulan-host -u uulan-server --since "2026-10-23 22:20:00" --no-pager | ...
+journalctl --user -u lanlink-host -u lanlink-server --since "2026-10-23 22:20:00" --no-pager | ...
   journal_lines=162   raw_token=0   tag_lines=30   password_hits=0
 ```
 
@@ -568,7 +568,7 @@ journalctl --user -u uulan-host -u uulan-server --since "2026-10-23 22:20:00" --
 日志写出去就收不回来，现场要么 `journalctl --user --vacuum-time=1d`，要么接受它。
 
 顺带一条现场经验：控制端**别用 `--password`**，用 `--password-file`（取首行）或
-环境变量 `UULAN_PASSWORD` —— 命令行参数在 `ps` 里对同机所有用户可读。
+环境变量 `LANLINK_PASSWORD` —— 命令行参数在 `ps` 里对同机所有用户可读。
 
 ### 13.5 这一节踩到的坑
 
@@ -577,26 +577,26 @@ journalctl --user -u uulan-host -u uulan-server --since "2026-10-23 22:20:00" --
 
    ```bash
    TS=$(date +%Y%m%d_%H%M%S); NEW=src.in.$TS
-   mkdir -p "$NEW"; tar xf ~/uulan-src-head.tar -C "$NEW"
+   mkdir -p "$NEW"; tar xf ~/lanlink-src-head.tar -C "$NEW"
    [ -d src/target ] && mv src/target "$NEW/target"
    mv src "src.old.$TS"; mv "$NEW" src
    ```
 
-   同理 `kill -9 $(pgrep ...)` 也会被拦；要验自动重启用 `systemctl --user kill -s KILL uulan-host`。
+   同理 `kill -9 $(pgrep ...)` 也会被拦；要验自动重启用 `systemctl --user kill -s KILL lanlink-host`。
 
 2. **打包能打 ≠ 装包能装。** 第一次从离线包装的时候：
 
    ```
-   install: 无法获取'.../uulan-wait-x.sh' 的文件状态: 没有那个文件或目录
+   install: 无法获取'.../lanlink-wait-x.sh' 的文件状态: 没有那个文件或目录
    ```
 
-   源码树里这个脚本叫 `deploy/uulan-wait-x.sh`，包里是 `bin/uulan-wait-x`；
-   `set -e` 下一个 `install` 失败就把安装打断，留下**只有 uulan-host 的半装前缀**。
+   源码树里这个脚本叫 `deploy/lanlink-wait-x.sh`，包里是 `bin/lanlink-wait-x`；
+   `set -e` 下一个 `install` 失败就把安装打断，留下**只有 lanlink-host 的半装前缀**。
    已修（HEAD 61a5452：两种布局都认，找不到就明确报错）。以后再改打包布局，
    必须**从包里装一遍**才算验证。
 
 3. **系统单元模板 verify 会报「执行文件不存在」**：`systemd-analyze verify` 对
-   `/opt/uulan/bin/uulan-server` 找不到就 rc=1。没做 root 装时这是预期结果，
+   `/opt/lanlink/bin/lanlink-server` 找不到就 rc=1。没做 root 装时这是预期结果，
    不代表模板有语法问题（其余告警是麒麟自带 CloseApp/kyfs-fuse 的，与本项目无关）。
 
 ## 14. 升级（就地重装）与安装预检（2026-10-24 真机实测）
@@ -606,24 +606,24 @@ journalctl --user -u uulan-host -u uulan-server --since "2026-10-23 22:20:00" --
 
 ```bash
 # 开发机：从 HEAD 打包（工作区可能被别的任务改着，不要直接同步工作区）
-git -C D:/default-workspace/uulan archive --format=tar -o D:/uulan-bin/uulan-src-head.tar HEAD
-scp D:/uulan-bin/uulan-src-head.tar kylin:~/uulan-src-head.tar
+git -C D:/default-workspace/lanlink archive --format=tar -o D:/lanlink-bin/lanlink-src-head.tar HEAD
+scp D:/lanlink-bin/lanlink-src-head.tar kylin:~/lanlink-src-head.tar
 
 # 真机：换源码（保留 target/ 编译缓存）→ 编 server + host → 打包
-cd ~/.local/uulan && TS=$(date +%Y%m%d_%H%M%S)
-NEW=src.in.$TS; mkdir -p "$NEW"; tar xf ~/uulan-src-head.tar -C "$NEW"
+cd ~/.local/lanlink && TS=$(date +%Y%m%d_%H%M%S)
+NEW=src.in.$TS; mkdir -p "$NEW"; tar xf ~/lanlink-src-head.tar -C "$NEW"
 [ -d src/target ] && mv src/target "$NEW/target"
 mv src "src.old.$TS"; mv "$NEW" src
 export PATH=$HOME/.cargo/bin:$PATH
-cd ~/.local/uulan/src && cargo build --release -p uulan-server -p uulan-host
+cd ~/.local/lanlink/src && cargo build --release -p lanlink-server -p lanlink-host
 bash deploy/make-package.sh --version 20261024a --out /tmp/pkg
 
 # 真机：把新包装到旧装之上（同一条命令，不需要先卸载）
-cd /tmp/pkg && tar xzf uulan-20261024a-x86_64-linux.tar.gz
-cd uulan-20261024a-x86_64-linux
+cd /tmp/pkg && tar xzf lanlink-20261024a-x86_64-linux.tar.gz
+cd lanlink-20261024a-x86_64-linux
 bash install.sh --userland --server 192.168.223.15:21116
 # 无人值守的 cron 里重新拉起服务的命令会被审批拦下，那条路径改用 --no-start，
-# 再用 systemctl --user kill -s KILL uulan-{host,server} 让 Restart=always 自己拉起
+# 再用 systemctl --user kill -s KILL lanlink-{host,server} 让 Restart=always 自己拉起
 # （systemd 自己发信号，不触发审批拦截，效果与重新拉起等价）。
 ```
 
@@ -631,18 +631,18 @@ bash install.sh --userland --server 192.168.223.15:21116
 
 ```bash
 # 设备 ID 不变
-python3 -c "import json,os;print(json.load(open(os.path.expanduser('~/.config/uulan/host.json')))['device_id'])"
+python3 -c "import json,os;print(json.load(open(os.path.expanduser('~/.config/lanlink/host.json')))['device_id'])"
 # 配置/口令原封不动（sha256 与升级前一致）
-sha256sum ~/.config/uulan/host.json
+sha256sum ~/.config/lanlink/host.json
 # 真的重启过：PID 变了、NRestarts 加一
-systemctl --user show -p MainPID -p NRestarts --value uulan-host
-# 跑的是前缀里的新二进制：readlink 指到 ~/.local/uulan/bin/uulan-host
-readlink -f /proc/$(systemctl --user show -p MainPID --value uulan-host)/exe
-journalctl --user -u uulan-host -n 5 --no-pager | grep 上线
+systemctl --user show -p MainPID -p NRestarts --value lanlink-host
+# 跑的是前缀里的新二进制：readlink 指到 ~/.local/lanlink/bin/lanlink-host
+readlink -f /proc/$(systemctl --user show -p MainPID --value lanlink-host)/exe
+journalctl --user -u lanlink-host -n 5 --no-pager | grep 上线
 ```
 
 实测结果：设备 ID 805747189 不变、`host.json` sha256 重装前后一致、MainPID 927448 → 973931、
-`/proc/973931/exe` 的 sha256 与 `target/release/uulan-host` 一致、升级后再连 29.2 fps / 丢帧 0。
+`/proc/973931/exe` 的 sha256 与 `target/release/lanlink-host` 一致、升级后再连 29.2 fps / 丢帧 0。
 
 **为什么不用先停服务**：这台机器的 ext4 上 `install` 是 unlink+create，替换正在运行的可执行
 文件不会报 ETXTBSY（用运行中的 `sleep` 做过同物异位对照，退出码 0、进程照旧跑）。
@@ -650,9 +650,9 @@ journalctl --user -u uulan-host -n 5 --no-pager | grep 上线
 
 ### 14.1 安装预检（缺输入不再留半装前缀）
 
-`install.sh` 现在把**所有输入**（host/server 二进制、`uulan-wait-x`、systemd 单元模板）
+`install.sh` 现在把**所有输入**（host/server 二进制、`lanlink-wait-x`、systemd 单元模板）
 都在 `install -d $PREFIX` **之前**验一遍，缺任何一项就直接退出，前缀一个字节都不写。
-以前 `uulan-wait-x` 是在两个二进制落盘之后才找的 —— 真机上就因此留下过一个只有
+以前 `lanlink-wait-x` 是在两个二进制落盘之后才找的 —— 真机上就因此留下过一个只有
 host+server 的半装前缀，`systemctl --user status` 显示 failed，而安装输出看起来只是
 「中途报了个错」。
 
@@ -669,12 +669,12 @@ bash scripts/verify-install-preflight.sh
 
 ### 14.2 对端中继 / 端口预检（2026-11-12 夜批新增，真机实弹复现）
 
-系统装与用户态装各有一套 `uulan-server` 单元，都监听 `--bind` 的端口（默认 21116）。
+系统装与用户态装各有一套 `lanlink-server` 单元，都监听 `--bind` 的端口（默认 21116）。
 白天那次 root 系统装靠人工先让对端让位才没撞车（`milestones/M5-系统装root-2026-11-12.txt`），
 现在 `install.sh` 在**动磁盘之前**自己会查：
 
 - 装用户态时，若**系统单元** active 或 enabled → 退出码 1，并给出
-  `sudo systemctl disable --now uulan-server.service`；
+  `sudo systemctl disable --now lanlink-server.service`；
 - 系统装时，若目标用户的**用户单元**在跑或开着自启 → 退出码 1，并给出带
   `XDG_RUNTIME_DIR=/run/user/<uid>` 的完整让位命令；enabled 直接看
   `~/.config/systemd/user/default.target.wants/` 的符号链接，不依赖能否连上对端总线；
@@ -686,16 +686,16 @@ bash scripts/verify-install-preflight.sh
 所以「enabled 但没在跑」也拦。真实现场复现（真机现网就是系统单元在跑，真 systemctl、真 ss）：
 
 ```bash
-bash deploy/install.sh --userland --bin ~/.local/uulan/src/target/release \
-    --prefix /tmp/uulan-livecheck --server 127.0.0.1:21116 --no-start
-# 退出码 1；/tmp/uulan-livecheck 未被创建；报错给出确切的让位命令
+bash deploy/install.sh --userland --bin ~/.local/lanlink/src/target/release \
+    --prefix /tmp/lanlink-livecheck --server 127.0.0.1:21116 --no-start
+# 退出码 1；/tmp/lanlink-livecheck 未被创建；报错给出确切的让位命令
 ```
 
 回归测试就是 §14.1 那条命令（`verify-install-preflight.sh` 已扩到 34 条；沙箱用
-`UULAN_FAKE_ROOT=1` 与 `UULAN_SYSTEM_UNIT_DIR=<dir>` 两个覆盖项演「系统装」分支 ——
+`LANLINK_FAKE_ROOT=1` 与 `LANLINK_SYSTEM_UNIT_DIR=<dir>` 两个覆盖项演「系统装」分支 ——
 真非 root 时写不进 `/etc`，不构成提权）。
 
-## 15. 控制端（uulan-client）在麒麟上编与装（2026-10-24 实测）
+## 15. 控制端（lanlink-client）在麒麟上编与装（2026-10-24 实测）
 
 以前的结论是「客户端在真机编不了」——这一轮编出来了，**而且不需要 root**。
 M2 的验收标准里那句「控制端同时支持麒麟(Linux)和 Windows」，到这一轮才算有麒麟侧的实证。
@@ -704,12 +704,12 @@ M2 的验收标准里那句「控制端同时支持麒麟(Linux)和 Windows」�
 
 1. **`tiny-xlib` 找不到 `x11.pc`**（softbuffer 的默认 X11 路径要链接 `libX11` 并读 `x11.pc`）。
    麒麟源里 `libx11-dev` 装不上（dev 包比运行时包落后一个 revision），所以 `x11.pc`、
-   `X11/*.h`、`libX11.so` 全都没有。修法：`crates/uulan-client/Cargo.toml` 的 unix 段给
+   `X11/*.h`、`libX11.so` 全都没有。修法：`crates/lanlink-client/Cargo.toml` 的 unix 段给
    softbuffer 加 **`x11-dlopen`** 特性（= `tiny-xlib/dlopen` + `x11rb/dl-libxcb`）——
    libX11/libxcb 变成运行期 `dlopen`，构建期不需要任何 X11 开发文件。
    代价只有一条：运行时必须有 `libX11.so.6` / `libxcb.so.1`，而桌面环境自己就在用它们。
 2. **`#[link(name = "X11")]` / `#[link(name = "Xtst")]` 仍然要链接期的 `.so`**
-   （`uulan-clip` 的剪贴板后端、`uulan-host` 的 XTest 注入）。以前靠一条
+   （`lanlink-clip` 的剪贴板后端、`lanlink-host` 的 XTest 注入）。以前靠一条
    「把 `libX11.so.6` 软链成 `libX11.so`」的 root 级系统改动 —— 现场要口令。
    现在两个 crate 各带一个 `build.rs`：系统里**没有** `libX11.so` 时，在
    `OUT_DIR/x11-link/` 里把 `libX11.so.6` 软链成 `libX11.so` 并
@@ -724,22 +724,22 @@ M2 的验收标准里那句「控制端同时支持麒麟(Linux)和 Windows」�
 
 ```bash
 export PATH=$HOME/.cargo/bin:$PATH
-cd ~/.local/uulan/src
-cargo build --release -p uulan-server -p uulan-host -p uulan-client   # 实测 30s（增量）
+cd ~/.local/lanlink/src
+cargo build --release -p lanlink-server -p lanlink-host -p lanlink-client   # 实测 30s（增量）
 bash deploy/make-package.sh --with-client --version 20261024d --out ~/pkg
-# → ~/pkg/uulan-20261024d-x86_64-linux.tar.gz（3.8M，bin/ 里有 uulan-client）
+# → ~/pkg/lanlink-20261024d-x86_64-linux.tar.gz（3.8M，bin/ 里有 lanlink-client）
 
-cd ~/pkg && tar xzf uulan-20261024d-x86_64-linux.tar.gz
-cd uulan-20261024d-x86_64-linux && bash install.sh --userland --server 192.168.223.15:21116
-# 安装摘要里会多打一行「控制端 : <前缀>/bin/uulan-client …」
+cd ~/pkg && tar xzf lanlink-20261024d-x86_64-linux.tar.gz
+cd lanlink-20261024d-x86_64-linux && bash install.sh --userland --server 192.168.223.15:21116
+# 安装摘要里会多打一行「控制端 : <前缀>/bin/lanlink-client …」
 
 # 用法（口令走文件，不要写在命令行上，ps 能看见）
-<前缀>/bin/uulan-client --server 192.168.223.15:21116 --device <设备ID> \
-    --password-file ~/.local/uulan/state/client-pass          # 加 --headless 回命令行
+<前缀>/bin/lanlink-client --server 192.168.223.15:21116 --device <设备ID> \
+    --password-file ~/.local/lanlink/state/client-pass          # 加 --headless 回命令行
 ```
 
 - `--with-client` 是**可选**的：编不出来不该连被控端的包一起打不出来（见 make-package.sh 注释）。
-- 控制端**不是服务**：`install.sh` 只在包里带了 `uulan-client` 时把它拷进 `$PREFIX/bin`，
+- 控制端**不是服务**：`install.sh` 只在包里带了 `lanlink-client` 时把它拷进 `$PREFIX/bin`，
   不建 systemd 单元（它是前台交互程序）。
 
 ### 15.3 实测数字（2026-10-24，海光 C86 真机，X11 1920x1080，:0 处于锁屏态）
@@ -747,8 +747,8 @@ cd uulan-20261024d-x86_64-linux && bash install.sh --userland --server 192.168.2
 就地重装（服务正在跑）后核到的：
 
 - 设备 ID 805747189 不变；`host.json` sha256 `af65ced5…` 前后一致；MainPID 1051194 → 1054237；
-  `/proc/<pid>/exe` 指向前缀里的 `uulan-host`；`uulan-server`/`uulan-host` 都是 `enabled`。
-- 前缀里的 `uulan-client` 与包内、`target/release` 三者 sha256 一致。
+  `/proc/<pid>/exe` 指向前缀里的 `lanlink-host`；`lanlink-server`/`lanlink-host` 都是 `enabled`。
+- 前缀里的 `lanlink-client` 与包内、`target/release` 三者 sha256 一致。
 
 麒麟控制端（在真机上编出来的二进制，连本机中继）：
 
@@ -768,7 +768,7 @@ cd uulan-20261024d-x86_64-linux && bash install.sh --userland --server 192.168.2
 
 ```bash
 printf 'echo TERM-OK-$((6*7)); exit 3\n' | \
-  script -qec "<前缀>/bin/uulan-client --server <中继> --device <ID> \
+  script -qec "<前缀>/bin/lanlink-client --server <中继> --device <ID> \
                --password-file <文件> --term --term-shell /bin/bash" /dev/null
 # 输出里有 TERM-OK-42，客户端进程退出码 = 3（shell 的退出码原样回来）
 ```
@@ -782,11 +782,11 @@ printf 'echo TERM-OK-$((6*7)); exit 3\n' | \
 
 ```bash
 # 1) 进程没被 systemd 重启过：MainPID 与 NRestarts 在「中继被 KILL」前后不变
-systemctl --user show -p MainPID -p NRestarts --value uulan-host
+systemctl --user show -p MainPID -p NRestarts --value lanlink-host
 # 2) 还是那个设备 ID
-python3 -c "import json,os;print(json.load(open(os.path.expanduser('~/.config/uulan/host.json')))['device_id'])"
+python3 -c "import json,os;print(json.load(open(os.path.expanduser('~/.config/lanlink/host.json')))['device_id'])"
 # 3) journal 里有重连轨迹（不是一屏凭据块）
-journalctl --user -u uulan-host -n 20 --no-pager | grep -E "重连|上线"
+journalctl --user -u lanlink-host -n 20 --no-pager | grep -E "重连|上线"
 ```
 
 实测（麒麟真机，中继连续被 KILL 5 次）：host 的 `MainPID` 与 `NRestarts` 一次都没变，
@@ -815,10 +815,10 @@ journalctl --user -u uulan-host -n 20 --no-pager | grep -E "重连|上线"
 
 ```bash
 # 盯这两行：出现「已接回被控端」+ 收尾「会话：建立 2 条 / 断线接回 1 次」
-RUST_LOG=info ./uulan-client --server 192.168.223.15:21116 --device 805747189 \
+RUST_LOG=info ./lanlink-client --server 192.168.223.15:21116 --device 805747189 \
     --password-file /tmp/pw --seconds 75 --reconnect 8
 # 真机：中继被 KILL 后 systemd 会在 2 秒内拉起，控制端实测 4.3 秒接回
-systemctl --user kill -s KILL uulan-server
+systemctl --user kill -s KILL lanlink-server
 ```
 
 真机实测数字（2026-10-26）：接回 4.3 秒、会话 2 出 1575 帧 / 30 fps / 丢帧 0、
@@ -827,7 +827,7 @@ systemctl --user kill -s KILL uulan-server
 
 同一版起，**中继会判半开连接**（这是现场最容易误解的一条，先看这里）：
 
-- 被控端心跳从 30 秒改成 **10 秒**（`crates/uulan-host/src/main.rs` 的 `PING_INTERVAL`）。
+- 被控端心跳从 30 秒改成 **10 秒**（`crates/lanlink-host/src/main.rs` 的 `PING_INTERVAL`）。
 - 中继侧 `DEVICE_STALE_TTL = 45 秒`：超过这个时间没有任何消息就把设备按离线摘掉，
   journal 里是一行 `被控端超过时限没有任何消息（半开连接？），按离线处理 silent_s=… ttl_s=45`。
   **只摘在线状态，不断已有会话** —— 正在被控的人不会被踢下线。
@@ -842,11 +842,11 @@ systemctl --user kill -s KILL uulan-server
 
 ```bash
 # 控制端 → 被控端（本地目录 → 远端目录；远端目录不存在会自己建）
-uulan-client --server <中继地址> --device <设备ID> --password-file <0600文件> \
-  --put-tree D:/uulan-pkg "~/uulan-pkg"
+lanlink-client --server <中继地址> --device <设备ID> --password-file <0600文件> \
+  --put-tree D:/lanlink-pkg "~/lanlink-pkg"
 
 # 被控端 → 控制端
-uulan-client ... --get-tree "~/logs" D:/logs-back
+lanlink-client ... --get-tree "~/logs" D:/logs-back
 ```
 
 - 先打印总量（目录 / 文件 / 字节 / 跳过符号链接），再开始传；每个文件都过 sha256，
@@ -855,12 +855,12 @@ uulan-client ... --get-tree "~/logs" D:/logs-back
 - **符号链接一律跳过**（上传与下载两侧都是），所以不会把 `/etc/passwd` 之类的链接目标带过来。
 - 没有断点续传、没有 `--delete`：它不做「让远端变得和本地一样」，只做「把东西送过去」。
 
-## 18. 查设备 ID：`uulan-client --devices`（2026-10-27 实测）
+## 18. 查设备 ID：`lanlink-client --devices`（2026-10-27 实测）
 
 现场几十台机器时，**别再去挨个跑到机器跟前**看 `run.sh status` —— 直接问中继：
 
 ```bash
-uulan-client --server 192.168.223.15:21116 --devices
+lanlink-client --server 192.168.223.15:21116 --devices
 # 中继 192.168.223.15:21116：1 台设备（在线 1）
 #   805747189  麒麟真机  在线  空闲 0s
 ```
@@ -877,16 +877,16 @@ uulan-client --server 192.168.223.15:21116 --devices
   `rc=1` 和一句「这台中继没有开放设备目录（服务端用 --no-list 关掉了）」。
   注意：关掉只是不给清单，单台 `Query` 与正常连接不受影响。
 
-## 19. 下次不用再抄设备 ID：`uulan-client --last`（2026-10-27 实测）
+## 19. 下次不用再抄设备 ID：`lanlink-client --last`（2026-10-27 实测）
 
 连成功一次之后，控制端会把「中继地址 + 设备 ID + 对端显示名」记在本机
-`~/.config/uulan/client.json`（`$UULAN_CLIENT_CONFIG` 可改路径），**口令不记**：
+`~/.config/lanlink/client.json`（`$LANLINK_CLIENT_CONFIG` 可改路径），**口令不记**：
 
 ```bash
 # 第一次（还得给 ID）
-uulan-client --server 192.168.223.15:21116 --device 805747189 --password-file ~/.uulan-pw
+lanlink-client --server 192.168.223.15:21116 --device 805747189 --password-file ~/.lanlink-pw
 # 之后：不用 --server、不用 --device
-uulan-client --last --password-file ~/.uulan-pw
+lanlink-client --last --password-file ~/.lanlink-pw
 #   按 --last 用上次连过的设备：805747189「麒麟真机」，13 分钟前
 ```
 
@@ -894,25 +894,25 @@ uulan-client --last --password-file ~/.uulan-pw
   就是记下一个错答案）。从来没成功过时也不会凭空建文件。
 - 命令行显式给的 `--server` / `--device` **一律优先**：`--last --device 111111111` 一定连 111111111。
 - `--devices` 会在记住的那一行后面标「← 上次」（`--json` 不标，保持中继原样）。
-- `uulan-client --forget` 忘掉它（只删文件，不连中继、不要口令）。
+- `lanlink-client --forget` 忘掉它（只删文件，不连中继、不要口令）。
 - 文件在麒麟上是 `-rw-------`；文件里没有任何凭据（真机把口令串在配置与日志里搜过，命中 0）。
 - 只记**最后一台**。两台机器轮着连的话，想固定就写显式 `--device`。
 
-## 20. 装完先自检：`uulan-host --diagnose`（2026-10-31 实测）
+## 20. 装完先自检：`lanlink-host --diagnose`（2026-10-31 实测）
 
 现场「连不上」的原因就那么几种，但每种的表现都不一样。装完 / 换机 / 报障时先跑这一条：
 
 ```bash
-DISPLAY=:0 XAUTHORITY=$HOME/.Xauthority uulan-host --diagnose; echo "退出码=$?"
+DISPLAY=:0 XAUTHORITY=$HOME/.Xauthority lanlink-host --diagnose; echo "退出码=$?"
 ```
 
 真机实测输出（生产配置，`:0` 锁屏）：
 
 ```
-== uulan 被控端自检 ==
-[ OK ] 身份       /home/mis/.config/uulan/host.json；设备 ID 805747189；临时码 无；注册令牌 有
+== lanlink 被控端自检 ==
+[ OK ] 身份       /home/mis/.config/lanlink/host.json；设备 ID 805747189；临时码 无；注册令牌 有
 [ OK ] 配置       采集源 X11 屏幕 :0；中继 192.168.223.15:21116
-[ OK ] 可写       /home/mis/.config/uulan 可写（配置、设备台账、日志都落在这里）
+[ OK ] 可写       /home/mis/.config/lanlink 可写（配置、设备台账、日志都落在这里）
 [WARN] 显示       :0 可用，1920x1080，锁屏 是，焦点 ukui-screensaver-dialog
          └─ 现在锁着屏：连上能看到画面，但键鼠会被门禁挡下（这是策略，不是故障）。
 [ OK ] 键鼠注入   XTest 2.2 可用（:0）
@@ -921,12 +921,12 @@ DISPLAY=:0 XAUTHORITY=$HOME/.Xauthority uulan-host --diagnose; echo "退出码=$
 [ OK ] 本机       16 核；内存 已用 3791 MB / 共 32025 MB
 
 == 7 通过 / 1 警告 / 0 失败 ==
-结论：可以跑（`uulan-host` 或用 systemd 用户单元常驻）。
+结论：可以跑（`lanlink-host` 或用 systemd 用户单元常驻）。
 ```
 
 怎么用：
 
-- **退出码就是结论**：0 = 能跑；1 = 有 `[FAIL]`。脚本里直接 `if ! uulan-host --diagnose; then …`。
+- **退出码就是结论**：0 = 能跑；1 = 有 `[FAIL]`。脚本里直接 `if ! lanlink-host --diagnose; then …`。
 - **只读**：不注册中继（不会抢设备身份）、不改配置、不动 X 的全局状态（XTest 只查扩展，
   不会关 autorepeat）。唯一写操作是往配置目录写一个探针文件再删掉 —— 那是「可写」这一项
   必须真写一次才算数。
@@ -934,9 +934,9 @@ DISPLAY=:0 XAUTHORITY=$HOME/.Xauthority uulan-host --diagnose; echo "退出码=$
 - `[WARN]` 不是故障：锁屏、合成源、非 Linux 机器（读不到 `/proc`）都会是 WARN。
   锁屏时连上能看到画面、键鼠被门禁挡下 —— 这是策略，解锁后自然恢复。
 - `显示` 报 `打不开 X 显示 :0`：先确认是图形登录（不是 ssh / 文本控制台）、
-  `DISPLAY` 与 `XAUTHORITY` 对、并且 `uulan-host` 跑在**这个用户自己的会话**里
+  `DISPLAY` 与 `XAUTHORITY` 对、并且 `lanlink-host` 跑在**这个用户自己的会话**里
   （systemd 用户单元就是干这个的）。
-- `中继` 报 `Connection refused`：中继没起或端口不对 → `systemctl --user status uulan-server`、
+- `中继` 报 `Connection refused`：中继没起或端口不对 → `systemctl --user status lanlink-server`、
   `ss -lnt | grep 21116`。报「3 秒超时」则是网络不通/被防火墙丢包，两者原因不同。
 
 验收脚本 `scripts/verify-diagnose-e2e.sh`（真机 16 断言全过）：正例要求八项 + 结论行 + 退出码 0；
@@ -951,10 +951,10 @@ DISPLAY=:0 XAUTHORITY=$HOME/.Xauthority uulan-host --diagnose; echo "退出码=$
 要放开（按需最小）：
 
 ```bash
-cp -a ~/.config/uulan/host.json ~/.config/uulan/host.json.bak.$(date +%Y%m%d_%H%M%S)
+cp -a ~/.config/lanlink/host.json ~/.config/lanlink/host.json.bak.$(date +%Y%m%d_%H%M%S)
 # 编辑 host.json，加一个键（值必须是这四个词之一，或 "*"）：
 #   "power_allow": ["lock", "reboot"]
-systemctl --user restart uulan-host
+systemctl --user restart lanlink-host
 ```
 
 - 名单里**拼错词会让服务起不来**（报错 `power_allow 有误: 不认识的动作词 …`），
@@ -965,9 +965,9 @@ systemctl --user restart uulan-host
 - **reboot/shutdown 之后被控端会下线**，靠 systemd 自启回来（10-31 已验：43 秒 SSH 恢复）。
   polkit 若要求认证（当年 ssh 会话里 `systemctl reboot` 就被拒过），回话里会如实带回来 ——
   被控端跑在 seat0 桌面会话里，与 ssh 不是同一条授权路；真要无人值守的 root 权限，
-  装 `deploy/uulan.sudoers`（那仍需人输一次口令）。
+  装 `deploy/lanlink.sudoers`（那仍需人输一次口令）。
 - 回滚：删掉 `power_allow`（和 `power_test_program`，如果写过）+ 重启被控端，回到默认全拒。
-- `power_test_program` 是**验收台专用**的假执行器开关（见 `crates/uulan-host/examples/fake_power.rs`），
+- `power_test_program` 是**验收台专用**的假执行器开关（见 `crates/lanlink-host/examples/fake_power.rs`），
   生产机器上不要写它。
 
 真机验收口径与已压着的次序见 `docs/DESIGN.md` 的「电源动作」小节与

@@ -10,10 +10,10 @@
 # 退出码：0 通过 / 1 断言失败 / 2 环境问题。
 set -u
 
-PORT="${UULAN_PORT:-21990}"
-SECS="${UULAN_SECS:-10}"
+PORT="${LANLINK_PORT:-21990}"
+SECS="${LANLINK_SECS:-10}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-WORK="${UULAN_STAGE:-$HOME/relay6-$(date +%Y%m%d-%H%M%S)}"
+WORK="${LANLINK_STAGE:-$HOME/relay6-$(date +%Y%m%d-%H%M%S)}"
 case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) EXE=".exe" ;; *) EXE="" ;; esac
 PY=$(command -v python3 2>/dev/null || command -v python)
 NO_COLOR=1; export NO_COLOR
@@ -22,11 +22,11 @@ check() { if [ "$1" = 0 ]; then echo "  PASS $2"; else echo "  FAIL $2"; FAIL=1;
 
 mkdir -p "$WORK" || { echo "建不了 $WORK"; exit 2; }
 for b in server host client; do
-  src="$ROOT/target/release/uulan-$b$EXE"
-  [ -f "$src" ] || { echo "缺 $src（先 cargo build --release -p uulan-server -p uulan-host -p uulan-client）"; exit 2; }
+  src="$ROOT/target/release/lanlink-$b$EXE"
+  [ -f "$src" ] || { echo "缺 $src（先 cargo build --release -p lanlink-server -p lanlink-host -p lanlink-client）"; exit 2; }
   cp -f "$src" "$WORK/" || exit 2
 done
-SRV="$WORK/uulan-server$EXE"; HST="$WORK/uulan-host$EXE"; CLI="$WORK/uulan-client$EXE"
+SRV="$WORK/lanlink-server$EXE"; HST="$WORK/lanlink-host$EXE"; CLI="$WORK/lanlink-client$EXE"
 echo "工作目录：$WORK  中继 [::1]:$PORT"
 
 cat >"$WORK/conn6.py" <<'PY'

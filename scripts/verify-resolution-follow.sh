@@ -17,21 +17,21 @@
 #
 # 用法：
 #   bash scripts/verify-resolution-follow.sh --device <ID> --password-file <文件> [--alt 1280x720]
-# 环境变量：UULAN_CLIENT / UULAN_SSH / UULAN_SERVER / UULAN_DISPLAY / UULAN_ALT / UULAN_WORK
+# 环境变量：LANLINK_CLIENT / LANLINK_SSH / LANLINK_SERVER / LANLINK_DISPLAY / LANLINK_ALT / LANLINK_WORK
 # 退出码：0 = 全部断言通过；1 = 不达标；2 = 环境做不了（改不了分辨率 / 没设备 ID）
 set -uo pipefail
 
-CLIENT=${UULAN_CLIENT:-/d/uulan-bin/uulan-client.exe}
-SSH=${UULAN_SSH:-ssh -o ConnectTimeout=12 kylin}
-SCP=${UULAN_SCP:-scp -q}
-SERVER=${UULAN_SERVER:-192.168.223.15:21116}
-DISP=${UULAN_DISPLAY:-:0}
-WORK=${UULAN_WORK:-/d/uulan-bin}
-ALT=${UULAN_ALT:-1280x720}
+CLIENT=${LANLINK_CLIENT:-/d/lanlink-bin/lanlink-client.exe}
+SSH=${LANLINK_SSH:-ssh -o ConnectTimeout=12 kylin}
+SCP=${LANLINK_SCP:-scp -q}
+SERVER=${LANLINK_SERVER:-192.168.223.15:21116}
+DISP=${LANLINK_DISPLAY:-:0}
+WORK=${LANLINK_WORK:-/d/lanlink-bin}
+ALT=${LANLINK_ALT:-1280x720}
 HERE=$(cd "$(dirname "$0")" && pwd)
-SECS=${UULAN_SECONDS:-30}
-CHANGE_AT=${UULAN_CHANGE_AT:-11}
-SHOT_AT=${UULAN_SHOT_AT:-17}
+SECS=${LANLINK_SECONDS:-30}
+CHANGE_AT=${LANLINK_CHANGE_AT:-11}
+SHOT_AT=${LANLINK_SHOT_AT:-17}
 
 DEV=""; PWF=""
 while [ $# -gt 0 ]; do
@@ -42,8 +42,8 @@ while [ $# -gt 0 ]; do
     *) echo "未知参数：$1"; exit 2 ;;
   esac
 done
-DEV=${DEV:-${UULAN_DEVICE:-}}
-PWF=${PWF:-${UULAN_PASSWORD_FILE:-}}
+DEV=${DEV:-${LANLINK_DEVICE:-}}
+PWF=${PWF:-${LANLINK_PASSWORD_FILE:-}}
 [ -n "$DEV" ] || { echo "FAIL 需要 --device <设备 ID>"; exit 2; }
 [ -n "$PWF" ] && [ -s "$PWF" ] || { echo "FAIL 需要 --password-file <文件>（首行口令）"; exit 2; }
 [ -x "$CLIENT" ] || { echo "FAIL 找不到控制端 $CLIENT（先 cargo build --release，再拷出工作区）"; exit 2; }
@@ -67,7 +67,7 @@ cleanup() {
   if [ -n "$ORIG" ]; then
     $SSH "DISPLAY=$DISP xrandr --fb $ORIG" >/dev/null 2>&1
   fi
-  rm -f "$WORK"/uulan-res-pw.txt 2>/dev/null
+  rm -f "$WORK"/lanlink-res-pw.txt 2>/dev/null
 }
 trap cleanup EXIT
 
@@ -115,15 +115,15 @@ run_session() {   # $1=起始尺寸（当前） $2=中途目标尺寸 $3=日志 
   echo "  中途改分辨率：$from -> $GOT"
   sleep $((SHOT_AT - CHANGE_AT))
   # 截图：远端文件名带本次会话的标记，取不回来一眼能看出是哪一张；失败不静默。
-  SHOTLOG=$($SSH "DISPLAY=$DISP ffmpeg -loglevel error -f x11grab -video_size $GOT -i $DISP -frames:v 1 -y /tmp/uulan-res-shot-$shot.ppm && echo SHOT_OK" 2>&1 | tr -d '\r')
-  $SCP "kylin:/tmp/uulan-res-shot-$shot.ppm" "$WORK/uulan-res-shot-$shot.ppm" >/dev/null 2>&1
+  SHOTLOG=$($SSH "DISPLAY=$DISP ffmpeg -loglevel error -f x11grab -video_size $GOT -i $DISP -frames:v 1 -y /tmp/lanlink-res-shot-$shot.ppm && echo SHOT_OK" 2>&1 | tr -d '\r')
+  $SCP "kylin:/tmp/lanlink-res-shot-$shot.ppm" "$WORK/lanlink-res-shot-$shot.ppm" >/dev/null 2>&1
   echo "  截图 $GOT：$(printf '%s' "$SHOTLOG" | tail -1)"
   wait "$CLI_PID" 2>/dev/null; CLI_PID=""
   echo "  会话收工（rc=$(cat "$log.rc" 2>/dev/null | tr -d '\r')）"
 }
 
 echo "== 1) 会话 A：$ORIG -> $ALT（会话中途拉大）=="
-run_session "$ORIG" "$ALT" "$WORK/res-a.log" "$WORKN/uulan-res-a.ppm" a
+run_session "$ORIG" "$ALT" "$WORK/res-a.log" "$WORKN/lanlink-res-a.ppm" a
 A_RC=$(tr -d '\r' < "$WORK/res-a.log.rc" 2>/dev/null)
 A_BANNER=$(tr -d '\r' < "$WORK/res-a.log" | grep -ao '屏幕 [0-9]*x[0-9]*' | head -1 | sed 's/屏幕 //')
 chk "会话 A 开局就报对尺寸（$ORIG）" "$([ "$A_BANNER" = "$ORIG" ] && echo 1)" "$A_BANNER"
@@ -131,7 +131,7 @@ chk "会话 A 日志里出现「解码器已重建」 $ORIG -> $ALT" \
     "$(tr -d '\r' < "$WORK/res-a.log" | grep -aq "解码器已重建 screen_w=${ALT%x*} screen_h=${ALT#*x}" && echo 1)" "无"
 A_SIZE=$(stat_line "$WORK/res-a.log" '当前画幅' | grep -oE '[0-9]+x[0-9]+' | head -1)
 chk "会话 A 收工画幅 = $ALT" "$([ "$A_SIZE" = "$ALT" ] && echo 1)" "$A_SIZE"
-A_FRAME=$(ppm_size "$WORKN/uulan-res-a.ppm")
+A_FRAME=$(ppm_size "$WORKN/lanlink-res-a.ppm")
 chk "会话 A 存出的帧是 $ALT" "$([ "$A_FRAME" = "$ALT" ] && echo 1)" "$A_FRAME"
 A_SESS=$(stat_line "$WORK/res-a.log" '会话 *:')
 chk "会话 A 换分辨率没断线（建立 1 / 接回 0）" \
@@ -139,12 +139,12 @@ chk "会话 A 换分辨率没断线（建立 1 / 接回 0）" \
 A_DROP=$(stat_line "$WORK/res-a.log" '解码丢帧 *:' | grep -oE '[0-9]+' | head -1)
 chk "会话 A 丢帧 ≤ 5（换解码器边界上允许丢几帧）" "$(awk -v d="${A_DROP:-99}" 'BEGIN{print (d+0<=5)?1:0}')" "丢帧 ${A_DROP:-?}"
 chk "会话 A 退出码 0" "$([ "$A_RC" = "0" ] && echo 1)" "rc=$A_RC"
-CORR=$(python "$HEREN/compare-ppm.py" "$WORKN/uulan-res-a.ppm" "$WORKN/uulan-res-shot-a.ppm" 2>/dev/null | tr -d '\r')
+CORR=$(python "$HEREN/compare-ppm.py" "$WORKN/lanlink-res-a.ppm" "$WORKN/lanlink-res-shot-a.ppm" 2>/dev/null | tr -d '\r')
 C1=$(printf '%s' "$CORR" | awk '/相关系数/{print $3}')
 chk "会话 A 画面与真机截图相关 ≥ 0.99（$C1）" "$(awk -v c="${C1:-0}" 'BEGIN{print (c+0>=0.99)?1:0}')" "${C1:-无}"
 
 echo "== 2) 会话 B：$ALT -> $ORIG（会话中途缩回）=="
-run_session "$ALT" "$ORIG" "$WORK/res-b.log" "$WORKN/uulan-res-b.ppm" b
+run_session "$ALT" "$ORIG" "$WORK/res-b.log" "$WORKN/lanlink-res-b.ppm" b
 B_RC=$(tr -d '\r' < "$WORK/res-b.log.rc" 2>/dev/null)
 B_BANNER=$(tr -d '\r' < "$WORK/res-b.log" | grep -ao '屏幕 [0-9]*x[0-9]*' | head -1 | sed 's/屏幕 //')
 # 这一条是 2026-11-01 修掉的 bug：进程启动时缓存的分辨率过期时，以前这里会报旧值，
@@ -154,15 +154,15 @@ chk "会话 B 日志里出现「解码器已重建」 $ALT -> $ORIG" \
     "$(tr -d '\r' < "$WORK/res-b.log" | grep -aq "解码器已重建 screen_w=${ORIG%x*} screen_h=${ORIG#*x}" && echo 1)" "无"
 B_SIZE=$(stat_line "$WORK/res-b.log" '当前画幅' | grep -oE '[0-9]+x[0-9]+' | head -1)
 chk "会话 B 收工画幅 = $ORIG" "$([ "$B_SIZE" = "$ORIG" ] && echo 1)" "$B_SIZE"
-B_FRAME=$(ppm_size "$WORKN/uulan-res-b.ppm")
+B_FRAME=$(ppm_size "$WORKN/lanlink-res-b.ppm")
 chk "会话 B 存出的帧是 $ORIG" "$([ "$B_FRAME" = "$ORIG" ] && echo 1)" "$B_FRAME"
-CORR=$(python "$HEREN/compare-ppm.py" "$WORKN/uulan-res-b.ppm" "$WORKN/uulan-res-shot-b.ppm" 2>/dev/null | tr -d '\r')
+CORR=$(python "$HEREN/compare-ppm.py" "$WORKN/lanlink-res-b.ppm" "$WORKN/lanlink-res-shot-b.ppm" 2>/dev/null | tr -d '\r')
 C2=$(printf '%s' "$CORR" | awk '/相关系数/{print $3}')
 chk "会话 B 画面与真机截图相关 ≥ 0.99（$C2）" "$(awk -v c="${C2:-0}" 'BEGIN{print (c+0>=0.99)?1:0}')" "${C2:-无}"
 chk "会话 B 退出码 0" "$([ "$B_RC" = "0" ] && echo 1)" "rc=$B_RC"
 
 echo "== 3) 被控端 journal：两次「分辨率已变」都要有 =="
-J=$($SSH "journalctl --user -u uulan-host --since '-6 min' --no-pager 2>/dev/null | grep -aE '分辨率已变|分辨率变了'" 2>/dev/null | tr -d '\r')
+J=$($SSH "journalctl --user -u lanlink-host --since '-6 min' --no-pager 2>/dev/null | grep -aE '分辨率已变|分辨率变了'" 2>/dev/null | tr -d '\r')
 N1=$(printf '%s\n' "$J" | grep -c "to_w=${ALT%x*}")
 N2=$(printf '%s\n' "$J" | grep -c "to_w=${ORIG%x*}")
 chk "被控端记录到「换成 $ALT」" "$([ "${N1:-0}" -ge 1 ] && echo 1)" "命中 $N1"

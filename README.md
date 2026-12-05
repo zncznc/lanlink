@@ -1,4 +1,4 @@
-# uulan —— 内网环境下的国产化远程控制
+# lanlink —— 内网环境下的国产化远程控制
 
 自建的远程控制工具，目标是**在完全物理隔离的内网里**，把「远程桌面 + 键鼠 +
 剪贴板 + 文件传输 + 终端 + 端口映射」这套能力跑起来，被控端面向**银河麒麟
@@ -79,16 +79,16 @@ cargo build --release
 
 ```bash
 # 中继（0.0.0.0 才能让别的机器连上）
-./target/release/uulan-server --bind 0.0.0.0:21116 --state ./devices.json
+./target/release/lanlink-server --bind 0.0.0.0:21116 --state ./devices.json
 
 # 被控端（必须有 DISPLAY）
 export DISPLAY=:0
-./target/release/uulan-host --server <中继IP>:21116 --name 我的电脑
+./target/release/lanlink-host --server <中继IP>:21116 --name 我的电脑
 
 # 控制端（图形窗口；--headless 走纯命令行，适合脚本）
-# 口令别放命令行（会进 ps / shell 历史）：用 --password-file <文件> 或 UULAN_PASSWORD
-./target/release/uulan-client --server <中继IP>:21116 \
-  --device <9位设备ID> --password-file ~/.config/uulan/client-pw.txt
+# 口令别放命令行（会进 ps / shell 历史）：用 --password-file <文件> 或 LANLINK_PASSWORD
+./target/release/lanlink-client --server <中继IP>:21116 \
+  --device <9位设备ID> --password-file ~/.config/lanlink/client-pw.txt
 ```
 
 首次运行被控端会自动生成 12 位访问密码并落盘（权限 0600），设备 ID 由中继分配。
@@ -112,10 +112,10 @@ ffmpeg 4.2.2-1kylin1k23.8，glibc 2.31。
   松开已按下的键 —— 这是刻意的设计行为，不是缺陷（已有真机端到端验证）。
 - **跨机剪贴板（Windows ↔ 麒麟）双向已验**（2026-11-12，含中文标记）。注意必须在
   **交互式桌面会话**里跑：无人值守会话拿不到 Windows 剪贴板（`OpenClipboard` 报
-  Win32 错误 5），那是环境限制、与 uulan 无关；脚本第 0 步会探测并据此退出 2，
+  Win32 错误 5），那是环境限制、与 lanlink 无关；脚本第 0 步会探测并据此退出 2，
   不会把「读不到」误报成「没同步」。
-- **系统装（root，`/opt/uulan`）已验**（2026-11-12）；用户态装（`install.sh --userland`）更早验过。
-  注意两者不能同时跑中继：都会抢 21116，切换前要先停掉用户单元的 `uulan-server.service`。
+- **系统装（root，`/opt/lanlink`）已验**（2026-11-12）；用户态装（`install.sh --userland`）更早验过。
+  注意两者不能同时跑中继：都会抢 21116，切换前要先停掉用户单元的 `lanlink-server.service`。
 - **PAKE 是本仓库自研实现（CPace / Ristretto255），没有第三方审计。**
 - 端口映射目前是**真二进制在本机全链路**验的，没有单独的麒麟真机记录。
 
@@ -167,7 +167,7 @@ ffmpeg 4.2.2-1kylin1k23.8，glibc 2.31。
 **没有 AGPL、没有未知许可、没有传染性条款**，与 MIT 完全兼容。
 ### 被控端那台机器上怎么用（麒麟）
 
-装完离线包后，桌面会有「**uulan 远程协助**」图标。需要人来协助时双击它，
+装完离线包后，桌面会有「**lanlink 远程协助**」图标。需要人来协助时双击它，
 切到第二页「**本机（被控端）信息**」，把上面两样东西念给对方：
 
 - **设备 ID**（大字）

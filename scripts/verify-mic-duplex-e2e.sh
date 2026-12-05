@@ -7,10 +7,10 @@
 #   * 真麦轮判「本机采到非静音」= 被控端收尾账 peak>0（夜里 office = 底噪，数值只判非零）；
 #   * 画面活性判控制端统计行（解出帧/丢帧），不新开 x11grab。
 set -u
-BIN="${UULAN_BIN:-$HOME/.local/uulan/src/target/release}"
-PORT="${UULAN_PORT:-21998}"
+BIN="${LANLINK_BIN:-$HOME/.local/lanlink/src/target/release}"
+PORT="${LANLINK_PORT:-21998}"
 TS=$(date +%Y%m%d-%H%M%S)
-WORK="/tmp/uulan-duplex.$TS"
+WORK="/tmp/lanlink-duplex.$TS"
 NO_COLOR=1; export NO_COLOR
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 PASS=0; FAIL=0
@@ -20,13 +20,13 @@ env_out() { echo "  [环境] $*"; echo "退出码 2：这台机器给不出判�
 mkdir -p "$WORK" || exit 2
 clean_ansi() { sed -E 's/\x1b\[[0-9;]*m//g' "$1"; }
 
-SRV="$BIN/uulan-server"; HOST="$BIN/uulan-host"; CLI="$BIN/uulan-client"
+SRV="$BIN/lanlink-server"; HOST="$BIN/lanlink-host"; CLI="$BIN/lanlink-client"
 for f in "$SRV" "$HOST" "$CLI"; do [ -x "$f" ] || env_out "缺 $f"; done
 for c in ffmpeg parecord python3 pgrep; do command -v "$c" >/dev/null || env_out "缺 $c"; done
 
 # 复用麦克风验收里**修正后**的 check440（先混 (L+R)/2 再按 48k 探 440）
 sed -n "/cat > \"\$WORK\/check440.py\"/,/^PY$/p" \
-  ~/.local/uulan/src/scripts/verify-mic-realkylin-e2e.sh | sed '1d;$d' > "$WORK/check440.py"
+  ~/.local/lanlink/src/scripts/verify-mic-realkylin-e2e.sh | sed '1d;$d' > "$WORK/check440.py"
 [ -s "$WORK/check440.py" ] || env_out "拿不到修正版 check440（麦克风验收脚本被挪了？）"
 
 SRVPID=""; HOSTPID=""; RECPID=""

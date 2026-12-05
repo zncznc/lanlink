@@ -16,30 +16,30 @@
 # 退出码：0 通过；1 断言失败；2 环境问题。
 set -u
 
-PORT="${UULAN_PORT:-21994}"
+PORT="${LANLINK_PORT:-21994}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-WORK="${UULAN_STAGE:-D:/uulan-bin/loghyg-$(date +%Y%m%d-%H%M%S)}"
+WORK="${LANLINK_STAGE:-D:/lanlink-bin/loghyg-$(date +%Y%m%d-%H%M%S)}"
 export NO_COLOR=1
 # TRACE 是刻意的：越啰嗦越可能漏，验收要在最啰嗦的档位上过。
 # 三个进程都吃这一份（客户端的日志走 stderr，stdout 只放终端字节/目录列表）。
 export RUST_LOG=trace
 
 mkdir -p "$WORK" || { echo "建不了 $WORK"; exit 2; }
-cp -f "$ROOT"/target/release/uulan-server.exe \
-      "$ROOT"/target/release/uulan-host.exe \
-      "$ROOT"/target/release/uulan-client.exe "$WORK"/ || { echo "拷二进制失败（上一轮还在跑？）"; exit 2; }
+cp -f "$ROOT"/target/release/lanlink-server.exe \
+      "$ROOT"/target/release/lanlink-host.exe \
+      "$ROOT"/target/release/lanlink-client.exe "$WORK"/ || { echo "拷二进制失败（上一轮还在跑？）"; exit 2; }
 echo "工作目录：$WORK  端口：$PORT"
 
 SERVER_PID=""; HOST_PID=""
 cleanup() {
   [ -n "$HOST_PID" ] && kill "$HOST_PID" 2>/dev/null
   [ -n "$SERVER_PID" ] && kill "$SERVER_PID" 2>/dev/null
-  MSYS2_ARG_CONV_EXCL='*' taskkill /F /IM uulan-host.exe >/dev/null 2>&1
-  MSYS2_ARG_CONV_EXCL='*' taskkill /F /IM uulan-server.exe >/dev/null 2>&1
+  MSYS2_ARG_CONV_EXCL='*' taskkill /F /IM lanlink-host.exe >/dev/null 2>&1
+  MSYS2_ARG_CONV_EXCL='*' taskkill /F /IM lanlink-server.exe >/dev/null 2>&1
 }
 trap cleanup EXIT
 
-"$WORK/uulan-server.exe" --bind "127.0.0.1:$PORT" \
+"$WORK/lanlink-server.exe" --bind "127.0.0.1:$PORT" \
   --state "$WORK/devices.json" >"$WORK/server.log" 2>&1 &
 SERVER_PID=$!
 for _ in $(seq 1 100); do
@@ -47,7 +47,7 @@ for _ in $(seq 1 100); do
   sleep 0.1
 done
 
-"$WORK/uulan-host.exe" --server "127.0.0.1:$PORT" --config "$WORK/host.json" \
+"$WORK/lanlink-host.exe" --server "127.0.0.1:$PORT" --config "$WORK/host.json" \
   --capture "lavfi:testsrc2=size=640x360:rate=5" --name loghyg \
   >"$WORK/host.log" 2>&1 &
 HOST_PID=$!
@@ -70,7 +70,7 @@ FAIL=0
 check() { if [ "$1" = 0 ]; then echo "  ✓ $2"; else echo "  ✗ $2"; FAIL=1; fi; }
 
 echo "──────── ① 文件操作（--password-file 传口令）────────"
-timeout 60 "$WORK/uulan-client.exe" --server "127.0.0.1:$PORT" --device "$DEVICE" \
+timeout 60 "$WORK/lanlink-client.exe" --server "127.0.0.1:$PORT" --device "$DEVICE" \
   --password-file "$WORK/pw.txt" --ls ":/" >"$WORK/client-ls.out" 2>"$WORK/client-ls.log"
 check $? "客户端用 --password-file 连上并列出「此电脑」"
 
@@ -78,11 +78,11 @@ echo "──────── ①b 文件内容金丝雀（--put / --get）─�
 # 文件正文也是用户数据：日志里只该有字节数，不该有内容。
 FILE_CANARY="HYGIENEFILE-$(date +%s)-Qk4"
 printf 'first line\nbody %s\nthird\n' "$FILE_CANARY" >"$WORK/up-canary.txt"
-timeout 60 "$WORK/uulan-client.exe" --server "127.0.0.1:$PORT" --device "$DEVICE" \
+timeout 60 "$WORK/lanlink-client.exe" --server "127.0.0.1:$PORT" --device "$DEVICE" \
   --password-file "$WORK/pw.txt" --put "$WORK/up-canary.txt" "$WORK/up-canary-copy.txt" \
   >"$WORK/client-put.out" 2>"$WORK/client-put.log"
 check $? "上传一个带金丝雀的文件"
-timeout 60 "$WORK/uulan-client.exe" --server "127.0.0.1:$PORT" --device "$DEVICE" \
+timeout 60 "$WORK/lanlink-client.exe" --server "127.0.0.1:$PORT" --device "$DEVICE" \
   --password-file "$WORK/pw.txt" --get "$WORK/up-canary-copy.txt" "$WORK/down-canary.txt" \
   >"$WORK/client-get.out" 2>"$WORK/client-get.log"
 check $? "把它取回来"
@@ -92,7 +92,7 @@ grep -q "$FILE_CANARY" "$WORK/down-canary.txt" 2>/dev/null \
 
 echo "──────── ② 终端：敲一条带金丝雀的命令 ────────"
 printf 'echo %s\r\nexit 0\r\n' "$CANARY" | \
-  timeout 60 "$WORK/uulan-client.exe" --server "127.0.0.1:$PORT" --device "$DEVICE" \
+  timeout 60 "$WORK/lanlink-client.exe" --server "127.0.0.1:$PORT" --device "$DEVICE" \
     --password-file "$WORK/pw.txt" --term >"$WORK/client-term.out" 2>"$WORK/client-term.log"
 RC=$?
 check $([ "$RC" = 0 ] && echo 0 || echo 1) "终端会话退出码 0（两条命令都执行了）"
@@ -107,7 +107,7 @@ else
 fi
 
 echo "──────── ③ 键鼠注入（--inject 也走真链路）────────"
-timeout 60 "$WORK/uulan-client.exe" --server "127.0.0.1:$PORT" --device "$DEVICE" \
+timeout 60 "$WORK/lanlink-client.exe" --server "127.0.0.1:$PORT" --device "$DEVICE" \
   --password-file "$WORK/pw.txt" --inject "move:100,80; click:left" \
   >"$WORK/client-inject.out" 2>"$WORK/client-inject.log"
 INJ_RC=$?
@@ -116,9 +116,9 @@ check $([ "$INJ_RC" = 0 ] || [ "$INJ_RC" = 3 ] && echo 0 || echo 1) \
 
 echo "──────── ③b 临时码 + 注册令牌 ────────"
 # 临时码是「用一次即失效」的凭据，注册令牌是「这台机器的身份」—— 两个都不该进日志。
-# 这里让**另一个进程**写一个新码（真机上就是 `uulan-host --new-temp-code` 那条路），再用它连一次：
+# 这里让**另一个进程**写一个新码（真机上就是 `lanlink-host --new-temp-code` 那条路），再用它连一次：
 # 既验「运行中的服务看得见外部写的码」，也验码本身没被写进日志。
-"$WORK/uulan-host.exe" --config "$WORK/host.json" --new-temp-code >"$WORK/tempcode.out" 2>&1
+"$WORK/lanlink-host.exe" --config "$WORK/host.json" --new-temp-code >"$WORK/tempcode.out" 2>&1
 check $? "另一个进程写出了新临时码（--new-temp-code）"
 TEMP=$(sed -n 's/.*"temp_code": *"\([^"]*\)".*/\1/p' "$WORK/host.json" | head -1)
 REG=$(sed -n 's/.*"reg_token": *"\([^"]*\)".*/\1/p' "$WORK/host.json" | head -1)
@@ -126,7 +126,7 @@ if [ -z "$TEMP" ] || [ -z "$REG" ]; then
   echo "host.json 里没有 temp_code / reg_token（字段名变了？）"; sed -n 1,5p "$WORK/host.json"; exit 2
 fi
 printf '%s\n' "$TEMP" >"$WORK/temp.txt"   # 同 pw.txt：只落文件，不上屏、不进命令行
-timeout 60 "$WORK/uulan-client.exe" --server "127.0.0.1:$PORT" --device "$DEVICE" \
+timeout 60 "$WORK/lanlink-client.exe" --server "127.0.0.1:$PORT" --device "$DEVICE" \
   --password-file "$WORK/temp.txt" --headless --seconds 5 \
   >"$WORK/client-temp.out" 2>"$WORK/client-temp.log"
 check $? "用新写的临时码连上了（运行中的服务看得见外部改的配置）"
@@ -139,7 +139,7 @@ sleep 72
 echo "──────── ④ 全量搜秘密 ────────"
 # 只搜 tracing 日志（stderr）。`client-*.out` 是终端画面/目录列表本身 —— 那是给人看的
 # 字节流，不是日志；把它算进来等于断言「终端不能用」。
-# 注意：`tempcode.out` **不在**这张表里 —— 它是 `uulan-host --new-temp-code` 的**产品输出**
+# 注意：`tempcode.out` **不在**这张表里 —— 它是 `lanlink-host --new-temp-code` 的**产品输出**
 # （这条命令的用途就是让操作员读到新码），不是日志。把它算进来等于断言「临时码不能用」。
 LOGS="$WORK/server.log $WORK/host.log $WORK/client-ls.log $WORK/client-term.log $WORK/client-inject.log \
       $WORK/client-put.log $WORK/client-get.log $WORK/client-temp.log"

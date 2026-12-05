@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# `uulan-host --diagnose` 的端到端验收：**自检说「能跑」的时候真的能跑，说「不能跑」的时候
+# `lanlink-host --diagnose` 的端到端验收：**自检说「能跑」的时候真的能跑，说「不能跑」的时候
 # 手指头指向的那一项真的坏了**。
 #
 # 为什么必须端到端验：自检本身是给人看的判断器，它答错比不答更坏（现场会照着它排除故障）。
@@ -14,14 +14,14 @@
 #   ⑤ 全程不打印口令：把 host.json 的 password 原值拿去 grep 输出，必须 0 命中
 #
 # 用法：bash scripts/verify-diagnose-e2e.sh [额外参数…]
-#   UULAN_STAGE   暂存目录（默认 $TMPDIR/diag-<时间戳>）
-#   UULAN_CONFIG  用哪份配置（默认暂存目录里新生成的一份，不碰现场的真配置）
+#   LANLINK_STAGE   暂存目录（默认 $TMPDIR/diag-<时间戳>）
+#   LANLINK_CONFIG  用哪份配置（默认暂存目录里新生成的一份，不碰现场的真配置）
 # 退出码：0 通过；1 断言失败；2 环境问题（非 Linux / 没有 X）。
 set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-WORK="${UULAN_STAGE:-${TMPDIR:-/tmp}/diag-$(date +%Y%m%d-%H%M%S)}"
-PORT="${UULAN_PORT:-21992}"
+WORK="${LANLINK_STAGE:-${TMPDIR:-/tmp}/diag-$(date +%Y%m%d-%H%M%S)}"
+PORT="${LANLINK_PORT:-21992}"
 case "$(uname -s)" in
   MINGW*|MSYS*|CYGWIN*) EXE=".exe"; HOST_OS="win" ;;
   *) EXE=""; HOST_OS="unix" ;;
@@ -38,16 +38,16 @@ if [ -z "${DISPLAY:-}" ]; then
 fi
 
 mkdir -p "$WORK" || { echo "建不了 $WORK"; exit 2; }
-cp -f "$ROOT"/target/release/uulan-host$EXE "$ROOT"/target/release/uulan-server$EXE "$WORK"/ \
+cp -f "$ROOT"/target/release/lanlink-host$EXE "$ROOT"/target/release/lanlink-server$EXE "$WORK"/ \
   || { echo "拷二进制失败（先 cargo build --release）"; exit 2; }
-CFG="${UULAN_CONFIG:-$WORK/host.json}"
+CFG="${LANLINK_CONFIG:-$WORK/host.json}"
 echo "工作目录：$WORK  配置：$CFG  端口：$PORT  DISPLAY=$DISPLAY"
 
 SERVER_PID=""
 cleanup() { [ -n "$SERVER_PID" ] && kill "$SERVER_PID" 2>/dev/null; }
 trap cleanup EXIT
 
-"$WORK/uulan-server$EXE" --bind "127.0.0.1:$PORT" --state "$WORK/devices.json" >"$WORK/server.log" 2>&1 &
+"$WORK/lanlink-server$EXE" --bind "127.0.0.1:$PORT" --state "$WORK/devices.json" >"$WORK/server.log" 2>&1 &
 SERVER_PID=$!
 for _ in $(seq 1 100); do
   (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null && { exec 3>&-; break; }
@@ -60,7 +60,7 @@ check() { if [ "$1" = 0 ]; then echo "  ✓ $2"; else echo "  ✗ $2"; FAIL=1; f
 # 只跑自检，不启动被控端。--capture x11 让它走真实那条路。
 diag() { # diag <输出文件> [额外参数…]
   local out="$1"; shift
-  "$WORK/uulan-host$EXE" --diagnose --config "$CFG" --server "127.0.0.1:$PORT" \
+  "$WORK/lanlink-host$EXE" --diagnose --config "$CFG" --server "127.0.0.1:$PORT" \
     --capture x11 "$@" >"$out" 2>&1
 }
 
@@ -110,7 +110,7 @@ else
 fi
 
 echo "──────── ④ 中继不可达：必须指到「中继」这一项 ────────"
-"$WORK/uulan-host$EXE" --diagnose --config "$CFG" --server "127.0.0.1:1" --capture x11 \
+"$WORK/lanlink-host$EXE" --diagnose --config "$CFG" --server "127.0.0.1:1" --capture x11 \
   >"$WORK/norelay.txt" 2>&1
 rc=$?
 if [ "$rc" = 1 ]; then check 0 "退出码 1"; else check 1 "退出码 $rc（应为 1）"; fi

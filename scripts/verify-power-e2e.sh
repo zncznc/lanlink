@@ -4,22 +4,22 @@
 #   宽限期外回「仍在执行」/ --json 单行 / 参数闸门报错。
 # 假执行器 = target/release/examples/fake_power.exe（lock→0，shutdown→3，logout→睡15s）。
 set -u
-ROOT="D:/default-workspace/uulan"
-S="D:/uulan-bin/power-smoke.$(date +%s)"
+ROOT="D:/default-workspace/lanlink"
+S="D:/lanlink-bin/power-smoke.$(date +%s)"
 mkdir -p "$S/one" "$S/two"
-for b in uulan-server uulan-host uulan-client; do
+for b in lanlink-server lanlink-host lanlink-client; do
   cp -f "$ROOT/target/release/$b.exe" "$S/" || { echo "COPY_FAIL $b"; exit 9; }
 done
-cp -f "$ROOT/target/release/examples/fake_power.exe" "$S/" || { echo "COPY_FAIL fake_power（先 cargo build --release --examples -p uulan-host）"; exit 9; }
+cp -f "$ROOT/target/release/examples/fake_power.exe" "$S/" || { echo "COPY_FAIL fake_power（先 cargo build --release --examples -p lanlink-host）"; exit 9; }
 
 strip() { sed -E 's/\x1b\[[0-9;]*m//g'; }   # tracing 落盘仍上色，grep 前必去 ANSI（坑 5）
 
-"$S/uulan-server.exe" --bind 127.0.0.1:21993 --state "$S/one/devices.json" >"$S/one/server.log" 2>&1 &
+"$S/lanlink-server.exe" --bind 127.0.0.1:21993 --state "$S/one/devices.json" >"$S/one/server.log" 2>&1 &
 SRV=$!
 for _ in $(seq 1 40); do grep -q "已就绪" "$S/one/server.log" 2>/dev/null && break; sleep 0.2; done
 
 start_host() { # $1 = 目录名
-  UULAN_CONFIG="$S/$1/host.json" "$S/uulan-host.exe" --server 127.0.0.1:21993 \
+  LANLINK_CONFIG="$S/$1/host.json" "$S/lanlink-host.exe" --server 127.0.0.1:21993 \
     --capture "lavfi:testsrc2=size=320x240:rate=5" --name 冒烟 >"$S/$1/host.log" 2>&1 &
   HP=$!
   for _ in $(seq 1 60); do grep -q "已上线" "$S/$1/host.log" 2>/dev/null && break; sleep 0.2; done
@@ -35,19 +35,19 @@ echo "== A) 默认配置（power_allow 不写 = 全拒）"
 start_host one
 read_id_pw one
 
-"$S/uulan-client.exe" --server 127.0.0.1:21993 --device "$DEV" --password-file "$S/one/pw" \
+"$S/lanlink-client.exe" --server 127.0.0.1:21993 --device "$DEV" --password-file "$S/one/pw" \
   --power lock >"$S/one/a1.txt" 2>&1; RC1=$?
 echo "  A1 RC=$RC1  首行: $(head -1 "$S/one/a1.txt")"
 
-"$S/uulan-client.exe" --server 127.0.0.1:21993 --device "$DEV" --password-file "$S/one/pw" \
+"$S/lanlink-client.exe" --server 127.0.0.1:21993 --device "$DEV" --password-file "$S/one/pw" \
   --power lock --json >"$S/one/a2.txt" 2>&1; RC2=$?
 echo "  A2 RC=$RC2  输出: $(cat "$S/one/a2.txt")"
 
-"$S/uulan-client.exe" --server 127.0.0.1:21993 --device "$DEV" --password-file "$S/one/pw" \
+"$S/lanlink-client.exe" --server 127.0.0.1:21993 --device "$DEV" --password-file "$S/one/pw" \
   --power poweer >"$S/one/a3.txt" 2>&1; RC3=$?
 echo "  A3 RC=$RC3  尾行: $(tail -1 "$S/one/a3.txt")"
 
-"$S/uulan-client.exe" --server 127.0.0.1:21993 --device "$DEV" --password-file "$S/one/pw" \
+"$S/lanlink-client.exe" --server 127.0.0.1:21993 --device "$DEV" --password-file "$S/one/pw" \
   --power lock --quality fast >"$S/one/a4.txt" 2>&1; RC4=$?
 echo "  A4 RC=$RC4  尾行: $(tail -1 "$S/one/a4.txt")"
 
@@ -59,25 +59,25 @@ printf '{"power_allow":["lock","shutdown","logout"],"power_test_program":"%s"}' 
 start_host two
 read_id_pw two
 
-"$S/uulan-client.exe" --server 127.0.0.1:21993 --device "$DEV" --password-file "$S/two/pw" \
+"$S/lanlink-client.exe" --server 127.0.0.1:21993 --device "$DEV" --password-file "$S/two/pw" \
   --power lock >"$S/two/b1.txt" 2>&1; RC5=$?
 echo "  B1(lock, 放行+退出0) RC=$RC5  $(head -1 "$S/two/b1.txt")"
 
-"$S/uulan-client.exe" --server 127.0.0.1:21993 --device "$DEV" --password-file "$S/two/pw" \
+"$S/lanlink-client.exe" --server 127.0.0.1:21993 --device "$DEV" --password-file "$S/two/pw" \
   --power reboot >"$S/two/b2.txt" 2>&1; RC6=$?
 echo "  B2(reboot, 名单外) RC=$RC6  $(head -1 "$S/two/b2.txt")"
 
-"$S/uulan-client.exe" --server 127.0.0.1:21993 --device "$DEV" --password-file "$S/two/pw" \
+"$S/lanlink-client.exe" --server 127.0.0.1:21993 --device "$DEV" --password-file "$S/two/pw" \
   --power shutdown >"$S/two/b3.txt" 2>&1; RC7=$?
 echo "  B3(shutdown, 假程序退3) RC=$RC7  $(sed -n 2p "$S/two/b3.txt")"
 
 T0=$(date +%s)
-"$S/uulan-client.exe" --server 127.0.0.1:21993 --device "$DEV" --password-file "$S/two/pw" \
+"$S/lanlink-client.exe" --server 127.0.0.1:21993 --device "$DEV" --password-file "$S/two/pw" \
   --power logout >"$S/two/b4.txt" 2>&1; RC8=$?
 T1=$(date +%s)
 echo "  B4(logout, 假程序睡15s) RC=$RC8 用时 $((T1-T0))s  $(sed -n 2p "$S/two/b4.txt")"
 
-"$S/uulan-client.exe" --server 127.0.0.1:21993 --device "$DEV" --password-file "$S/two/pw" \
+"$S/lanlink-client.exe" --server 127.0.0.1:21993 --device "$DEV" --password-file "$S/two/pw" \
   --power lock --json >"$S/two/b5.txt" 2>&1; RC9=$?
 echo "  B5(--json) RC=$RC9  $(cat "$S/two/b5.txt")"
 

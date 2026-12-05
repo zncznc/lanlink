@@ -1,21 +1,21 @@
 #!/usr/bin/env bash
 # 真机验「往应用里打字 / 拖拽」——用真机自起的 xev 当独立判据（xev 只打印收到的事件，不插字、不改应用状态）。
 #
-# 为什么需要它：:0 被 UKUI 锁屏时，uulan 按策略拒发键鼠（XTest 会绕过锁屏抓取，往锁屏里打字有风险），
+# 为什么需要它：:0 被 UKUI 锁屏时，lanlink 按策略拒发键鼠（XTest 会绕过锁屏抓取，往锁屏里打字有风险），
 # 所以这项验收必须在一个**持续解锁**的窗口里跑。锁屏时本脚本直接说明并退出 2（= 未验，不是失败）。
 #
 # 用法：bash scripts/verify-input-e2e.sh
-# 可用环境变量覆盖：UULAN_CLIENT / UULAN_SERVER / UULAN_SSH / UULAN_PW_FILE / UULAN_KEEP_XEV
+# 可用环境变量覆盖：LANLINK_CLIENT / LANLINK_SERVER / LANLINK_SSH / LANLINK_PW_FILE / LANLINK_KEEP_XEV
 # 退出码：0 = 打字与拖拽都验过；2 = 被控端锁屏，未验；1 = 跑了但判据不达标（如实失败）
 set -uo pipefail
 
-CLIENT=${UULAN_CLIENT:-/d/uulan-bin/uulan-client.exe}
-SERVER=${UULAN_SERVER:-192.168.223.15:21116}
-SSH=${UULAN_SSH:-ssh -o ConnectTimeout=12 kylin}
+CLIENT=${LANLINK_CLIENT:-/d/lanlink-bin/lanlink-client.exe}
+SERVER=${LANLINK_SERVER:-192.168.223.15:21116}
+SSH=${LANLINK_SSH:-ssh -o ConnectTimeout=12 kylin}
 # 原生 Windows 程序只认 C:/... 形式的路径（MSYS 的 /c/... 会报「系统找不到指定的文件 (os error 2)」）
-PW=${UULAN_PW_FILE:-C:/Users/chaoc/AppData/Local/hermes/cache/scratch/uulan-pw.txt}
-HOSTJSON=/home/mis/.config/uulan/host.json
-KEEP_XEV=${UULAN_KEEP_XEV:-0}
+PW=${LANLINK_PW_FILE:-C:/Users/chaoc/AppData/Local/hermes/cache/scratch/lanlink-pw.txt}
+HOSTJSON=/home/mis/.config/lanlink/host.json
+KEEP_XEV=${LANLINK_KEEP_XEV:-0}
 
 pass=0; fail=0
 ok()   { pass=$((pass+1)); echo "  PASS $1"; }
@@ -37,7 +37,7 @@ fi
 echo "  焦点窗口 = ${FOCUS:-（取不到）} → 视为已解锁，继续"
 
 echo "== 1) 取设备 ID 与口令（口令只落文件、不上屏）=="
-DEV=${UULAN_DEVICE:-$($SSH "python3 -c \"import json;print(json.load(open('$HOSTJSON'))['device_id'])\"" 2>/dev/null | tr -d '\r')}
+DEV=${LANLINK_DEVICE:-$($SSH "python3 -c \"import json;print(json.load(open('$HOSTJSON'))['device_id'])\"" 2>/dev/null | tr -d '\r')}
 $SSH "python3 -c \"import json;print(json.load(open('$HOSTJSON'))['password'])\"" 2>/dev/null | tr -d '\r' > "$PW"
 echo "  设备 ID = $DEV ；口令文件 $(wc -c < "$PW" | tr -d ' ') 字节"
 

@@ -10,12 +10,12 @@
 # 退出码：0 通过 / 1 断言失败 / 2 环境问题。
 set -u
 
-PORT="${UULAN_PORT:-21989}"
-TARGET_PORT="${UULAN_TARGET_PORT:-21988}"
-TARGET_PORT4="${UULAN_TARGET_PORT4:-21986}"   # 反面对照用的 IPv4 目标
-LPORT="${UULAN_LOCAL_PORT:-21987}"
+PORT="${LANLINK_PORT:-21989}"
+TARGET_PORT="${LANLINK_TARGET_PORT:-21988}"
+TARGET_PORT4="${LANLINK_TARGET_PORT4:-21986}"   # 反面对照用的 IPv4 目标
+LPORT="${LANLINK_LOCAL_PORT:-21987}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-WORK="${UULAN_STAGE:-$HOME/pmallow-$(date +%Y%m%d-%H%M%S)}"
+WORK="${LANLINK_STAGE:-$HOME/pmallow-$(date +%Y%m%d-%H%M%S)}"
 case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) EXE=".exe" ;; *) EXE="" ;; esac
 PY=$(command -v python3 2>/dev/null || command -v python)
 NO_COLOR=1; export NO_COLOR
@@ -24,9 +24,9 @@ check() { if [ "$1" = 0 ]; then echo "  PASS $2"; else echo "  FAIL $2"; FAIL=1;
 
 mkdir -p "$WORK" || { echo "建不了 $WORK"; exit 2; }
 for b in server host client; do
-  cp -f "$ROOT/target/release/uulan-$b$EXE" "$WORK/" || { echo "缺 uulan-$b$EXE"; exit 2; }
+  cp -f "$ROOT/target/release/lanlink-$b$EXE" "$WORK/" || { echo "缺 lanlink-$b$EXE"; exit 2; }
 done
-SRV="$WORK/uulan-server$EXE"; HST="$WORK/uulan-host$EXE"; CLI="$WORK/uulan-client$EXE"
+SRV="$WORK/lanlink-server$EXE"; HST="$WORK/lanlink-host$EXE"; CLI="$WORK/lanlink-client$EXE"
 
 cat >"$WORK/echo6.py" <<'PY'
 import socket, sys, threading

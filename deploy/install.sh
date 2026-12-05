@@ -49,7 +49,7 @@ if [ "$USERLAND" = 1 ]; then
     LANLINK_USER="$(id -un)"
     PREFIX="${PREFIX:-$HOME/.local/lanlink}"
 else
-    [ "${LANLINK_FAKE_ROOT:-${UULAN_FAKE_ROOT:-}}" = 1 ] || [ "$(id -u)" = 0 ] || die "系统装需要 root：sudo bash install.sh（没有 root 就用 --userland）"
+    [ "${LANLINK_FAKE_ROOT:-${LANLINK_FAKE_ROOT:-}}" = 1 ] || [ "$(id -u)" = 0 ] || die "系统装需要 root：sudo bash install.sh（没有 root 就用 --userland）"
     PREFIX="${PREFIX:-/opt/lanlink}"
 fi
 id "$LANLINK_USER" >/dev/null 2>&1 || die "用户不存在: $LANLINK_USER"
@@ -57,7 +57,7 @@ id "$LANLINK_USER" >/dev/null 2>&1 || die "用户不存在: $LANLINK_USER"
 USER_HOME="$(getent passwd "$LANLINK_USER" | cut -d: -f6)"
 USER_UID="$(id -u "$LANLINK_USER")"
 USER_UNIT_DIR="$USER_HOME/.config/systemd/user"
-SYSTEM_UNIT_DIR="${LANLINK_SYSTEM_UNIT_DIR:-${UULAN_SYSTEM_UNIT_DIR:-/etc/systemd/system}}"
+SYSTEM_UNIT_DIR="${LANLINK_SYSTEM_UNIT_DIR:-${LANLINK_SYSTEM_UNIT_DIR:-/etc/systemd/system}}"
 [ -d "$USER_HOME" ] || die "读不到 $LANLINK_USER 的家目录"
 
 # 二进制从哪来：--bin > 包内 ./bin > 源码树 target/release

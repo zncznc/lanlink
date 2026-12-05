@@ -1,20 +1,20 @@
 #!/bin/bash
 # 真机侧：给「键鼠进应用」造一个可重复的测试台（Xvfb :99 + xev 判据窗 + 独立 relay/host）。
 #
-# 为什么不打物理 :0：UKUI 锁屏时 uulan 按策略拒发键鼠（XTest 会绕过锁屏抓取），
+# 为什么不打物理 :0：UKUI 锁屏时 lanlink 按策略拒发键鼠（XTest 会绕过锁屏抓取），
 # 而那台机器上没人守着的时候屏幕一直是锁着的。:99 是一个真的 X 服务器（Xvfb），
 # 采集 / 注入 / 锁屏探测全都跟着 `--capture x11::99.0` 走，所以这条链路是真实的，
 # 只是桌面内容不是用户的那一个。物理 :0 那条仍由 scripts/verify-input-e2e.sh 负责。
 #
 # 用法（在真机上）：bash remote-xvfb-testbed.sh up|down|events|status
-# 环境变量：UULAN_BIN（默认 $HOME/.local/uulan/bin）、UULAN_APP_PORT（默认 21995）
+# 环境变量：LANLINK_BIN（默认 $HOME/.local/lanlink/bin）、LANLINK_APP_PORT（默认 21995）
 set -u
 
-BIN="${UULAN_BIN:-$HOME/.local/uulan/bin}"
-PORT="${UULAN_APP_PORT:-21995}"
-DIR="${UULAN_APP_DIR:-/tmp/uulan-input-app}"
-DISP="${UULAN_APP_DISPLAY:-:99}"
-GEOM="${UULAN_APP_GEOM:-420x300+100+100}"
+BIN="${LANLINK_BIN:-$HOME/.local/lanlink/bin}"
+PORT="${LANLINK_APP_PORT:-21995}"
+DIR="${LANLINK_APP_DIR:-/tmp/lanlink-input-app}"
+DISP="${LANLINK_APP_DISPLAY:-:99}"
+GEOM="${LANLINK_APP_GEOM:-420x300+100+100}"
 mkdir -p "$DIR"
 
 stop_all() {
@@ -45,20 +45,20 @@ case "${1:-status}" in
       echo "FAIL Xvfb $DISP 起不来"; tail -5 "$DIR/xvfb.log"; exit 1
     fi
 
-    # 判据窗：xev 只把收到的事件原样打印，不插字、不改应用状态，与 uulan 完全无关。
+    # 判据窗：xev 只把收到的事件原样打印，不插字、不改应用状态，与 lanlink 完全无关。
     : > "$DIR/xev.log"
     setsid nohup env DISPLAY="$DISP" xev -geometry "$GEOM" >> "$DIR/xev.log" 2>&1 < /dev/null &
     echo $! > "$DIR/xev.pid"
     sleep 1.5
 
-    setsid nohup "$BIN/uulan-server" --bind "0.0.0.0:$PORT" --state "$DIR/devices.json" > "$DIR/server.log" 2>&1 < /dev/null &
+    setsid nohup "$BIN/lanlink-server" --bind "0.0.0.0:$PORT" --state "$DIR/devices.json" > "$DIR/server.log" 2>&1 < /dev/null &
     echo $! > "$DIR/server.pid"
     sleep 1.5
 
-    # 独立配置：绝不动 ~/.config/uulan/host.json（那是真机正式服务的身份与口令）
+    # 独立配置：绝不动 ~/.config/lanlink/host.json（那是真机正式服务的身份与口令）
     # NO_COLOR=1：tracing 给字段名上色（`events\x1b[0m\x1b[2m=\x1b[0m17`），
     # 不上色的日志才能用 grep -E 'events=[0-9]+' 抓（本仓库第 4 次踩这个坑）。
-    setsid nohup env DISPLAY="$DISP" NO_COLOR=1 "$BIN/uulan-host" \
+    setsid nohup env DISPLAY="$DISP" NO_COLOR=1 "$BIN/lanlink-host" \
       --config "$DIR/host.json" --capture "x11::$DISP.0" \
       --server "127.0.0.1:$PORT" --name Xvfb99 > "$DIR/host.log" 2>&1 < /dev/null &
     echo $! > "$DIR/host.pid"

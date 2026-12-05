@@ -9,25 +9,25 @@
 #   各方向另给一个「末端段」（出声 − 本端播放后端就绪），把管道段和落地缓冲分开看。
 #
 #   争用段：下行正响时，另一路声音（paplay 1000 Hz，与本链路无关的外部程序）
-#   打进同一个信宿 —— 判「uulan 的声音被挤掉没有、控制端报错/挂死没有」。
+#   打进同一个信宿 —— 判「lanlink 的声音被挤掉没有、控制端报错/挂死没有」。
 #
 #   2026-11-18 夜批首轮实测：总延迟几乎全部落在「播放后端就绪 → 出声」段
 #   （下行 1.29 ≈ 末端 1.29，上行 1.19 ≈ 末端 1.19）—— 瓶颈在 aplay/Pulse 缓冲，不在网络。
-#   要降延迟先动播放命令的缓冲参数（候选表在 uulan-media::playback），不是动协议。
+#   要降延迟先动播放命令的缓冲参数（候选表在 lanlink-media::playback），不是动协议。
 #
 # 时间基：起声时刻 = parecord 首块数据落盘时刻 + 波形上的 onset 位置（±0.15 s，
 #   落盘抖动与窗能量判据各占一半）；锚点时刻 = 两端 INFO 行的 UTC 时间戳。
 #   onset 判据：0.4 s 窗 / 0.05 s 滑动的带通能量过半稳态，取命中窗起点 + 半窗。
 #
 # 用法（真机上）：bash scripts/verify-audio-latency-e2e.sh
-#   可覆盖：UULAN_BIN=<二进制目录> UULAN_SECONDS=12
+#   可覆盖：LANLINK_BIN=<二进制目录> LANLINK_SECONDS=12
 # 退出码：0 = 全过；1 = 断言失败（产品问题）；2 = 这台机器给不出判据（台架问题）。
 set -u
 
-BIN="${UULAN_BIN:-$HOME/.local/uulan/src/target/release}"
-RUN_SECS="${UULAN_SECONDS:-12}"
+BIN="${LANLINK_BIN:-$HOME/.local/lanlink/src/target/release}"
+RUN_SECS="${LANLINK_SECONDS:-12}"
 TS=$(date +%Y%m%d-%H%M%S)
-WORK="/tmp/uulan-audio-latency.$TS"
+WORK="/tmp/lanlink-audio-latency.$TS"
 PORT_D=21997
 PORT_C=21996
 NO_COLOR=1
@@ -58,10 +58,10 @@ log_epoch() { # $1=文件 $2=字样
   date -d "$ts" +%s.%N 2>/dev/null || echo ""
 }
 
-SRV="$BIN/uulan-server"; HOST="$BIN/uulan-host"; CLI="$BIN/uulan-client"
+SRV="$BIN/lanlink-server"; HOST="$BIN/lanlink-host"; CLI="$BIN/lanlink-client"
 echo "== 0. 预检 =="
 for f in "$SRV" "$HOST" "$CLI"; do
-  [ -x "$f" ] || env_out "缺可执行文件 $f（先 cargo build --release -p uulan-server -p uulan-host -p uulan-client）"
+  [ -x "$f" ] || env_out "缺可执行文件 $f（先 cargo build --release -p lanlink-server -p lanlink-host -p lanlink-client）"
 done
 for c in ffmpeg pactl parecord paplay aplay python3; do
   command -v "$c" >/dev/null 2>&1 || env_out "这台机器上没有 $c"

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # M6 鉴权锁定策略的端到端验收：**连续错几次真的会锁，而且锁定期间正确口令也进不去**。
 #
-# 锁定策略（crates/uulan-host/src/session.rs）：连续失败 5 次开始锁，首次 60 秒，
+# 锁定策略（crates/lanlink-host/src/session.rs）：连续失败 5 次开始锁，首次 60 秒，
 # 之后每多错一次翻倍（封顶 300 秒）；鉴权成功清零。计数是**跨会话共享**的
 # —— 否则攻击者每次失败重连就能重置计数，锁定形同虚设。
 #
@@ -20,22 +20,22 @@
 # 退出码：0 通过；1 断言失败；2 环境问题。
 set -u
 
-PORT="${UULAN_PORT:-21993}"
+PORT="${LANLINK_PORT:-21993}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 # 两边都能跑：Windows git-bash 用 .exe 后缀与 D:/ 暂存盘；麒麟上没有 D: 盘，退回 $TMPDIR。
 case "$(uname -s)" in
-  MINGW*|MSYS*|CYGWIN*) EXE=".exe"; WIN_TAIL="1"; DEFAULT_WORK="D:/uulan-bin" ;;
+  MINGW*|MSYS*|CYGWIN*) EXE=".exe"; WIN_TAIL="1"; DEFAULT_WORK="D:/lanlink-bin" ;;
   *) EXE=""; WIN_TAIL=""; DEFAULT_WORK="${TMPDIR:-/tmp}" ;;
 esac
-WORK="${UULAN_STAGE:-$DEFAULT_WORK/authlock-$(date +%Y%m%d-%H%M%S)}"
+WORK="${LANLINK_STAGE:-$DEFAULT_WORK/authlock-$(date +%Y%m%d-%H%M%S)}"
 export NO_COLOR=1
 RUST_LOG=info
 export RUST_LOG
 
 mkdir -p "$WORK" || { echo "建不了 $WORK"; exit 2; }
-cp -f "$ROOT"/target/release/uulan-server$EXE \
-      "$ROOT"/target/release/uulan-host$EXE \
-      "$ROOT"/target/release/uulan-client$EXE "$WORK"/ || { echo "拷二进制失败（上一轮还在跑？）"; exit 2; }
+cp -f "$ROOT"/target/release/lanlink-server$EXE \
+      "$ROOT"/target/release/lanlink-host$EXE \
+      "$ROOT"/target/release/lanlink-client$EXE "$WORK"/ || { echo "拷二进制失败（上一轮还在跑？）"; exit 2; }
 echo "工作目录：$WORK  端口：$PORT  平台：$(uname -s)"
 
 SERVER_PID=""; HOST_PID=""
@@ -43,20 +43,20 @@ cleanup() {
   [ -n "$HOST_PID" ] && kill "$HOST_PID" 2>/dev/null
   [ -n "$SERVER_PID" ] && kill "$SERVER_PID" 2>/dev/null
   if [ -n "$WIN_TAIL" ]; then
-    MSYS2_ARG_CONV_EXCL='*' taskkill /F /IM uulan-host.exe >/dev/null 2>&1
-    MSYS2_ARG_CONV_EXCL='*' taskkill /F /IM uulan-server.exe >/dev/null 2>&1
+    MSYS2_ARG_CONV_EXCL='*' taskkill /F /IM lanlink-host.exe >/dev/null 2>&1
+    MSYS2_ARG_CONV_EXCL='*' taskkill /F /IM lanlink-server.exe >/dev/null 2>&1
   fi
 }
 trap cleanup EXIT
 
-"$WORK/uulan-server$EXE" --bind "127.0.0.1:$PORT" --state "$WORK/devices.json" >"$WORK/server.log" 2>&1 &
+"$WORK/lanlink-server$EXE" --bind "127.0.0.1:$PORT" --state "$WORK/devices.json" >"$WORK/server.log" 2>&1 &
 SERVER_PID=$!
 for _ in $(seq 1 100); do
   (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null && { exec 3>&-; break; }
   sleep 0.1
 done
 
-"$WORK/uulan-host$EXE" --server "127.0.0.1:$PORT" --config "$WORK/host.json" \
+"$WORK/lanlink-host$EXE" --server "127.0.0.1:$PORT" --config "$WORK/host.json" \
   --capture "lavfi:testsrc2=size=320x240:rate=5" --name e2e-authlock \
   >"$WORK/host.log" 2>&1 &
 HOST_PID=$!
@@ -79,7 +79,7 @@ FAIL=0
 check() { if [ "$1" = 0 ]; then echo "  ✓ $2"; else echo "  ✗ $2"; FAIL=1; fi; }
 
 attempt() { # attempt <口令文件> <输出前缀> → 打印客户端 stderr，返回码写在 $?
-  timeout 40 "$WORK/uulan-client$EXE" --server "127.0.0.1:$PORT" --device "$DEVICE" \
+  timeout 40 "$WORK/lanlink-client$EXE" --server "127.0.0.1:$PORT" --device "$DEVICE" \
     --password-file "$1" --headless --seconds 3 >"$WORK/$2.out" 2>"$WORK/$2.log"
 }
 

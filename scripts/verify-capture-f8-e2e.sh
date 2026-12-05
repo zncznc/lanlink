@@ -15,8 +15,8 @@
 # 注意：会短暂弹出控制端窗口并**锁住本地指针**（这就是被测行为），几秒后自动收工。
 set -u
 
-DEVICE="" PWFILE="" SERVER=${UULAN_SERVER:-192.168.223.15:21116}
-CLIENT=${UULAN_CLIENT:-target/release/uulan-client.exe}
+DEVICE="" PWFILE="" SERVER=${LANLINK_SERVER:-192.168.223.15:21116}
+CLIENT=${LANLINK_CLIENT:-target/release/lanlink-client.exe}
 while [ $# -gt 0 ]; do
   case $1 in
     --device) DEVICE=$2; shift 2 ;;
@@ -40,7 +40,7 @@ cnt() { grep -ac "$1" "$LOG" 2>/dev/null || true; }
 title_of() {
   # 必须显式设 UTF-8 输出编码：默认 OEM 代码页会把中文标题吐成乱码，于是「标题里有没有
   # 捕获标记」永远判错 —— 和 2026-11-12 剪贴板那次同一个坑（判据坏了，不是功能坏了）。
-  powershell.exe -NoProfile -Command "[Console]::OutputEncoding=[Text.Encoding]::UTF8; (Get-Process uulan-client -ErrorAction SilentlyContinue | Where-Object {\$_.MainWindowTitle} | Select-Object -First 1).MainWindowTitle" 2>/dev/null | tr -d '\r'
+  powershell.exe -NoProfile -Command "[Console]::OutputEncoding=[Text.Encoding]::UTF8; (Get-Process lanlink-client -ErrorAction SilentlyContinue | Where-Object {\$_.MainWindowTitle} | Select-Object -First 1).MainWindowTitle" 2>/dev/null | tr -d '\r'
 }
 
 echo "== 0) 起一个带 --capture 的窗口会话（这会短暂锁住本地指针）=="
@@ -56,7 +56,7 @@ T1=$(title_of)
 echo "  标题：[$T1]"
 
 # 置前 + 按 F8；置前失败就等于把键送给了别的窗口，必须当成环境问题退出而不是记失败
-FO=$(python scripts/capture-sendkey.py --focus "uulan" 2>&1)
+FO=$(python scripts/capture-sendkey.py --focus "lanlink" 2>&1)
 printf '  %s\n' "$FO"
 printf '%s' "$FO" | grep -q "FOCUS OK" || { echo "  FAIL 窗口置前失败，F8 送达不到被测窗口（环境问题，不当功能失败）"; kill "$CPID" 2>/dev/null; echo; echo "结果：$pass 通过 / $fail 失败"; exit 2; }
 

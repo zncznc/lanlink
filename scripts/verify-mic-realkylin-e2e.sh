@@ -12,18 +12,18 @@
 #     协议里**没有** MicStop，本脚本的第 3 段就是钉这条 EOF 纪律的。
 #
 # 用法（真机上）：bash scripts/verify-mic-realkylin-e2e.sh
-#   UULAN_EXTERNAL_CLIENT=1  不等本机控制端，等**外部**（例如开发机上的 Windows）控制端
+#   LANLINK_EXTERNAL_CLIENT=1  不等本机控制端，等**外部**（例如开发机上的 Windows）控制端
 #                            连进来再开录 —— 跨机（Windows→麒麟）那轮用它跑。
-#   可覆盖：UULAN_BIN=<二进制目录> UULAN_SECONDS=8 UULAN_PORT=21999
+#   可覆盖：LANLINK_BIN=<二进制目录> LANLINK_SECONDS=8 LANLINK_PORT=21999
 # 退出码：0 = 全过；1 = 断言失败（产品问题）；2 = 环境给不出判据（台架问题，别记成缺陷）。
 set -u
 
-BIN="${UULAN_BIN:-$HOME/.local/uulan/src/target/release}"
-PORT="${UULAN_PORT:-21999}"
-RUN_SECS="${UULAN_SECONDS:-8}"
-EXT="${UULAN_EXTERNAL_CLIENT:-0}"
+BIN="${LANLINK_BIN:-$HOME/.local/lanlink/src/target/release}"
+PORT="${LANLINK_PORT:-21999}"
+RUN_SECS="${LANLINK_SECONDS:-8}"
+EXT="${LANLINK_EXTERNAL_CLIENT:-0}"
 TS=$(date +%Y%m%d-%H%M%S)
-WORK="/tmp/uulan-mic.$TS"
+WORK="/tmp/lanlink-mic.$TS"
 NO_COLOR=1
 export NO_COLOR
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
@@ -37,10 +37,10 @@ env_out() { echo "  [环境] $*"; echo "退出码 2：这台机器此刻给不�
 mkdir -p "$WORK" || { echo "建不了 $WORK"; exit 2; }
 clean_ansi() { sed -E 's/\x1b\[[0-9;]*m//g' "$1"; }
 
-SRV="$BIN/uulan-server"; HOST="$BIN/uulan-host"; CLI="$BIN/uulan-client"
+SRV="$BIN/lanlink-server"; HOST="$BIN/lanlink-host"; CLI="$BIN/lanlink-client"
 echo "== 0. 预检 =="
 for f in "$SRV" "$HOST" "$CLI"; do
-  [ -x "$f" ] || env_out "缺可执行文件 $f（真机 cargo build --release -p uulan-server -p uulan-host -p uulan-client）"
+  [ -x "$f" ] || env_out "缺可执行文件 $f（真机 cargo build --release -p lanlink-server -p lanlink-host -p lanlink-client）"
 done
 echo "  二进制构建时间：host   $(stat -c %y "$HOST" 2>/dev/null | cut -d. -f1)"
 echo "                  client $(stat -c %y "$CLI" 2>/dev/null | cut -d. -f1)"
@@ -175,7 +175,7 @@ TONE="$WORK/tone.wav"; rm -f "$TONE"
 start_record "$TONE"
 sleep 1
 if [ "$EXT" = "1" ]; then
-  echo "  （外部控制端模式：等开发机那边的 uulan-client --mic 连进来）"
+  echo "  （外部控制端模式：等开发机那边的 lanlink-client --mic 连进来）"
   GOT=0
   for _ in $(seq 1 120); do
     clean_ansi "$WORK/host.log" | grep -q "麦克风转接已接上" && { GOT=1; break; }

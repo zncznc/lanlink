@@ -1,0 +1,16 @@
+[package]
+name = "lanlink-clip"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "lanlink 剪贴板同步：与平台无关的去重状态机 + Windows/X11 后端"
+
+[lib]
+name = "lanlink_clip"
+path = "src/lib.rs"
+
+[dependencies]
+tracing = { workspace = true }
+
+[dev-dependencies]
+tracing-subscriber = { workspace = true }

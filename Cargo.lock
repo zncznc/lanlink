@@ -1744,6 +1744,141 @@ dependencies = [
 ]
 
 [[package]]
+name = "lanlink-bulk"
+version = "0.4.0"
+dependencies = [
+ "bytes",
+ "lanlink-protocol",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "lanlink-client"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "base64",
+ "bytes",
+ "lanlink-bulk",
+ "lanlink-clip",
+ "lanlink-fs",
+ "lanlink-host",
+ "lanlink-media",
+ "lanlink-protocol",
+ "lanlink-server",
+ "libc",
+ "portable-pty",
+ "serde",
+ "serde_json",
+ "sha2",
+ "softbuffer",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "winit",
+]
+
+[[package]]
+name = "lanlink-clip"
+version = "0.4.0"
+dependencies = [
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "lanlink-fs"
+version = "0.4.0"
+dependencies = [
+ "bytes",
+ "lanlink-protocol",
+ "sha2",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "lanlink-gui"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "eframe",
+ "egui",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "lanlink-host"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "base64",
+ "bytes",
+ "lanlink-bulk",
+ "lanlink-clip",
+ "lanlink-fs",
+ "lanlink-media",
+ "lanlink-protocol",
+ "lanlink-server",
+ "libc",
+ "portable-pty",
+ "rand",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "lanlink-media"
+version = "0.4.0"
+dependencies = [
+ "openh264",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "lanlink-protocol"
+version = "0.4.0"
+dependencies = [
+ "bytes",
+ "chacha20poly1305",
+ "curve25519-dalek",
+ "hex",
+ "hkdf",
+ "hmac",
+ "rand",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.21",
+ "tokio",
+ "x25519-dalek",
+]
+
+[[package]]
+name = "lanlink-server"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "lanlink-protocol",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3507,141 +3642,6 @@ dependencies = [
  "js-sys",
  "serde_core",
  "wasm-bindgen",
-]
-
-[[package]]
-name = "uulan-bulk"
-version = "0.4.0"
-dependencies = [
- "bytes",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
- "uulan-protocol",
-]
-
-[[package]]
-name = "uulan-client"
-version = "0.4.0"
-dependencies = [
- "anyhow",
- "base64",
- "bytes",
- "libc",
- "portable-pty",
- "serde",
- "serde_json",
- "sha2",
- "softbuffer",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "uulan-bulk",
- "uulan-clip",
- "uulan-fs",
- "uulan-host",
- "uulan-media",
- "uulan-protocol",
- "uulan-server",
- "winit",
-]
-
-[[package]]
-name = "uulan-clip"
-version = "0.4.0"
-dependencies = [
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "uulan-fs"
-version = "0.4.0"
-dependencies = [
- "bytes",
- "sha2",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
- "uulan-protocol",
-]
-
-[[package]]
-name = "uulan-gui"
-version = "0.4.0"
-dependencies = [
- "anyhow",
- "eframe",
- "egui",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "uulan-host"
-version = "0.4.0"
-dependencies = [
- "anyhow",
- "base64",
- "bytes",
- "libc",
- "portable-pty",
- "rand",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "uulan-bulk",
- "uulan-clip",
- "uulan-fs",
- "uulan-media",
- "uulan-protocol",
- "uulan-server",
-]
-
-[[package]]
-name = "uulan-media"
-version = "0.4.0"
-dependencies = [
- "openh264",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "uulan-protocol"
-version = "0.4.0"
-dependencies = [
- "bytes",
- "chacha20poly1305",
- "curve25519-dalek",
- "hex",
- "hkdf",
- "hmac",
- "rand",
- "serde",
- "serde_json",
- "sha2",
- "thiserror 2.0.21",
- "tokio",
- "x25519-dalek",
-]
-
-[[package]]
-name = "uulan-server"
-version = "0.4.0"
-dependencies = [
- "anyhow",
- "serde",
- "serde_json",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "uulan-protocol",
 ]
 
 [[package]]

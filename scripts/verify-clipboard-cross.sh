@@ -12,7 +12,7 @@
 #
 # 用法：
 #   bash scripts/verify-clipboard-cross.sh --device <设备ID> --password-file <0600 文件>
-#   可选：--server 192.168.223.15:21116   --ssh kylin   --client D:/uulan-bin/uulan-client.exe
+#   可选：--server 192.168.223.15:21116   --ssh kylin   --client D:/lanlink-bin/lanlink-client.exe
 #         --seconds 18（每条会话跑多久）
 # 退出码：
 #   0 = 两个方向都通过
@@ -26,13 +26,13 @@
 # 两道保护：跑完把原来的 Windows 剪贴板内容写回去；标记只用 ASCII + 中文，不碰别的格式。
 set -u
 
-SERVER="${UULAN_SERVER:-192.168.223.15:21116}"
-SSH_HOST="${UULAN_SSH:-kylin}"
-CLIENT="${UULAN_CLIENT:-D:/uulan-bin/uulan-client.exe}"
-DEVICE="${UULAN_DEVICE:-}"
-PWFILE="${UULAN_PASSWORD_FILE:-}"
-SECS="${UULAN_CLIP_SECONDS:-18}"
-WORK="${UULAN_STAGE:-D:/uulan-bin/clip-cross-$(date +%Y%m%d-%H%M%S)}"
+SERVER="${LANLINK_SERVER:-192.168.223.15:21116}"
+SSH_HOST="${LANLINK_SSH:-kylin}"
+CLIENT="${LANLINK_CLIENT:-D:/lanlink-bin/lanlink-client.exe}"
+DEVICE="${LANLINK_DEVICE:-}"
+PWFILE="${LANLINK_PASSWORD_FILE:-}"
+SECS="${LANLINK_CLIP_SECONDS:-18}"
+WORK="${LANLINK_STAGE:-D:/lanlink-bin/clip-cross-$(date +%Y%m%d-%H%M%S)}"
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -65,7 +65,7 @@ get_clip() {
 }
 set_clip() { powershell.exe -NoProfile -Command "Set-Clipboard -Value '$1'" >/dev/null 2>&1; }
 
-PROBE_TAG="uulan-env-$$"
+PROBE_TAG="lanlink-env-$$"
 set_clip "$PROBE_TAG"
 if [ "$(get_clip | tr -d '[:space:]')" != "$PROBE_TAG" ]; then
   say "  本机剪贴板读回的是：'$(get_clip)'"
@@ -85,15 +85,15 @@ trap cleanup EXIT
 
 [ -n "$DEVICE" ] || env_bad "缺 --device（设备 ID）"
 [ -n "$PWFILE" ] || env_bad "缺 --password-file（口令文件；不要把口令写在命令行上）"
-[ -x "$CLIENT" ] || env_bad "找不到控制端可执行：$CLIENT（先把 target/release/uulan-client.exe 拷到工作区外）"
+[ -x "$CLIENT" ] || env_bad "找不到控制端可执行：$CLIENT（先把 target/release/lanlink-client.exe 拷到工作区外）"
 
 kx() { ssh "$SSH_HOST" "$@" 2>/dev/null; }
 kx "true" || env_bad "ssh $SSH_HOST 连不上（先确认本机在 192.168.223.0/24）"
 
-PROBE="\$HOME/.local/uulan/src/target/release/examples/x11_clip_probe"
+PROBE="\$HOME/.local/lanlink/src/target/release/examples/x11_clip_probe"
 if ! kx "test -x $PROBE"; then
   say "  真机上没有剪贴板探针，先编一个…"
-  kx "export PATH=\$HOME/.cargo/bin:\$PATH; cd ~/.local/uulan/src && cargo build --release --example x11_clip_probe -p uulan-clip" >/dev/null \
+  kx "export PATH=\$HOME/.cargo/bin:\$PATH; cd ~/.local/lanlink/src && cargo build --release --example x11_clip_probe -p lanlink-clip" >/dev/null \
     || env_bad "探针编译失败"
   kx "test -x $PROBE" || env_bad "探针没编出来"
 fi
@@ -109,7 +109,7 @@ stat_of() {  # $1 = 日志；输出「发送 N / 接收 M」
 
 # ── A 向：Windows → 麒麟 ────────────────────────────────────────────────
 # 基线是会话开头读的（连接之前就设好的值不会外推），所以标记必须在连上之后才写。
-MARK_A="uulan-A-$(date +%H%M%S)-中文标记"
+MARK_A="lanlink-A-$(date +%H%M%S)-中文标记"
 say "A 向（Windows → 麒麟）标记：$MARK_A"
 run_client "$WORK/client-a.log" &
 CLIENT_PID=$!
@@ -132,7 +132,7 @@ else
 fi
 
 # ── B 向：麒麟 → Windows ──────────────────────────────────────────────
-MARK_B="uulan-B-$(date +%H%M%S)-反向标记"
+MARK_B="lanlink-B-$(date +%H%M%S)-反向标记"
 say "B 向（麒麟 → Windows）标记：$MARK_B"
 run_client "$WORK/client-b.log" &
 CLIENT_PID=$!

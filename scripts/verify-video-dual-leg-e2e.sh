@@ -7,22 +7,22 @@
 #   d=0 时两端直连中继（对照组）；总路程 RTT ≈ 4d ms。
 #
 # 口径：用户态延迟代理只引入固定单向延迟，不含丢包/带宽上限/抖动；
-#       不动真机正式 uulan-host / uulan-server 服务与配置，独立端口 + 临时目录，退出即清。
+#       不动真机正式 lanlink-host / lanlink-server 服务与配置，独立端口 + 临时目录，退出即清。
 #
 # 退出码：0 = 全过；1 = 断言失败；2 = 环境问题。
 set -u
 
-KYLIN="${UULAN_KYLIN:-mis@192.168.223.15}"
+KYLIN="${LANLINK_KYLIN:-mis@192.168.223.15}"
 KYLIN_IP="${KYLIN#*@}"
-RPORT="${UULAN_VDL_RPORT:-21985}"     # 真机临时中继端口
-PXA="${UULAN_VDL_PXA:-23371}"         # 本机控制端腿代理
-PXB="${UULAN_VDL_PXB:-23372}"         # 真机被控端腿代理
-DELAYS="${UULAN_VDL_DELAYS:-0 25 50 100}"
-SECS="${UULAN_VDL_SECS:-8}"
+RPORT="${LANLINK_VDL_RPORT:-21985}"     # 真机临时中继端口
+PXA="${LANLINK_VDL_PXA:-23371}"         # 本机控制端腿代理
+PXB="${LANLINK_VDL_PXB:-23372}"         # 真机被控端腿代理
+DELAYS="${LANLINK_VDL_DELAYS:-0 25 50 100}"
+SECS="${LANLINK_VDL_SECS:-8}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TS="$(date +%Y%m%d-%H%M%S)"
-WORK="${UULAN_STAGE:-C:/Users/chaoc/AppData/Local/uulan/stage/vdl-$TS}"
-RWORK="/tmp/uulan-vdl.$TS"
+WORK="${LANLINK_STAGE:-C:/Users/chaoc/AppData/Local/lanlink/stage/vdl-$TS}"
+RWORK="/tmp/lanlink-vdl.$TS"
 NO_COLOR=1
 export NO_COLOR
 
@@ -35,7 +35,7 @@ SSH_OPTS="-o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=no -o Lo
 rsh() { ssh $SSH_OPTS "$KYLIN" "$@"; }
 
 mkdir -p "$WORK" || env_out "建不了 $WORK"
-cp -f "$ROOT/target/release/uulan-client.exe" "$WORK/uulan-client.exe" || env_out "拷 uulan-client.exe 失败"
+cp -f "$ROOT/target/release/lanlink-client.exe" "$WORK/lanlink-client.exe" || env_out "拷 lanlink-client.exe 失败"
 echo "本机工作目录：$WORK  真机目录：$RWORK  中继 $KYLIN_IP:$RPORT  档位：$DELAYS ms"
 
 PA=""
@@ -48,7 +48,7 @@ cleanup() {
 trap cleanup EXIT
 
 echo "== 0. 前置检查 =="
-rsh "mkdir -p '$RWORK' && test -x \$HOME/.local/uulan/bin/uulan-host && test -x \$HOME/.local/uulan/bin/uulan-server" \
+rsh "mkdir -p '$RWORK' && test -x \$HOME/.local/lanlink/bin/lanlink-host && test -x \$HOME/.local/lanlink/bin/lanlink-server" \
   || env_out "真机不可达或缺少二进制"
 scp $SSH_OPTS "$ROOT/scripts/latency-proxy.py" "$KYLIN:$RWORK/latency-proxy.py" >/dev/null \
   || env_out "拷 latency-proxy.py 到真机失败"
@@ -76,7 +76,7 @@ scp $SSH_OPTS "$KYLIN:$RWORK/ref.ppm" "$WORK/ref.ppm" >/dev/null || env_out "拉
 ok "已抓真机 :0 参考截图"
 
 echo "== 1. 真机起独立中继 :$RPORT =="
-rsh "RUST_LOG=info nohup \$HOME/.local/uulan/bin/uulan-server --bind 0.0.0.0:$RPORT --state '$RWORK/devices.json' >'$RWORK/server.log' 2>&1 </dev/null & echo \$! >'$RWORK/server.pid'"
+rsh "RUST_LOG=info nohup \$HOME/.local/lanlink/bin/lanlink-server --bind 0.0.0.0:$RPORT --state '$RWORK/devices.json' >'$RWORK/server.log' 2>&1 </dev/null & echo \$! >'$RWORK/server.pid'"
 sleep 0.5
 rsh "ss -ltn | grep -q ':$RPORT '" && ok "真机独立中继监听 :$RPORT" || env_out "真机独立中继未起来"
 
@@ -94,7 +94,7 @@ start_host_for_delay() {
     rsh "grep -q PROXY_READY '$RWORK/proxyB-$d.log' 2>/dev/null" || { bad "真机代理B d=$d 未就绪"; return 1; }
     hserver="127.0.0.1:$PXB"
   fi
-  rsh "DISPLAY=:0 RUST_LOG=info NO_COLOR=1 nohup \$HOME/.local/uulan/bin/uulan-host --config '$RWORK/host.json' --server '$hserver' --name vdl-bench >'$RWORK/host-$d.log' 2>&1 </dev/null & echo \$! >'$RWORK/host.pid'"
+  rsh "DISPLAY=:0 RUST_LOG=info NO_COLOR=1 nohup \$HOME/.local/lanlink/bin/lanlink-host --config '$RWORK/host.json' --server '$hserver' --name vdl-bench >'$RWORK/host-$d.log' 2>&1 </dev/null & echo \$! >'$RWORK/host.pid'"
   DEVID=""
   for _ in $(seq 1 80); do
     DEVID="$(rsh "grep -oE '设备 ID : [0-9]{6,}' '$RWORK/host-$d.log' 2>/dev/null | tail -1 | sed 's/.*: *//' | tr -d '[:space:]'")"
@@ -136,7 +136,7 @@ run_case() {
   local ppm="$WORK/frame-$label.ppm"
   rm -f "$out" "$ppm"
   local e2e_ms
-  e2e_ms="$(python - "$WORK/uulan-client.exe" "$CSERVER" "$DEVID" "$WORK/pw.txt" "$SECS" "$ppm" "$out" "$extra_args" <<'PY'
+  e2e_ms="$(python - "$WORK/lanlink-client.exe" "$CSERVER" "$DEVID" "$WORK/pw.txt" "$SECS" "$ppm" "$out" "$extra_args" <<'PY'
 import shlex, subprocess, sys, time
 exe, srv, dev, pwf, secs, ppm, outp, extra = sys.argv[1:9]
 cmd = [exe, "--server", srv, "--device", dev, "--password-file", pwf,

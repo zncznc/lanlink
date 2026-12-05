@@ -4,7 +4,7 @@
 #   M8 第一版的窗口是常数 16 帧（= 1 MiB 在途）。2026-11-23 01:00 班把「高 RTT 下吞吐
 #   被窗口封顶」量成数（RTT 100 ms 时 1 MiB 往返 377 ms / 裸代理地板 144 ms）。
 #   这一轮把窗口帧数变成**握手协商值**（`ClientHello.bulk_window_frames` /
-#   `HostHelloOk.bulk_window_frames`，口径 `uulan_bulk::negotiate_window`，两端取 min），
+#   `HostHelloOk.bulk_window_frames`，口径 `lanlink_bulk::negotiate_window`，两端取 min），
 #   本脚本就是它的验收：
 #
 #     A. 两端都写 64 → 两端都算出 Some(64)，1 MiB 全双工 sha256 一致
@@ -18,22 +18,22 @@
 #   只信一边就等于没验协商。
 #
 # 用法：
-#   UULAN_CLIENT=D:/uulan-bin/uulan-client.exe bash scripts/verify-bulk-window-negotiation-e2e.sh
-# 可覆盖：KYLIN_TARGET / KYLIN_IP / UULAN_NEG_PORT(默认 21997) / UULAN_NEG_DELAY(默认 50)
+#   LANLINK_CLIENT=D:/lanlink-bin/lanlink-client.exe bash scripts/verify-bulk-window-negotiation-e2e.sh
+# 可覆盖：KYLIN_TARGET / KYLIN_IP / LANLINK_NEG_PORT(默认 21997) / LANLINK_NEG_DELAY(默认 50)
 # 退出码：0 = 全过；1 = 断言失败；2 = 台架/环境给不出判据（别记成产品缺陷）。
 set -u
 
 KY="${KYLIN_TARGET:-kylin}"
 KY_IP="${KYLIN_IP:-192.168.223.15}"
-PORT="${UULAN_NEG_PORT:-21997}"
+PORT="${LANLINK_NEG_PORT:-21997}"
 E1=$((PORT + 1))
-DELAY="${UULAN_NEG_DELAY:-50}"
+DELAY="${LANLINK_NEG_DELAY:-50}"
 LP=$((PORT + 100))
 PX=$((PORT + 200))
-CLI="${UULAN_CLIENT:?要 UULAN_CLIENT=<工作区外的 Windows 控制端 exe，D:/ 形式>}"
+CLI="${LANLINK_CLIENT:?要 LANLINK_CLIENT=<工作区外的 Windows 控制端 exe，D:/ 形式>}"
 TS=$(date +%Y%m%d-%H%M%S)
-WORKW="D:/uulan-bin/neg.$TS"
-WORKK="/tmp/uulan-neg.$TS"
+WORKW="D:/lanlink-bin/neg.$TS"
+WORKK="/tmp/lanlink-neg.$TS"
 NO_COLOR=1
 export NO_COLOR
 
@@ -50,7 +50,7 @@ cat > "$WORKW/remote.sh" <<'RSH'
 #!/usr/bin/env bash
 # remote.sh <WORK> <PORT> <E1> <HOSTWIN> <start|stophost|stopall> [旧被控端二进制]
 set -u
-BIN="$HOME/.local/uulan/src/target/release"
+BIN="$HOME/.local/lanlink/src/target/release"
 WORK="$1"; PORT="$2"; E1="$3"; HOSTWIN="$4"; ACTION="$5"; OLDBIN="${6:-}"
 mkdir -p "$WORK" || exit 1
 
@@ -81,7 +81,7 @@ PY
   fi
   # 中继（独立端口，与现网 21116 无关）
   if ! (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null; then
-    "$BIN/uulan-server" --bind "0.0.0.0:$PORT" --state "$WORK/devices.json" >>"$WORK/server.log" 2>&1 &
+    "$BIN/lanlink-server" --bind "0.0.0.0:$PORT" --state "$WORK/devices.json" >>"$WORK/server.log" 2>&1 &
     echo $! > "$WORK/srv.pid"
     for _ in $(seq 1 100); do (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null && break; sleep 0.1; done
   fi
@@ -97,7 +97,7 @@ PY
       --config "$WORK/host.json" \
       --capture "lavfi:testsrc2=size=640x360:rate=10" --name neg-old >>"$WORK/host.log" 2>&1 &
   else
-    RUST_LOG=info NO_COLOR=1 "$BIN/uulan-host" --server "127.0.0.1:$PORT" \
+    RUST_LOG=info NO_COLOR=1 "$BIN/lanlink-host" --server "127.0.0.1:$PORT" \
       --config "$WORK/host.json" --bulk-window "$HOSTWIN" \
       --capture "lavfi:testsrc2=size=640x360:rate=10" --name neg-bench >>"$WORK/host.log" 2>&1 &
   fi
@@ -309,18 +309,18 @@ awk -v a="$T16" -v b="$T64" 'BEGIN{exit !(b*100 <= a*80)}' \
   || skip "提速 <20%（$(awk -v a="$T16" -v b="$T64" 'BEGIN{printf "%.0f", (1-b/a)*100}')%）—— 只作观察，不判红（台架时间基有抖动）"
 
 echo "== 6. 阶段 E：新控制端 + **旧被控端二进制**（真老端兼容）=="
-if [ -n "${UULAN_OLD_HOST:-}" ]; then
-  if ssh "$KY" "[ -x ${UULAN_OLD_HOST} ] && echo YES" 2>/dev/null | grep -q YES; then
-    start_host 16 "$UULAN_OLD_HOST" || exit 1
+if [ -n "${LANLINK_OLD_HOST:-}" ]; then
+  if ssh "$KY" "[ -x ${LANLINK_OLD_HOST} ] && echo YES" 2>/dev/null | grep -q YES; then
+    start_host 16 "$LANLINK_OLD_HOST" || exit 1
     sleep 0.5
     # 新控制端报 64 帧；旧被控端根本不认识这个字段（没有 --bulk-window 参数）→ 它按 16 开窗口，
     # 控制端算 min(64, 16) = 16。两端都是 16，数据才可能一字节不丢。
     run_stage E - 64 0 1048576 16
   else
-    skip "旧被控端二进制不存在：$UULAN_OLD_HOST"
+    skip "旧被控端二进制不存在：$LANLINK_OLD_HOST"
   fi
 else
-  skip "没给 UULAN_OLD_HOST（旧被控端二进制路径）—— 新控制端→老被控端 这一格本轮未验"
+  skip "没给 LANLINK_OLD_HOST（旧被控端二进制路径）—— 新控制端→老被控端 这一格本轮未验"
 fi
 
 echo

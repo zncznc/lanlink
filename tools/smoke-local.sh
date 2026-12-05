@@ -14,7 +14,7 @@ set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BIN="$ROOT/target/release"
-PORT="${UULAN_SMOKE_PORT:-21999}"
+PORT="${LANLINK_SMOKE_PORT:-21999}"
 DIR="$ROOT/target/smoke"
 FRAMES=20
 
@@ -33,7 +33,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-for b in uulan-server uulan-host uulan-client; do
+for b in lanlink-server lanlink-host lanlink-client; do
   [ -x "$BIN/$b.exe" ] || [ -x "$BIN/$b" ] || fail "找不到 $BIN/$b —— 先 cargo build --release"
 done
 
@@ -41,7 +41,7 @@ rm -rf "$DIR"; mkdir -p "$DIR"
 DIR_N="$(native "$DIR")"
 
 say "1/5 启动中继（127.0.0.1:$PORT）"
-"$BIN/uulan-server.exe" --bind "127.0.0.1:$PORT" --state "$DIR_N/devices.json" >"$DIR/server.log" 2>&1 &
+"$BIN/lanlink-server.exe" --bind "127.0.0.1:$PORT" --state "$DIR_N/devices.json" >"$DIR/server.log" 2>&1 &
 SRV_PID=$!
 for _ in $(seq 1 50); do
   grep -q "已就绪" "$DIR/server.log" 2>/dev/null && break
@@ -51,7 +51,7 @@ grep -q "已就绪" "$DIR/server.log" || { cat "$DIR/server.log"; fail "中继�
 echo "  中继已就绪"
 
 say "2/5 启动被控端（lavfi 合成源，无需 X11）"
-UULAN_CONFIG="$DIR_N/host.json" "$BIN/uulan-host.exe" \
+LANLINK_CONFIG="$DIR_N/host.json" "$BIN/lanlink-host.exe" \
   --server "127.0.0.1:$PORT" \
   --capture "lavfi:testsrc2=size=320x240:rate=25@$FRAMES" \
   --name "冒烟被控端" >"$DIR/host.log" 2>&1 &
@@ -73,7 +73,7 @@ if grep -q "$PASSWORD" "$DIR/server.log"; then fail "中继日志里出现了访
 echo "  已确认中继日志中不含密码"
 
 say "3/5 控制端连接并解码（--json）"
-"$BIN/uulan-client.exe" \
+"$BIN/lanlink-client.exe" \
   --server "127.0.0.1:$PORT" \
   --device "$DEVICE" \
   --password "$PASSWORD" \
@@ -117,7 +117,7 @@ PY
 
 say "5/5 错误路径抽查（错密码必须被拒）"
 set +e
-"$BIN/uulan-client.exe" --server "127.0.0.1:$PORT" --device "$DEVICE" \
+"$BIN/lanlink-client.exe" --server "127.0.0.1:$PORT" --device "$DEVICE" \
   --password "wrongPass9" --frames 1 >"$DIR/bad.out" 2>&1
 BAD_RC=$?
 set -e

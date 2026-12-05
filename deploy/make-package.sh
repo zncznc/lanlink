@@ -34,9 +34,9 @@ NAME="lanlink-$VERSION-x86_64-linux"
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
 
-PKGS="-p uulan-server -p uulan-host"
-[ "$WITH_CLIENT" = 1 ] && PKGS="$PKGS -p uulan-client"
-[ "$WITH_GUI" = 1 ] && PKGS="$PKGS -p uulan-gui"
+PKGS="-p lanlink-server -p lanlink-host"
+[ "$WITH_CLIENT" = 1 ] && PKGS="$PKGS -p lanlink-client"
+[ "$WITH_GUI" = 1 ] && PKGS="$PKGS -p lanlink-gui"
 echo "==> 编译 $PKGS（原生，release）"
 ( cd "$ROOT" && cargo build --release $PKGS )
 

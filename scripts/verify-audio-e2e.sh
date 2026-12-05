@@ -12,22 +12,22 @@
 #
 # 用法：
 #   bash scripts/verify-audio-e2e.sh
-#   UULAN_SECONDS=10 UULAN_PORT=21997 bash scripts/verify-audio-e2e.sh
+#   LANLINK_SECONDS=10 LANLINK_PORT=21997 bash scripts/verify-audio-e2e.sh
 #
 # 退出码：0 = 通过；1 = 断言失败；2 = 环境问题（端口占用 / 进程没起来 / 没有 ffmpeg）。
 set -u
 
-PORT="${UULAN_PORT:-21993}"
-RUN_SECS="${UULAN_SECONDS:-8}"
+PORT="${LANLINK_PORT:-21993}"
+RUN_SECS="${LANLINK_SECONDS:-8}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-WORK="${UULAN_STAGE:-D:/uulan-bin/audio-$(date +%Y%m%d-%H%M%S)}"
+WORK="${LANLINK_STAGE:-D:/lanlink-bin/audio-$(date +%Y%m%d-%H%M%S)}"
 NO_COLOR=1
 export NO_COLOR
 
 mkdir -p "$WORK" || { echo "建不了 $WORK"; exit 2; }
-cp -f "$ROOT"/target/release/uulan-server.exe \
-      "$ROOT"/target/release/uulan-host.exe \
-      "$ROOT"/target/release/uulan-client.exe "$WORK"/ || { echo "拷二进制失败（上一轮还在跑？）"; exit 2; }
+cp -f "$ROOT"/target/release/lanlink-server.exe \
+      "$ROOT"/target/release/lanlink-host.exe \
+      "$ROOT"/target/release/lanlink-client.exe "$WORK"/ || { echo "拷二进制失败（上一轮还在跑？）"; exit 2; }
 echo "工作目录：$WORK  端口：$PORT  时长：${RUN_SECS}s"
 
 SERVER_PID=""; HOST_PID=""
@@ -37,7 +37,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-RUST_LOG=info "$WORK/uulan-server.exe" --bind "127.0.0.1:$PORT" \
+RUST_LOG=info "$WORK/lanlink-server.exe" --bind "127.0.0.1:$PORT" \
   --state "$WORK/devices.json" >"$WORK/server.log" 2>&1 &
 SERVER_PID=$!
 
@@ -46,7 +46,7 @@ for _ in $(seq 1 100); do
   sleep 0.1
 done
 
-RUST_LOG=info "$WORK/uulan-host.exe" --server "127.0.0.1:$PORT" --config "$WORK/host.json" \
+RUST_LOG=info "$WORK/lanlink-host.exe" --server "127.0.0.1:$PORT" --config "$WORK/host.json" \
   --capture "lavfi:testsrc2=size=640x480:rate=15" \
   --audio-source "lavfi:sine=frequency=440:sample_rate=48000" \
   --name audio-host --once >"$WORK/host.log" 2>&1 &
@@ -70,7 +70,7 @@ printf '%s\n' "$PW" > "$WORK/pw.txt"
 unset PW
 
 echo "设备 ID：$DEVICE（口令走文件，不上屏）"
-"$WORK/uulan-client.exe" --server "127.0.0.1:$PORT" --device "$DEVICE" \
+"$WORK/lanlink-client.exe" --server "127.0.0.1:$PORT" --device "$DEVICE" \
   --password-file "$WORK/pw.txt" --headless --seconds "$RUN_SECS" \
   --no-input --no-clipboard --audio --audio-save "$WORK/out.wav" \
   >"$WORK/client.log" 2>&1

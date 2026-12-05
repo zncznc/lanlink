@@ -10,27 +10,27 @@
 # 心跳条数与 FINAL 标记、传输耗时与两端 sha256、客户端收尾统计（连接数 / 上下行字节）。
 #
 # 用法：
-#   UULAN_DEVICE=<ID> UULAN_PWFILE=<口令文件> bash scripts/verify-forward-sshd-e2e.sh
-# 环境变量：UULAN_CLIENT / UULAN_SERVER / UULAN_SSH / UULAN_WORK / UULAN_LP（本地端口，默认 22922）
-#           UULAN_TICKS（心跳条数，默认 18）/ UULAN_TICK_EVERY（间隔秒，默认 30）
-#           UULAN_IDLE（静默秒数，默认 120）/ UULAN_MB（传输 MiB，默认 64）
+#   LANLINK_DEVICE=<ID> LANLINK_PWFILE=<口令文件> bash scripts/verify-forward-sshd-e2e.sh
+# 环境变量：LANLINK_CLIENT / LANLINK_SERVER / LANLINK_SSH / LANLINK_WORK / LANLINK_LP（本地端口，默认 22922）
+#           LANLINK_TICKS（心跳条数，默认 18）/ LANLINK_TICK_EVERY（间隔秒，默认 30）
+#           LANLINK_IDLE（静默秒数，默认 120）/ LANLINK_MB（传输 MiB，默认 64）
 # 退出码：0 = 全部断言通过；1 = 不达标；2 = 环境做不了（缺参 / sshd 没在听 / 端口被占）
 set -uo pipefail
 
-CLIENT=${UULAN_CLIENT:-/d/uulan-bin/uulan-client.exe}
-SERVER=${UULAN_SERVER:-192.168.223.15:21116}
-SSH=${UULAN_SSH:-ssh -o ConnectTimeout=12 kylin}
-WORK=${UULAN_WORK:-/d/uulan-bin}
-LP=${UULAN_LP:-22922}
-TICKS=${UULAN_TICKS:-18}
-TICK_EVERY=${UULAN_TICK_EVERY:-30}
-IDLE=${UULAN_IDLE:-120}
-MB=${UULAN_MB:-64}
-DEV=${UULAN_DEVICE:-}
-PWF=${UULAN_PWFILE:-}
+CLIENT=${LANLINK_CLIENT:-/d/lanlink-bin/lanlink-client.exe}
+SERVER=${LANLINK_SERVER:-192.168.223.15:21116}
+SSH=${LANLINK_SSH:-ssh -o ConnectTimeout=12 kylin}
+WORK=${LANLINK_WORK:-/d/lanlink-bin}
+LP=${LANLINK_LP:-22922}
+TICKS=${LANLINK_TICKS:-18}
+TICK_EVERY=${LANLINK_TICK_EVERY:-30}
+IDLE=${LANLINK_IDLE:-120}
+MB=${LANLINK_MB:-64}
+DEV=${LANLINK_DEVICE:-}
+PWF=${LANLINK_PWFILE:-}
 
-[ -n "$DEV" ] || { echo "FAIL 需要 UULAN_DEVICE=<设备 ID>"; exit 2; }
-[ -n "$PWF" ] && [ -s "$PWF" ] || { echo "FAIL 需要 UULAN_PWFILE=<口令文件>"; exit 2; }
+[ -n "$DEV" ] || { echo "FAIL 需要 LANLINK_DEVICE=<设备 ID>"; exit 2; }
+[ -n "$PWF" ] && [ -s "$PWF" ] || { echo "FAIL 需要 LANLINK_PWFILE=<口令文件>"; exit 2; }
 [ -x "$CLIENT" ] || { echo "FAIL 找不到控制端 $CLIENT（先 cargo build --release 再拷出工作区）"; exit 2; }
 mkdir -p "$WORK"
 
@@ -62,7 +62,7 @@ trap cleanup EXIT
 echo "== 0) 前置：真机 sshd 在听 127.0.0.1:22、本地端口空闲 =="
 LISTEN=$($SSH "ss -tln 2>/dev/null | awk '{print \$4}' | grep -c '127.0.0.1:22\|:22$'" 2>/dev/null | tr -d '\r' | tail -1)
 [ "${LISTEN:-0}" -ge 1 ] && ok "真机 sshd 在听 22（命中 $LISTEN 行）" || { echo "FAIL 真机 sshd 没在听 22"; exit 2; }
-netstat -ano 2>/dev/null | grep -q "127.0.0.1:$LP .*LISTENING" && { echo "FAIL 本地 $LP 已被占用，换 UULAN_LP"; exit 2; }
+netstat -ano 2>/dev/null | grep -q "127.0.0.1:$LP .*LISTENING" && { echo "FAIL 本地 $LP 已被占用，换 LANLINK_LP"; exit 2; }
 
 # 直连对照（绕过隧道）：隧道内外必须看到同一个 sshd，否则后面的话都不算数。
 DIRECT=$($SSH "hostname" 2>/dev/null | tr -d '\r' | tail -1)
@@ -91,11 +91,11 @@ $SSHT $REMOTE "for i in \$(seq 1 $TICKS); do echo tick \$i \$(date +%s); sleep $
 HB_PID=$!
 
 echo "== 4) 同隧道并发大流量：64 MiB 经 scp（SFTP 同一条新连接），sha256 逐字节 =="
-RFILE="/tmp/uulan-fwd-$TS.bin"
+RFILE="/tmp/lanlink-fwd-$TS.bin"
 HS=$($SSH "dd if=/dev/urandom of=$RFILE bs=1M count=$MB status=none && sha256sum $RFILE | cut -d' ' -f1" 2>/dev/null | tr -d '\r' | tail -1)
 [ -n "$HS" ] && ok "真机生成 $MB MiB 测试文件（sha 前缀 ${HS:0:12}）" || { echo "FAIL 真机造文件失败"; exit 1; }
-LFILE="$WORK/uulan-fwd-$TS.bin"
-LFILEN="$WORKN/uulan-fwd-$TS.bin"
+LFILE="$WORK/lanlink-fwd-$TS.bin"
+LFILEN="$WORKN/lanlink-fwd-$TS.bin"
 S0=$(date +%s%3N)
 scp -q -P $LP -i "$KEYF" -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$KH" "$REMOTE:$RFILE" "$LFILE" 2>/dev/null
 SCPRC=$?

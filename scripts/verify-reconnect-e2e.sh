@@ -13,24 +13,24 @@
 # 用法：
 #   bash scripts/verify-reconnect-e2e.sh              # headless，25 秒，第 8 秒打死中继
 #   bash scripts/verify-reconnect-e2e.sh window       # 开窗模式（要图形环境）
-#   UULAN_PORT=21992 UULAN_SECONDS=40 bash scripts/verify-reconnect-e2e.sh
+#   LANLINK_PORT=21992 LANLINK_SECONDS=40 bash scripts/verify-reconnect-e2e.sh
 #
 # 退出码：0 = 接回来了；1 = 断言失败；2 = 环境问题。
 set -u
 
 MODE="${1:-headless}"
-PORT="${UULAN_PORT:-21991}"
-RUN_SECS="${UULAN_SECONDS:-25}"
-KILL_AT="${UULAN_KILL_AT:-8}"
+PORT="${LANLINK_PORT:-21991}"
+RUN_SECS="${LANLINK_SECONDS:-25}"
+KILL_AT="${LANLINK_KILL_AT:-8}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-WORK="${UULAN_STAGE:-D:/uulan-bin/recon-$(date +%Y%m%d-%H%M%S)}"
+WORK="${LANLINK_STAGE:-D:/lanlink-bin/recon-$(date +%Y%m%d-%H%M%S)}"
 NO_COLOR=1
 export NO_COLOR
 
 mkdir -p "$WORK" || { echo "建不了 $WORK"; exit 2; }
-cp -f "$ROOT"/target/release/uulan-server.exe \
-      "$ROOT"/target/release/uulan-host.exe \
-      "$ROOT"/target/release/uulan-client.exe "$WORK"/ || { echo "拷二进制失败（上一轮还在跑？）"; exit 2; }
+cp -f "$ROOT"/target/release/lanlink-server.exe \
+      "$ROOT"/target/release/lanlink-host.exe \
+      "$ROOT"/target/release/lanlink-client.exe "$WORK"/ || { echo "拷二进制失败（上一轮还在跑？）"; exit 2; }
 echo "工作目录：$WORK  端口：$PORT  模式：$MODE  时长：${RUN_SECS}s  第 ${KILL_AT}s 打死中继"
 
 SERVER_PID=""; HOST_PID=""; CLIENT_PID=""
@@ -42,7 +42,7 @@ cleanup() {
 trap cleanup EXIT
 
 start_server() {
-  RUST_LOG=info "$WORK/uulan-server.exe" --bind "127.0.0.1:$PORT" \
+  RUST_LOG=info "$WORK/lanlink-server.exe" --bind "127.0.0.1:$PORT" \
     --state "$WORK/devices.json" >>"$WORK/server.log" 2>&1 &
   SERVER_PID=$!
   for _ in $(seq 1 100); do
@@ -54,7 +54,7 @@ start_server() {
 
 start_server || { echo "服务器没起来"; exit 2; }
 
-RUST_LOG=info "$WORK/uulan-host.exe" --server "127.0.0.1:$PORT" --config "$WORK/host.json" \
+RUST_LOG=info "$WORK/lanlink-host.exe" --server "127.0.0.1:$PORT" --config "$WORK/host.json" \
   --capture "lavfi:testsrc2=size=1280x720:rate=30" --name e2e-host \
   >"$WORK/host.log" 2>&1 &
 HOST_PID=$!
@@ -79,7 +79,7 @@ if [ "$MODE" = "headless" ]; then
   ARGS+=(--headless --save-frame "$WORK/after.ppm")
 fi
 
-RUST_LOG=info "$WORK/uulan-client.exe" "${ARGS[@]}" >"$WORK/client.log" 2>&1 &
+RUST_LOG=info "$WORK/lanlink-client.exe" "${ARGS[@]}" >"$WORK/client.log" 2>&1 &
 CLIENT_PID=$!
 
 sleep "$KILL_AT"

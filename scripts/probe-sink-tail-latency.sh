@@ -14,7 +14,7 @@
 set -u
 
 TS=$(date +%Y%m%d-%H%M%S)
-WORK="/tmp/uulan-tail-probe.$TS"
+WORK="/tmp/lanlink-tail-probe.$TS"
 TONE_HZ="${PROBE_TONE_HZ:-440}"
 TONE_SECS="${PROBE_SECONDS:-3}"
 mkdir -p "$WORK" || { echo "建不了 $WORK"; exit 2; }
@@ -156,7 +156,7 @@ probe_cfg() { # $1=名字 $2...=aplay 之后的参数（无参数时用生产参
 }
 
 echo "== 各播放参数的末端段（同一台架、同一轮口径）=="
-# 生产现行参数（uulan-media::playback::player_candidates）
+# 生产现行参数（lanlink-media::playback::player_candidates）
 probe_cfg prod-current -t raw -f S16_LE -c 2 -r 48000
 # 显式小缓冲（微秒）：ALSA 的 -B=buffer time、-F=period time
 probe_cfg b100f25  -B 100000 -F 25000  -t raw -f S16_LE -c 2 -r 48000

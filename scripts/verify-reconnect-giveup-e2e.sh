@@ -2,7 +2,7 @@
 # 验「重连次数用尽 → 非 0 退出」这条路径（真机 + 真网络，无人值守可跑）。
 #
 # 为什么需要它：这条路径以前只在单测与本机 e2e 里走过；真机上「中继长时间不回来」既不好造、
-# 又容易把机器留在坏状态。做法：用测试台自己的中继（真机上另起的 uulan-server，不是正式服务），
+# 又容易把机器留在坏状态。做法：用测试台自己的中继（真机上另起的 lanlink-server，不是正式服务），
 # 会话跑起来之后把它 kill 掉，客户端 `--reconnect 1` 只试一次 → 必然放弃。
 #
 # 断言（headless 也要能把失败说出口，否则夜批分不清「跑完了」和「画面早冻住」）：
@@ -11,17 +11,17 @@
 #   3. 统计段照旧打印（说明是「有画面、后来断了」，不是「一次都没连上」）
 #
 # 用法：bash scripts/verify-reconnect-giveup-e2e.sh
-# 环境变量：UULAN_CLIENT / UULAN_SSH / UULAN_APP_PORT
+# 环境变量：LANLINK_CLIENT / LANLINK_SSH / LANLINK_APP_PORT
 # 退出码：0 = 全部断言通过；1 = 不达标
 set -uo pipefail
 
-SSH=${UULAN_SSH:-ssh -o ConnectTimeout=12 kylin}
-SCP=${UULAN_SCP:-scp -q}
-CLIENT=${UULAN_CLIENT:-/d/uulan-bin/uulan-client.exe}
-SERVER=${UULAN_SERVER:-192.168.223.15}
-PORT=${UULAN_APP_PORT:-21995}
+SSH=${LANLINK_SSH:-ssh -o ConnectTimeout=12 kylin}
+SCP=${LANLINK_SCP:-scp -q}
+CLIENT=${LANLINK_CLIENT:-/d/lanlink-bin/lanlink-client.exe}
+SERVER=${LANLINK_SERVER:-192.168.223.15}
+PORT=${LANLINK_APP_PORT:-21995}
 HERE=$(cd "$(dirname "$0")" && pwd)
-OUT=${UULAN_OUT:-$TMPDIR/uulan-giveup.log}
+OUT=${LANLINK_OUT:-$TMPDIR/lanlink-giveup.log}
 
 pass=0; fail=0
 ok()  { pass=$((pass+1)); echo "  PASS $1"; }
@@ -30,7 +30,7 @@ bad() { fail=$((fail+1)); echo "  FAIL $1"; }
 tmpms=${TMPDIR:-/tmp}
 mkdir -p "$tmpms"
 tmpwin=$(cygpath -m "$tmpms" 2>/dev/null || echo "$tmpms")
-PW="$tmpwin/uulan-giveup-pw.txt"
+PW="$tmpwin/lanlink-giveup-pw.txt"
 
 cleanup() {
   rm -f "$PW" "${RCFILE:-/nonexistent}"
@@ -46,14 +46,14 @@ echo "== 1) 起测试台（真机 Xvfb :99 + 独立中继 $PORT）=="
 UP=$($SSH "bash /tmp/remote-xvfb-testbed.sh up" 2>&1)
 DEV=$(printf '%s\n' "$UP" | awk '/^DEVICE /{print $2}' | tail -1)
 [ -n "${DEV:-}" ] || { echo "FAIL 测试台没起来"; printf '%s\n' "$UP" | tail -5; exit 1; }
-$SSH "python3 -c \"import json;print(json.load(open('/tmp/uulan-input-app/host.json'))['password'])\"" \
+$SSH "python3 -c \"import json;print(json.load(open('/tmp/lanlink-input-app/host.json'))['password'])\"" \
   2>/dev/null | tr -d '\r' | tail -1 > "$PW"
 [ -s "$PW" ] || { echo "FAIL 没拿到口令"; exit 1; }
 echo "  设备 ID=$DEV（口令只落文件，不上屏）"
 
 echo "== 2) 跑 headless 会话（--reconnect 1），等真出画面 =="
 : > "$OUT"
-RCFILE="$tmpms/uulan-giveup-rc.txt"
+RCFILE="$tmpms/lanlink-giveup-rc.txt"
 rm -f "$RCFILE"
 # 退出码由包着客户端的那层子 shell 写文件：`wait` 只能等自己的子进程，另起一个 shell 去 wait 会
 # 报 "pid ... is not a child of this shell"（第一版就这么踩了，RC 变成 127）。
@@ -70,7 +70,7 @@ done
 grep -c '^第 [0-9]* 帧' "$OUT" | sed 's/^/  已出画面帧行数：/'
 
 echo "== 3) 把测试台中继 kill 掉（客户端应只重试一次就放弃）=="
-$SSH "kill \$(cat /tmp/uulan-input-app/server.pid)" >/dev/null 2>&1
+$SSH "kill \$(cat /tmp/lanlink-input-app/server.pid)" >/dev/null 2>&1
 $SSH "ss -lnt | grep -q $PORT && echo 'FAIL 中继还在监听' || echo '  中继已停'" 2>/dev/null | sed 's/^/  /'
 
 RC=""

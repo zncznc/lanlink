@@ -14,19 +14,19 @@
 # 漏任何一条绝对坐标，对面指针就会跳到映射位置、事件数也会多出来。
 #
 # 用法：bash scripts/verify-capture-e2e.sh
-# 环境变量：UULAN_CLIENT（本地控制端 exe）/ UULAN_SSH / UULAN_APP_PORT / UULAN_PYTHON
-#           （UULAN_PYTHON 必须是**原生** Windows python：注入器路径已换好 D:/ 形式）
+# 环境变量：LANLINK_CLIENT（本地控制端 exe）/ LANLINK_SSH / LANLINK_APP_PORT / LANLINK_PYTHON
+#           （LANLINK_PYTHON 必须是**原生** Windows python：注入器路径已换好 D:/ 形式）
 # 退出码：0 = 全部判据通过；1 = 有判据不达标
 set -uo pipefail
 
-SSH=${UULAN_SSH:-ssh -o ConnectTimeout=12 kylin}
-SCP=${UULAN_SCP:-scp -q}
-CLIENT=${UULAN_CLIENT:-/d/uulan-bin/uulan-client.exe}
-PYTHON=${UULAN_PYTHON:-python}
-SERVER=${UULAN_SERVER:-192.168.223.15}
-PORT=${UULAN_APP_PORT:-21995}
-SECS=${UULAN_CAPTURE_SECS:-18}
-KEEP=${UULAN_KEEP_TESTBED:-0}
+SSH=${LANLINK_SSH:-ssh -o ConnectTimeout=12 kylin}
+SCP=${LANLINK_SCP:-scp -q}
+CLIENT=${LANLINK_CLIENT:-/d/lanlink-bin/lanlink-client.exe}
+PYTHON=${LANLINK_PYTHON:-python}
+SERVER=${LANLINK_SERVER:-192.168.223.15}
+PORT=${LANLINK_APP_PORT:-21995}
+SECS=${LANLINK_CAPTURE_SECS:-18}
+KEEP=${LANLINK_KEEP_TESTBED:-0}
 HERE=$(cd "$(dirname "$0")" && pwd)
 
 pass=0; fail=0
@@ -36,8 +36,8 @@ bad() { fail=$((fail+1)); echo "  FAIL $1"; }
 tmpms=${TMPDIR:-/tmp}
 mkdir -p "$tmpms"
 tmpwin=$(cygpath -m "$tmpms" 2>/dev/null || echo "$tmpms")
-PW="$tmpwin/uulan-capture-pw.txt"
-LOG="$tmpwin/uulan-capture-client.log"
+PW="$tmpwin/lanlink-capture-pw.txt"
+LOG="$tmpwin/lanlink-capture-client.log"
 CLPID=""
 
 cleanup() {
@@ -73,7 +73,7 @@ UP=$($SSH "bash /tmp/remote-xvfb-testbed.sh up" 2>&1)
 echo "$UP" | sed 's/^/  /'
 DEV=$(printf '%s\n' "$UP" | awk '/^DEVICE /{print $2}' | tail -1)
 [ -n "${DEV:-}" ] || { echo "FAIL 测试台没起来（没拿到设备 ID）"; exit 1; }
-$SSH "python3 -c \"import json;print(json.load(open('/tmp/uulan-input-app/host.json'))['password'])\"" \
+$SSH "python3 -c \"import json;print(json.load(open('/tmp/lanlink-input-app/host.json'))['password'])\"" \
   2>/dev/null | tr -d '\r' | tail -1 > "$PW"
 [ -s "$PW" ] || { echo "FAIL 没拿到口令"; exit 1; }
 
@@ -108,7 +108,7 @@ fi
 sleep 2   # 会话彻底就绪（首帧、SystemState 都到齐）再注入
 
 echo "== 4) SendInput 注入 3×(80,-50)（与硬件同源、走真实 OS 输入队列）=="
-# UULAN_PYTHON 是**原生** Windows python —— 它只认 D:/... 不认 /d/...（本仓库坑 4，第 N 次踩）。
+# LANLINK_PYTHON 是**原生** Windows python —— 它只认 D:/... 不认 /d/...（本仓库坑 4，第 N 次踩）。
 SEND_PY="$HERE/capture-sendinput.py"
 SEND_PY_NATIVE=$(cygpath -m "$SEND_PY" 2>/dev/null || echo "$SEND_PY")
 INJ=$($PYTHON "$SEND_PY_NATIVE" 80 -50 3 0.4 2>&1)

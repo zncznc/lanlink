@@ -1,4 +1,4 @@
-# uulan —— 内网（物理隔离）远程桌面系统 · 设计文档
+# lanlink —— 内网（物理隔离）远程桌面系统 · 设计文档
 
 > 目标：在**完全无法访问公网**的内网里，给**银河麒麟 V10 SP1 x86_64** 做一套「UU 远程」级别的远控：
 > 远程桌面 / 键鼠 / 剪贴板 / 文件传输 / 终端 / 端口映射，
@@ -63,7 +63,7 @@
 
 ```
                         ┌──────────────────────────────┐
-                        │  uulan-server（中继/信令）    │
+                        │  lanlink-server（中继/信令）    │
                         │  · 设备注册表 (device_id)      │
                         │  · 在线状态 / 配对             │
                         │  · 字节级盲转发（看不懂内容）   │
@@ -72,7 +72,7 @@
                   注册/保活(出) │              │ 查找/配对(出)
                                 │              │
                      ┌──────────┴───┐    ┌─────┴────────────┐
-                     │ uulan-host   │    │ uulan-client     │
+                     │ lanlink-host   │    │ lanlink-client     │
                      │ (麒麟 被控)   │    │ (麒麟 / Windows) │
                      │ ·X11 采集     │    │ ·winit 窗口       │
                      │ ·FFmpeg 编码  │    │ ·FFmpeg 解码      │
@@ -92,10 +92,10 @@
 
 三条连接走同一个 `session_token` 配对，server 端只做字节管道（`tokio::io::copy_bidirectional`）。
 
-**直连模式**（可选）：`uulan-client --direct <host>:<port>` 直接连被控端，不经过 server。
+**直连模式**（可选）：`lanlink-client --direct <host>:<port>` 直接连被控端，不经过 server。
 适合只有两台机器、或 server 不方便部署的场景。
 
-## 5. 协议设计（`crates/uulan-protocol`）
+## 5. 协议设计（`crates/lanlink-protocol`）
 
 ### 5.1 帧格式
 
@@ -226,10 +226,10 @@ C→H  {"type":"power","action":"lock"|"reboot"|"shutdown"|"logout"}
 
 - `video_focus`（区域画质）—— x264 的 `zones` 是**按帧号的时间区间**，空间区域不存在这个机理
   （六种写法含 x264 文档示例全部实测被 libx264 拒绝）。真要「某块区域更清楚」得走双流合成或 x265 空间 zones，独立里程碑项。
-- `clip_offer`（先声明再拉正文）—— 拉取消息从未定义；现行完整机制是 `uulan-clip` 的
+- `clip_offer`（先声明再拉正文）—— 拉取消息从未定义；现行完整机制是 `lanlink-clip` 的
   `MAX_TEXT_BYTES = 192 KiB` 上限 + `skipped_oversize` 如实计数（已有测试钉住）。
 
-反例钉在 `uulan-protocol::tests::adjudicated_dead_messages_do_not_parse`：这两句 json 两个方向都必须解不出来。
+反例钉在 `lanlink-protocol::tests::adjudicated_dead_messages_do_not_parse`：这两句 json 两个方向都必须解不出来。
 证据与判读全部在 `docs/milestones/死消息裁决-2026-11-16.txt`。
 
 **复点（2026-11-17 夜批）**：口径从「两端 match 表里出没出现过」升级为「**构造点存在不存在**」——
@@ -249,25 +249,25 @@ H2C 20/20 与其余 C2H 17/18 复点全部双向齐全。
 - 密码校验在**被控端**做，错 5 次锁 60 秒（指数退避），失败只记日志、不打印密码。
 - 支持一次性临时验证码（用一次即失效 / 或按配置每小时刷新）。
 
-第二阶段（**M6 已实现**，见 `crates/uulan-protocol/src/crypto.rs`）：
+第二阶段（**M6 已实现**，见 `crates/lanlink-protocol/src/crypto.rs`）：
 - **只在 control 通道**上、`Hello` 之前做一次握手：
   `CryptoHello{eph_c, nonce_c}` → `CryptoHello{eph_h, nonce_h}` → 双方各自算
-  `K = HKDF-SHA256(X25519(eph_priv, peer_pub), salt=nonce_c||nonce_h, info="uulan-session-v1")`，
+  `K = HKDF-SHA256(X25519(eph_priv, peer_pub), salt=nonce_c||nonce_h, info="lanlink-session-v1")`，
   并用 SHA-256 把两个公钥 + 两个随机数绑成「转录哈希」。
-- **video / bulk 不重复握手**：用 `HKDF(K, "uulan-ch-v1"||通道||方向)` 派生子密钥。
+- **video / bulk 不重复握手**：用 `HKDF(K, "lanlink-ch-v1"||通道||方向)` 派生子密钥。
   省一次往返（视频要尽快出首帧），而且三条连接本来就都过同一个中继，各握一次不会更安全。
   方向分开派生（c→h / h→c 不同密钥），所以两个方向的记录计数器可以各自从 0 起而不会撞 nonce。
 - 之后每条连接的**每个帧**用 `ChaCha20-Poly1305` 加密：nonce = 连接内单调计数器（64 位），
-  AAD 绑了 `"uulan-rec-v1"||通道号`（把视频帧塞进控制通道会直接解密失败）。
-- 口令证明改为 `HMAC-SHA256(K, "uulan-auth-v1"||标签||转录哈希||口令)`，**双向**：
-  控制端发 `uulan-auth-c1` 标签证明自己知道口令；被控端在 `AuthOk` 里回 `uulan-auth-h1` 标签的证明，
+  AAD 绑了 `"lanlink-rec-v1"||通道号`（把视频帧塞进控制通道会直接解密失败）。
+- 口令证明改为 `HMAC-SHA256(K, "lanlink-auth-v1"||标签||转录哈希||口令)`，**双向**：
+  控制端发 `lanlink-auth-c1` 标签证明自己知道口令；被控端在 `AuthOk` 里回 `lanlink-auth-h1` 标签的证明，
   控制端**必须校验**（不校验的话，中继可以冒充被控端收走所有键盘与文件）。
-- 结果：`server` 即使被拿下，抓到的也只是密文 —— 见 `crates/uulan-client/tests/crypto_mitm.rs`
+- 结果：`server` 即使被拿下，抓到的也只是密文 —— 见 `crates/lanlink-client/tests/crypto_mitm.rs`
   的实测（代理记录 10978 字节，两个方向都找不到 canary 明文）。
 
 > 关键是这套东西是**分层叠加**的：加密贴着 `frame` 层做，
 > `SecReader`/`SecWriter` 实现了 `AsyncRead`/`AsyncWrite`，所以
-> `uulan-bulk`、`uulan-fs`、终端、剪贴板、视频泵的业务代码一行都没改。
+> `lanlink-bulk`、`lanlink-fs`、终端、剪贴板、视频泵的业务代码一行都没改。
 
 **这一层没有解决的（照实写）**：
 - **主动 MITM 的中继**可以各连各的握手，于是它同时知道两份 K；这时它拿到的 `Auth` 是一个
@@ -302,27 +302,27 @@ H2C 20/20 与其余 C2H 17/18 复点全部双向齐全。
 ## 7. 工程结构
 
 ```
-uulan/
+lanlink/
 ├─ Cargo.toml                  # workspace
 ├─ docs/
 │  ├─ DESIGN.md                # 本文件
 │  ├─ DEPLOY-KYLIN.md          # 麒麟被控端安装/开机自启
 │  └─ PROTOCOL.md              # 协议细节（从本文件拆出后维护）
 ├─ crates/
-│  ├─ uulan-protocol/          # 帧编解码、消息类型、端到端加密层（crypto.rs：握手 + AEAD 记录层）
-│  ├─ uulan-server/            # 中继/信令，bin: uulan-server
-│  ├─ uulan-host/              # 被控端，bin: uulan-host（Linux only）
-│  ├─ uulan-client/            # 控制端，bin: uulan-client（Windows + Linux）
-│  ├─ uulan-clip/              # 剪贴板：平台无关的去重状态机 + Win32/X11 后端
-│  ├─ uulan-bulk/              # bulk 连接的多路复用（读分派 / 写串行 / 每流一个任务）
-│  └─ uulan-x11/               # X11 采集参数、输入注入、剪贴板（host 专用，隔离平台代码）
+│  ├─ lanlink-protocol/          # 帧编解码、消息类型、端到端加密层（crypto.rs：握手 + AEAD 记录层）
+│  ├─ lanlink-server/            # 中继/信令，bin: lanlink-server
+│  ├─ lanlink-host/              # 被控端，bin: lanlink-host（Linux only）
+│  ├─ lanlink-client/            # 控制端，bin: lanlink-client（Windows + Linux）
+│  ├─ lanlink-clip/              # 剪贴板：平台无关的去重状态机 + Win32/X11 后端
+│  ├─ lanlink-bulk/              # bulk 连接的多路复用（读分派 / 写串行 / 每流一个任务）
+│  └─ lanlink-x11/               # X11 采集参数、输入注入、剪贴板（host 专用，隔离平台代码）
 ├─ deploy/                     # M5：现场部署（离线包 + systemd 单元 + 安装/卸载脚本）
-   ├─ install.sh               # 系统装（root，/opt/uulan）或 --userland（无 root，~/.local/uulan）
+   ├─ install.sh               # 系统装（root，/opt/lanlink）或 --userland（无 root，~/.local/lanlink）
    ├─ uninstall.sh             # 对称；--purge 连配置一起删
-   ├─ make-package.sh          # 原生编译 → uulan-<ver>-x86_64-linux.tar.gz
-   ├─ uulan-wait-x.sh          # 等 :0 就绪（ExecStartPre），超时交给 Restart 再等
+   ├─ make-package.sh          # 原生编译 → lanlink-<ver>-x86_64-linux.tar.gz
+   ├─ lanlink-wait-x.sh          # 等 :0 就绪（ExecStartPre），超时交给 Restart 再等
    ├─ README.md                # 现场三步装 + 验收 + 已知限制
-   └─ systemd/                 # uulan-server（系统）/ uulan-server.user / uulan-host（用户）
+   └─ systemd/                 # lanlink-server（系统）/ lanlink-server.user / lanlink-host（用户）
 └─ tools/
    ├─ xvfb-test.sh             # 在无头 Linux 上用 Xvfb 起一个假的麒麟桌面来测
    └─ smoke-local.sh           # 本机冒烟（含 CLI、配置落盘）
@@ -341,56 +341,56 @@ uulan/
 | 阶段 | 状态 | 交付 | 验收标准（实际达成的） |
 |---|---|---|---|
 | **M1 骨架** | ✅ | workspace 能编译；protocol 单测过；server 能注册设备并配对转发 | `cargo test` 全绿；本机起 server，两端能配对三条通道并盲转发 |
-| **M2 能看见** | ✅ | 被控端采集编码、控制端解码；端到端视频通路 | 进程内端到端测试全绿；**并在真麒麟 V10 SP1 上跑通**：Windows 控制端看到 1920x1080 真实桌面，首帧 216ms、零丢帧、画面与实机截图相关系数 0.9995。**2026-10-24 补：麒麟控制端也过了同一套验收** —— `uulan-client` 在真机上编得出来（见 M5 小节），headless 29.7 fps / 首帧 256ms / 丢帧 0 / 相关系数 0.9998、MAE 0.50%，开窗 15 s `painted=870` |
+| **M2 能看见** | ✅ | 被控端采集编码、控制端解码；端到端视频通路 | 进程内端到端测试全绿；**并在真麒麟 V10 SP1 上跑通**：Windows 控制端看到 1920x1080 真实桌面，首帧 216ms、零丢帧、画面与实机截图相关系数 0.9995。**2026-10-24 补：麒麟控制端也过了同一套验收** —— `lanlink-client` 在真机上编得出来（见 M5 小节），headless 29.7 fps / 首帧 256ms / 丢帧 0 / 相关系数 0.9998、MAE 0.50%，开窗 15 s `painted=870` |
 | **M2.5 画好** | ✅ | 窗口 ✅；**键鼠注入 ✅（两端已接，本机全链路 + 真机 XTest 实测；捕获模式 `--capture`/F8 见 M4 行 2026-11-17 格）**；**实测帧率上报 ✅**；**剪贴板文本双向 ✅（本机全链路 + 真 Win32；X11 后端已在真机与外部 X 客户端双向验过）**；**分辨率变化重建解码器 ✅（两端都做了；本机全链路 + 2026-11-01 真机实测：会话中途改分辨率不断线、相关系数 0.9999/0.9997；**同会话内键鼠落点跟着换代实测已验（2026-11-13 真机，`--inject-live` + `xdotool` 独立判据，23 断言全过，见 `docs/milestones/分辨率换代落点跟随-真机-2026-11-13.txt`）；**换代黑屏一拍：0 次空白全黑**（2026-11-13 真机，20 ms `PrintWindow` 抓帧两轮 3400 采样，见 `docs/milestones/窗口换代黑屏-真机-2026-11-13.txt`）**；**显示器选屏（多屏 `x11::显@N`，2026-11-14）本机全链路 ✅（473/0、真链路区域跟随测试双向挪原点），**真机验收已通过（2026-11-16 机器回线后补验：21 通过 / 0 失败 / 0 跳过，退出码 0）；2026-11-18 复跑又一次 21/0/0，而且因两块输出口都被拔空，C 段走的是**另一条**降级分支（`按整帧缓冲抓`，已连接 0 块）——于是「1 块已连接→退回第一块」与「0 块→按整帧缓冲抓」两条现网形态都实测过了，见 `docs/milestones/显示器选屏-现网空表-2026-11-18.txt`**：Xvfb :97 合成双屏钉机制（@1 抓右半块 `1024 0 1024 768`、落点 = 区域内 (512,384) + 原点 (1024,0)、反面对照否掉「忘加原点」的 (512,384)、存帧与右半截图相关 **0.9991** 而与左半只 0.7266），真 :0 钉现网降级（`[WARN] 显示器1 不存在（已连接只有 1 块）—— 退回第一块`、0 个 `[FAIL]`、存帧 = 整帧缓冲 1920x1080 且与 :0 截图相关过线）；物理双屏枚举这台机器永远造不出，按「合成布局验机理、现网验降级」口径。补验同时暴露并修掉 **5 个验收脚本自身的 bug**（`~` 被本地展开、同一行 `local` 互相引用、C 段命令串多一个重定向、`grep -c ｜｜ echo 9` 把 0 变哨兵、收尾判据自匹配），见 `docs/milestones/显示器选屏-真机-2026-11-16.txt`；教训是**被 SKIP 的分支等于没验，藏在其后的 bug 会长期以「未验」的名义潜伏**，见「显示器选屏」小节与 `docs/milestones/显示器选屏-2026-11-14.txt`** | 能远程操作并双向粘文字、被控端换分辨率后画面自动跟上。真机实测见 `docs/milestones/M3-M4-真机-2026-10-23.txt`（XTest 注入：指针落点精确、keysym 正确、滚轮=按钮5、autorepeat 已还原；X11 剪贴板：与独立 X 客户端双向互通）；**画面参数热更新 ✅（2026-10-30，真机验）**：控制端 `--quality/--bitrate/--fps/--scale` → `C2H::VideoSet` → 被控端当场重启编码器（这条路的被控端一半早就写好了，控制端从来没发过）。 真机：`--quality fast` 码率 9743→**1002 kbps**、`--fps 15` 实测 **15.00 fps**、 `--scale 0.5` 出 **960x540** 帧（与整屏截图盒式降采样相关 **0.9951** / MAE 0.83%）、 带参数跑完再来默认会话回到 1920x1080/30fps（参数不粘滞）。 同一改动修掉「缩放编码必花屏」：`VideoCfg` 新增 `enc_w/enc_h`（编码画幅）与屏幕尺寸分开， 解码器按编码画幅起、输入换算仍按屏幕尺寸 |
 | **M3 能操作** | ✅ | XTest 注入 + 按键连发处理；`--inject` 脚本化注入（可无人值守验）；uinput 兜底仍未做（**阻塞条件已查明，2026-11-18**：真机 `/dev/uinput` 是 `crw------- root root`、`mis` 不在 `input` 组、模块也没加载 —— 现在写这个后端在这台机器上一次都跑不起来，按「被 SKIP 的分支等于没验」的纪律不写；解锁需一次 root 加 udev 规则让 input 组可写，或让被控端以 root 跑（与「被控端必须以桌面用户跑才能拿 :0」冲突，不建议）。XTest 在真机上全绿，所以这条是鲁棒性储备不是功能缺口） | **真机已验**（2026-10-23）：`--inject` 走真链路 → 被控端 XTest → 真 X 服务器；用 `xev`/`xdotool` 当独立判据，坐标/键位/按钮号/配对全对（当次验在另起的 `Xvfb :99` 上）。**同一轮夜间批补验**：`--inject move:640,400` 直接打到真 `:0`，`xdotool getmouselocation` 读到 `x:640 y:400`（注入前 1901,0，已还原）。限制：`:0` 被 UKUI 锁屏挡着 —— **锁屏门禁已真机端到端验过（2026-10-27：被控端首帧报 `locked=true has_desktop=true`、控制端不发键鼠、被控端 `events=0 dropped_locked=0`、真机 xev 独立判据 0 事件）**；**往应用里打字/拖拽已验（2026-10-30，真机 :99）**：Xvfb :99 + xev 独立判据 + 真 Windows 控制端沿真实链路 `--inject type:hello / down+drag / type:中文` → xev 收到 5 个 KeyPress（keysym h e l l o）、ButtonPress×2 / ButtonRelease×2、按住左键的 MotionNotify（state 0x100，(310,250)→(400,310)）、以及动态 Unicode keycode 上的 `U4E2D/U6587`（XLookupString 给出 UTF-8 `e4b8ad/e69687`）；被控端 `events=17 inject_errors=0 dropped_locked=0`、收尾还原键盘映射与 autorepeat。脚本 `scripts/verify-input-app-e2e.sh`（11 断言全过，锁不锁屏都能跑）。**物理 :0 上的键盘/拖拽已验（2026-10-31，真机解锁态）**：`scripts/verify-input-e2e.sh` 4 通过 / 0 失败，独立判据是同一台机器上的 `xev` —— KeyPress=5（keysym 依次 h e l l o）、ButtonPress=2、ButtonRelease=2、MotionNotify=3（按住左键的拖拽移动），打的是用户看得见的真桌面（不是 Xvfb）。**2026-11-02 又在物理 :0 上验了一次（v4 协议）**：`scripts/verify-input-e2e.sh` 4 通过 / 0 失败 —— xev 独立判据 KeyPress=5（h/e/l/l/o）/ ButtonPress=2 / ButtonRelease=2 / MotionNotify=3，控制端 17 条帧「未送出 0 / 被控端拒绝 0」；同一轮先撞上 `ProtoMismatch 服务端协议 v4，控制端 v3`（手上 10-27 编的旧客户端），从 HEAD 重编 v4 控制端（1m23s、零警告、3,530,240 字节）后一次通过 —— 这条同时正面验了「不兼容要明确报错、不许挂住」。见 `docs/milestones/真机打字拖拽-2026-11-02.txt`。见 `docs/milestones/M3-真机输入与剪贴板跨机-2026-10-31.txt`。前提：屏幕得先解锁（UKUI 屏保曾自锁 4 天，`mis` 身份 `pkill -x ukui-screensaver-dialog` / `-default` 即可解开，不需要 root） |
-| **M4 工具齐全** | ✅ | **文件传输 ✅**（列/取/送/建/删/改名/哈希 + 路径沙箱 + sha256，真二进制实测 6 MiB 往返一致）；**端口映射 ✅**（bulk 多路复用 + `--forward`，真二进制实测 256 KiB 单流 + 两条并发流逐字节一致；**真机 2026-11-13：过本机 sshd 的 SSH 长连接 ≥11 分钟不断线（心跳首尾实测 660 s，含 120 s 纯静默），64 MiB 经隧道 80.1 MiB/s 拉回 sha256 一致，15 断言全过**）；**终端（PTY）✅ 本机全链路 + 真机 Linux 侧**（真 `/dev/pts`、termios 默认、winsize 下发、退出码 7 原样回来、SIGHUP→SIGKILL 升级日志）；**终端尺寸跟随 ✅（2026-10-25，真机验：本地窗口变了远端 PTY 跟着变）**；**目录树传输 ✅（2026-10-26：`--put-tree` / `--get-tree`，真机双向 6/6 逐文件 sha256 一致）**、**Windows 控制端控制台原始模式 ✅（2026-10-31：真 ConPTY + 真 cmd.exe 端到端，单键不再等回车、Ctrl-C 打到远端）**、**终端会话清单 `--terms` 两端接线 ✅（2026-11-15：同连接 `list()` 看得见自己开的会话、独立连接清单必为空 —— 作用域钉进断言；纯函数 5 + 真链路 1 + 真 exe 冒烟 3，全过；**真机验收通过（2026-11-16 夜批）**：真机 terms_path 测试 1/1，麒麟自编控制端现网 `--terms` 如实回「远端当前没有终端会话」rc=0、`--terms --json` 出 `[]` —— 独立进程清单必空是**老实答案**不是 bug，作用域在真机复现无歧义）**、**相对移动发送半边接线 ✅（2026-11-17：`C2H::MouseMoveRel` 接收半边自 M2.5 就在，缺的是控制端构造点 —— 点名口径从「match 存在」改为「构造点存在」后抓到；`--inject moverel:DX,DY` + 尺寸无关性钉进单测 + 真机 Xvfb :99 xdotool 判据 13/13，见 `docs/milestones/相对移动发送半边接线-2026-11-17.txt`）、**鼠标捕获模式两端接线 ✅（2026-11-17 05:00 夜批：`--capture` 把本地指针锁进窗口并隐藏光标，移动改发相对增量原样上线 —— moverel 传输层就此兑现；纯状态机 5 条单测钉「不掺画幅换算 / 亚像素残余欠账必还 / 超 ±10000 拆条不夹掉」；F8 本地开关不转发；抓握失败绝不带病宣称在捕获；**真机 e2e 11 通过 / 0 失败**：SendInput（与硬件同源进 raw input）3×(80,-50) → xdotool 判据增量 (240,-150) 一字不差、被控端 events=3 **恰好等于注入次数**（抓握自造的 WM_MOUSEMOVE 零泄漏）、同会话 537 AU / 丢帧 0 / 首帧 222 ms；现网回归 355 帧 / 丢帧 0 / 首帧 231 ms / 相关 0.9986；**F8 真键盘路径已验（2026-11-18 14:40，Windows 解锁后）：`scripts/verify-capture-f8-e2e.sh` 7 通过 / 0 失败、退出码 0** —— SendInput 注入 VK 0x77（两次都 sent=2/2）后，日志「捕获模式已开启/已关闭」按序出现，**窗口标题里的「· 捕获模式（F8 退出）」后缀跟着消失又回来**（标题是独立于日志的第二判据），全程没有「指针锁定失败」。此前它卡在**这台 Windows 会话自己锁屏**（前台窗口=`Windows 默认锁屏界面`，锁屏会话不接受前台切换，ALT 技巧/AttachThreadInput/SwitchToThisWindow 三条兜底全无效 —— 当时误记成「夜批保证不了窗口焦点」，其实是环境问题，不是 winit 策略问题），见 `docs/milestones/判据加固与阻塞取证-2026-11-18.txt`；见 `docs/milestones/鼠标捕获模式两端接线-2026-11-17.txt`）、**电源动作两端接线 ✅（2026-11-16：`C2H::Power`/`H2C::PowerState`，默认全拒绝 + `power_allow` 必须显式放开、放行也只在名单内；采纳/拒绝/失败**必回话**，退出码与 stderr 尾部原样回线上；纯函数 15（被控端 11 + 控制端 4）+ 真链路 3 + 真 exe 冒烟 19 断言全过，本机假执行器验机理；**真机验收通过（2026-11-16 夜批，含一处真机暴露的必要改动）**：`loginctl lock-session` 在麒麟上退出码 0 却什么都不锁 —— Lock 的 unix 分支改为 `Exec::Chain`（gdbus 调 `org.ukui.ScreenSaver.Lock` 首选、loginctl 兜底），真机实测 `--power lock` → `GetLockState=(true,)`、dialog 进程 1、抓帧均值 103.6→77.1 **真锁住**；`--power reboot` 走被控端自己的授权路真重启（polkit 不拦，归档旧悬念落地），并同批合并开机自启回归（+20s 中继 active、被控端自动上线、重连取帧 corr 0.9987）；名单外 logout 回「未执行」且真实退出码 1、理由带可照抄改法；验完 power_allow 删回不配并在现网复验默认全拒。数字与机器状态回滚见 `docs/milestones/真机四条收尾与锁屏链-2026-11-16.txt`）** | 三项都用真 server + 真被控端 + 真客户端链路验过。终端已上真麒麟验 Linux 独有部分；尺寸跟随真机实测：本地 pty `100x30`→`132x43` 后远端 `stty size` 由 `30 100` 变 `43 132`，`--term-size` 钉死时不跟随（见 `docs/milestones/终端尺寸跟随-2026-10-25.txt`）。**剪贴板整链（Windows↔麒麟）在无人值守会话里验不了 —— 2026-10-31 夜批把上一条记录更正了**：早先记成「缺陷，Win32 后端 `OpenClipboard` 争用没有重试」，**不成立**（重试从 M2.5 首版就有：6×10ms，客户端还每 500ms 轮询，一整条会话上千次尝试仍 0 次成功）。真正原因是**这个会话整体拿不到 Windows 剪贴板**：同一会话里 python(ctypes) 20/20、30/30 次 `OpenClipboard` 全 `ERROR_ACCESS_DENIED(5)`，`clip.exe` 也「拒绝访问」、powershell `Get/Set-Clipboard` 也失败，而 session=1 / desktop=Default / Medium IL / job 无剪贴板 UI 限制 —— 与 uulan 无关，机制未查明。本轮把「能力声明」改成真探测（`Clipboard::probe()` + `last_error()`，错误码当场取、翻成人话），修掉了「恒报发送 0 却查不出原因」这个真问题：改动前控制端统计 `发送 0 / 接收 0（写入失败 1）` + 一句无错误码的 `打不开剪贴板`，改动后直接打印 `剪贴板不可用：OpenClipboard 失败（Win32 错误 5：拒绝访问…）` 且不再声明 `Cap::Clipboard`；统计新增「本机读取失败」。**X11 ↔ X11 两个方向已在真机跨显示验过（2026-11-11 夜批：外部探针双向读回哨兵，发送 2 / 接收 1 / 失败 0，见 `docs/milestones/剪贴板跨显示-真机-2026-11-11.txt`）。** **Windows ↔ 麒麟两个方向已在真机验过（2026-11-12，交互式桌面会话）：A 向 Windows→麒麟、B 向 麒麟→Windows 各 1 次，双向标记都含中文并被正确读回（发送 1 / 接收 1 / 失败 0），6 断言全过、退出码 0。** 见 `docs/milestones/剪贴板跨机-2026-11-12.txt`。**顺带修掉判据自身的 bug**：`get_clip()` 用 `powershell Get-Clipboard -Raw` 却没设 `[Console]::OutputEncoding`，默认 OEM 代码页把非 ASCII 吐成 （U+FFFD），于是**只要标记带中文，B 向必然假失败** —— 第一轮就是这么红的（当时误判成客户端写坏了格式，逐码点检查才发现剪贴板里是正确的 UTF-16）。判据坏了比功能坏了更危险，因为它会把能用的东西报成缺陷、把真缺陷藏进噪声里。另外此前「拿不到剪贴板」的那条限制**不是 uulan 的问题**，是无人值守会话的环境限制，交互式会话里一切正常。**目录树传输的真机数字**（2026-10-26）：Windows→麒麟 `--put-tree` 6 目录 / 6 文件 / 4194327 字节（含 4 MiB 文件）、0.1s，真机 `find + sha256sum` 6/6 一致；`--get-tree` 拉回 6/6 一致；重复上传幂等；真链接两侧都跳过（`evil.txt -> /etc/passwd`、`sub/up -> ..` 没有被带过去，也没有无限递归），见 `docs/milestones/目录树传输-2026-10-26.txt` |
-| **M5 麒麟落地** | ✅ | 离线安装包（tar.gz + install.sh + 3 个 systemd 单元）✅、systemd 开机自启 ✅（用户态装实测）、**就地重装（升级）✅**、**安装预检前移 ✅（缺输入不再留半装前缀）**、**对端中继 / 端口预检 ✅（2026-11-12 夜批：两套装法抢 21116 在动磁盘之前拦下，真机 34/0 + 实弹复现）**、**控制端可编可装 ✅（`--with-client` 打包 + install.sh 装进前缀，2026-10-24）**、部署文档 ✅（`deploy/README.md` + `docs/DEPLOY-KYLIN.md` 第 13/14/15 节）、**设备目录 ✅（`uulan-client --devices`：中继在线表 ∪ 台账，`--no-list` 可关；2026-10-27 真机验）**、**记住上次连接 ✅（`--last` / `--forget`，`--devices` 给命中的那行标「← 上次」；2026-10-27 真机验）**、**现场自检 ✅（`uulan-host --diagnose`：身份 / 配置可写 / 显示 / XTest / ffmpeg / **音频（M7）** / 中继 / 本机，一条命令 + 退出码；2026-10-31 真机 7 通过 / 1 警告 / 0 失败，16 条脚本断言全过）** | 真机上 `bash install.sh --userland` 一次装通：中继+被控端都是 `enabled`+`active`、`Linger=yes`、`ExecStartPre` 的 uulan-wait-x 真的等到 `:0`；`systemctl --user kill -s KILL` 后 `NRestarts=1` 自动拉起并重新上线；包内二进制取帧 29.6fps、相关系数 0.9969。见 `docs/milestones/M5-麒麟落地-2026-10-23.txt`。**就地升级已验**（2026-10-24）：在服务正在跑的真机上从离线包装重装 → 设备 ID 与 host.json 一字未变、二进制被替换、KILL 后 systemd 拉起的是前缀里的新二进制、再连 29.2fps/丢帧 0；见 `docs/milestones/M5-就地升级与安装预检-2026-10-24.txt`。**控制端在麒麟上编+装已验**（2026-10-24，见 `docs/milestones/麒麟控制端-2026-10-24.txt`）：`--with-client` 的包 3.8M、重装后前缀里多出 `uulan-client`（sha 与包内/`target` 三者一致）。**整机重启后的开机自启 ✅ 已验证（2026-10-31）**：`systemctl reboot` 后 43 秒 SSH 恢复、48 秒时 `uulan-server` 与 `uulan-host` 双双 `active`（host 于开机后 38 秒自行拉起、`NRestarts=0` 没走重试），控制端随即连上并解出 210+ 帧、首帧 212ms、丢包 0 —— 即「无人值守开机 → 自动上线 → 能被控」整条链成立。**系统装（root，/opt/uulan）已验（2026-11-12，用户授权后代跑）**：`sudo bash install.sh --user mis --server 192.168.223.15:21116` 退出码 0；中继升为**系统单元**（active + enabled，监听 `0.0.0.0:21116`，台账在 `/opt/uulan/state/devices.json`），被控端**仍是用户单元**（安装脚本的设计：必须以桌面用户身份运行才能拿到 `:0`）；设备 ID `805747189` 未因换前缀而改变；Windows 控制端连上 748 AU / 解出 745 / 丢帧 0 / 首帧 250 ms / 被控端 30 fps，`--diagnose` 8 通过 / 1 警告（警告=当时屏幕被 UKUI 锁着，锁屏门禁按策略生效）。见 `docs/milestones/M5-系统装root-2026-11-12.txt`。**root 装之后真的重启过一次并验通（2026-11-16）**：开机 1 秒被控端（用户单元，靠 `linger=yes`）起来、5 秒后系统单元中继就绪并注册成功；Windows 控制端连上取 42 AU / 首帧 221 ms，画面与真机截图 **MAE 1.02、相关系数 1.0000**；趁解锁态跑 `verify-input-e2e.sh` **4 通过 / 0 失败**（`xev` 独立判据 KeyPress=5 / ButtonPress=2 / ButtonRelease=2 / MotionNotify=3）。见 `docs/milestones/开机自启-root装-2026-11-16.txt`。**两个必须记住的坑**：① 装前必须先 `systemctl --user disable --now uulan-server.service` —— 系统单元与用户单元抢 21116，而安装脚本过去**不会自动让位**（2026-11-12 夜批已做进预检：`install.sh` 动磁盘之前查对端单元 active/enabled 与端口占用，本形态自己的中继在跑不算、「就地升级」照常放行；撞车从「装到一半才炸」变成「退出码 1 + 给出确切的 disable --now 命令」，见 `docs/milestones/安装预检对端中继-2026-11-12.txt`）；② agent 侧命令守卫禁止把口令灌进 `sudo -S`（视为暴力猜测向量，这条是对的），而且经 `ssh` 的远端 sudo **拿不到** Hermes 的 `SUDO_PASSWORD` 注入（那只改写本地终端的裸 `sudo`）—— 本轮是靠 ssh 分配 pty、在中文提示「输入密码」处应答完成的；要真正无人值守，用 `deploy/uulan.sudoers`（已收窄到 `systemctl`/`journalctl` 几条具体命令，**装完仍需人输一次口令**）。刻意**不给** `/tmp/uulan-*/install.sh` 这类通配：`/tmp` 任何本地用户可写，等于给任意脚本开免密 root —— 那是提权后门，不是便利。2026-10-25 复核：`systemctl reboot` 对远程会话被 polkit 要求认证（`pkcheck --action-id org.freedesktop.login1.reboot` → *Authorization requires authentication*），mis 又没有免密 sudo，所以**无人值守时重启不了真机**——这条只能等人到机器跟前再验，别写成已验。**设备目录已验（2026-10-27）**：`--devices` 列出真机「805747189 麒麟真机 在线」，`kill -s KILL` 后 1 秒内变「在线 0 / 离线」、6 秒后回到「在线 1 / 空闲 1s」且设备 ID 不变；`--no-list` 用麒麟自己的客户端验过拒绝路径（rc=1 + 说清原因）；画面基线 29.5 fps / 丢帧 0 / 相关系数 0.9989 无回归。见 `docs/milestones/设备目录-2026-10-27.txt`。**记住上次连接已验（2026-10-27）**：Windows 控制端只写 `--last`（无 `--server`、无 `--device`）直接出画面 358 AU / 355 解出 / 丢帧 0 / 首帧 262 ms / 29.6 fps，存的帧与真机截图相关系数 0.9996 / MAE 0.50%；真机自编的控制端上 `client.json` 是 `-rw-------`（涨到 0600）、`--last` 首帧 261 ms / 29.0 fps、`--forget` 后 `--last` 退出码 1；错口令 / 错设备 ID 不但不覆盖旧记录、也不会凭空建文件，口令串在配置与日志里命中 0。见 `docs/milestones/最近连接-2026-10-27.txt` |
-| **M6 加固** | ✅ | **E2E 加密 ✅（本机全链路 + 中继抓包实测）**；**PAKE（CPace/Ristretto255）✅**：口令只用来生成生成元，会话密钥 = `HKDF(X25519 共享点 ‖ PAKE 共享点)` —— 主动 MITM 的中继既解不开任何通道、也没法拿证明离线撞字典；临时验证码「用一次即失效」✅ + **每小时自动轮换 ✅（只轮换已存在的码）**+ **运行中的服务能看见 `--new-temp-code` 新写的码 ✅**；**日志脱敏 ✅ 全量**（口令只在终端/`--show` 打；**2026-10-31 补掉中继「回收会话」漏票据原值**，验收脚本加 sweep 覆盖与临时码/注册令牌/文件内容四类；会话票据改成不可逆标签 `tXXXXXXXX`；终端内容/剪贴板只记长度；两个二进制的日志一律走 stderr）；控制端口令可走 `--password-file` / `UULAN_PASSWORD`；**鉴权锁定 ✅（`AuthState`：连错 5 次起锁 60 秒、之后翻倍封顶 300 秒、成功清零、跨会话共享；`scripts/verify-auth-lockout-e2e.sh` 本机 + 真麒麟各 7 断言全过）**；**系统指标 ✅**（`H2C::Metrics`：CPU/内存/网速，被控端读 `/proc` 差分）；**锁屏状态 ✅**（`H2C::SystemState`：锁屏时被控端**在进 Mapper 之前**丢输入并松开已按下的键；控制端也停发）；**画面中断的原因由被控端自己说 ✅（2026-11-15，`H2C::VideoError` 两端接线：编码器死了不再被误判成「连接半开」，本机真链路已验，**真机已验（2026-11-16 夜批：会话第 10 秒真机 `pkill -x ffmpeg` 打死编码子进程，被控端 journal `编码源收尾…failed=true`（已出帧 308/关键帧 21）与控制端「原因来自对面，不是本机推断」0.27 秒同轴对上；不是 15 秒静默误判半开；1 秒接回后再跑 554 帧/丢帧 0 —— failed=true 的真链路欠账就此清掉）**）** | 中继抓包看不到明文内容 —— **已用「记录字节的代理」实测**：clipboard 两个方向共 10978 字节，找不到任何明文；日志脱敏见 `docs/milestones/M6-日志脱敏-2026-10-23.txt`；**PAKE 真机实测见 `docs/milestones/M6-PAKE-2026-10-24.txt`**：永久口令 29.6fps/首帧 227ms/丢帧 0/相关系数 0.9982（与改前 0.9980 同水平）、错口令被拒、临时码走候选序号 1 首次可用第二次被拒且用完不消耗永久口令、journal 122 行口令 0 命中。**指标与锁屏的真机数字见 `docs/milestones/M6-指标与锁屏状态-2026-10-25.txt`**：`--status` 报 locked=true、CPU 0.8–0.9% 与真机 `/proc/stat` 独立差分（0.72–2.00%）同量级，内存 3792–3800MB 对得上 `free` 的「总-可用」；用**旧客户端**（不认状态）往锁屏里 `--inject`，被控端 `dropped_locked=3`、`events=0`、指针一个像素没动。**唯一遗留**：PAKE 是本仓库自研实现，没有第三方审计。**断线重连 ✅（2026-10-25）**：被控端↔中继断线自动重连（退避 1/2/4/8/15/30 s 封顶，**进程不退、设备 ID 不变**），并加注册令牌让「同一台机器重连」能拿回自己的 ID、而「后来者」仍顶不掉在线设备。真机：中继连续 KILL 5 次，host 的 MainPID 与 NRestarts 一次都没变，每次约 2–3 秒重新上线且设备 ID 仍是 805747189；重连后取帧 29.6 fps / 丢帧 0 / 首帧 229 ms / 相关系数 0.9981（基线 0.9981）。见 `docs/milestones/断线重连-2026-10-25.txt`。**控制端的断线接回 ✅（2026-10-26）**：控制端新增 `session::Live` 会话槽 + `session::drive` 会话循环，窗口跨会话不重建；真机中继被 KILL 后 **4.3 秒接回**（会话 1 543 帧 / 会话 2 1575 帧、均 30 fps 丢帧 0），接回后的帧与真机截图相关系数 0.9970 / MAE 0.73%，窗口模式 `painted=1326` 且窗口只建了一次；本机 `scripts/verify-reconnect-e2e.sh` 两会话 1947 + 3379 帧。见 `docs/milestones/断线接回-控制端-2026-10-26.txt`。**半开连接判死 ✅（2026-10-26）**：中继按 `last_seen` + `DEVICE_STALE_TTL=45s` 摘掉沉默设备（心跳 30s→10s），只影响新连接、不断已有会话；真机把被控端 `SIGSTOP` 后 49 秒被判离线（`silent_s=49 ttl_s=45`），控制端连接**75 ms** 拿到 Offline（改造前要等 15 秒握手超时），`SIGCONT` 后 2 秒用原 ID 重新上线；25 秒 `--status` 期间 0 次误判。见 `docs/milestones/半开连接判死-2026-10-26.txt`。**控制端的会话级半开判死 ✅（2026-10-26）**：`watch.rs` 加静默看门狗（`SILENCE_LIMIT=15s`，判据是视频通道的**任意帧**），TCP 半开时不再永远等下去 —— 真机把被控端 `SIGSTOP` 后 **16.1 秒**判死（`silent_s=15`）、会话按「静默 15 秒（半开？）」收尾、`SIGCONT` 后 **0.2 秒**接回（headless 两会话 1273 帧 / 丢帧 0；窗口 `painted=1244`、「窗口已就绪」只出现一次）；同轮修掉 headless `--seconds` 的「5 秒没帧就算跑完」与「握手途中 io 断开不重试」两个 bug，并修掉被控端的 `free(): invalid pointer` 崩溃（没调 `XInitThreads`，并发会话下 Xlib 无锁；改后同场景连跑 2 次 MainPID/NRestarts 不变）。部署后验收 29.5 fps / 丢帧 0 / 首帧 216 ms / 相关系数 0.9999 / MAE 0.50%。见 `docs/milestones/半开判死-控制端-2026-10-26.txt` |
-| **M7 音频** | ✅ | **被控端采集 → Opus/Ogg → 第 4 条 `audio` 通道（加密）→ 控制端解码播放/落盘**：`C2H::AudioStart/AudioStop` + `H2C::AudioState`；被控端 `audio.rs`（`pactl` 自动探默认输出设备的 `.monitor`、`-application lowdelay -frame_duration 20 -page_duration 20000`）；控制端 `audioin.rs`（ffmpeg 解 Ogg → s16le 48k 立体声 → Windows `waveOut` 播放 / `--audio-save` 写 WAV）。协议 **v3→v4**。**非 Windows 平台的实时播放 ✅（2026-11-17 真机）**：`Sink::Speaker` 以前在 unix 上是一句「这个平台还没有实时播放后端」，音频到了本机却哪儿都不去；现在把 PCM 原样交给 `aplay -t raw` 的 stdin（**这条是实测挑的：这台麒麟的 `paplay` 13.99 吃不了 raw**，喂文件「打开声音文件失败」rc=1、喂 stdin「open() 没有那个文件或目录」rc=1；`pw-play` 没有机器可验就不写进候选表），反压靠 `write_all` 阻塞，收尾先关 stdin 让播放器把尾巴放完再 kill（多一条通道，旧端在 `ProtoMismatch` 上明确报错而不是挂住）。**音频状态两端接线 ✅（2026-11-15）**：被控端每一句 `H2C::AudioState`（含「起不来」的原因 `detail`）以前都掉在控制端 `control.rs` 的空兜底里被丢弃，`C2H::AudioStop` 是协议里有、控制端从没发的死消息——又是「协议先行、两端未接」。现在控制端 `audioin::AudioWatch` 纯状态机接住它（8 相位，时钟由调用方给，12 条单测钉住每条迁移），看门狗发 `AudioStop` 让被控端别再白编码，headless 收工统计补一行可 grep 的「音频状态 : …（被控端回了 N 条 / 起不来 K 次）…」。本机真链路（proto 4、真 ffmpeg）4/4 通过：Running 记到、叫停得「被控端已确认停止」且本机原因不被对面确认句盖掉、Ended 且「一个字节都没收到」、无能力记 Unsupported；本机全量 **489 passed / 0 failed / 1 ignored** 零警告，release + linux-target check 通过。**真机验收通过（2026-11-16 夜批）**：audio_path 集成测试真机 **4/4**（首跑 1 红坐实为判据排序 bug：`missing_audio_capability…` 的硬断言排在「有声卡就 SKIP」分支**之前**，在麒麟上 SKIP 永远跑不到 —— 已修，教训：**断言排在跳过前面，等于跳过形同虚设**）；叫停全链真机复现（`--ffmpeg` 坏路 → 控制端发 AudioStop、journal `音频已停止（控制端关掉的）`、统计行「被控端已确认停止」）；`paplay` 440Hz 真实声学反采：6.4s / 峰值 4034 / 440Hz 是 1000Hz 的 1.1e11 倍（首跑假红教训：paplay 静默失败时「峰值 0 但解出 7.0 秒」也自洽，字节数对不上 64kbps 才是穿帮点，**采证必须查播放退出码**）；采集源回话为真实 USB 声卡 monitor。见 `docs/milestones/真机四条收尾与锁屏链-2026-11-16.txt` | 本机全链路（`scripts/verify-audio-e2e.sh`）：`lavfi:sine=frequency=440` → 控制端 WAV **8.20 s / 峰值 2981 / 440 Hz 功率是 1000 Hz 的 1047 倍**、解码错误 0，同会话说视频仍 6554 帧 / 丢帧 0。**真机（麒麟 PulseAudio monitor → Windows 控制端）已验（2026-11-01）**：12 s 会话收到 299 帧 / 121017 字节、解出 **10.6 s** PCM、峰值 2858、错误 0；逐 2 秒窗口 440Hz/1000Hz 功率比 1502/3635/3327/21885（t=6 s 那格是 paplay 换段）；同会话视频 354 帧 / 丢帧 0 / 29.1 fps / 首帧 265 ms，存帧与真机截图相关 **0.9977** / MAE 0.92%。见 `docs/milestones/M7-音频-2026-11-01.txt`。**麒麟控制端真的出声了（2026-11-17 夜批）**：`scripts/verify-audio-playback-e2e.sh` 在真机上跑 **12 通过 / 0 失败 / 0 跳过**（两轮一致），判据不是「播放字节数」而是**把播出去的声音用 `parecord` 从信宿 monitor 再录回来** —— 10.03 秒 / 峰值 2841 / 440 Hz 是 1000 Hz 的 **27 倍**（第二轮 33 倍），对照组（没人播时录 3 秒）44 字节 / 峰值 0，证明那段正弦只可能来自这条链路；同会话 494 帧 / 113744 字节 → 解出 9.9 秒 PCM / 播放 1892640 字节 / 错误 0，日志两句硬证据「实时播放已接上 program=aplay」「实时播放已收尾」。现网回归 355 帧 / 丢帧 0 / 首帧 216 ms / 与真机截图相关 **1.0000**。数字、被实测否掉的几条路（含 `PULSE_SINK` 对 ALSA→pulse 插件不起作用这条）与机器状态撤法见 `docs/milestones/麒麟实时播放-真机-2026-11-17.txt`；仍未验：信宿被争用时的表现、播放延迟。**麦克风转接 ✅（2026-11-18 夜批接线，05:00 班真机验收）**：`C2H::MicStart{bitrate_kbps}` + `H2C::MicState{running,codec,detail}` 两端接通，**协议里刻意没有 MicStop**（「停」= 控制端采集结束 → 写半端 EOF → 对面 read_frame 收尾）；播放层从控制端 audioin 下沉到 `uulan-media::playback`，被被控端 mic 复用（同一份 aplay/raw-stdin/尾巴纪律只留一份副本）；控制端 `--mic / --mic-source / --mic-bitrate`（Windows dshow 枚举、unix pulse:default、lavfi 带 -re；**本机采集起来了才发 MicStart**）；被控端 `mic_sink`（speaker/null，拼错让服务起不来）。真机测试台 `verify-mic-realkylin-e2e.sh` **18/0/0 两轮一致**（monitor 录回 8.45 秒 / 峰值 2841 / 440Hz 是 1000Hz 的 6.9e7 倍；对照组峰值 0；EOF 后无幽灵音；MicStart 整轮恰好 1 次；测试台口令 0 命中）；**Windows→麒麟跨机一轮 13/0/1 跳过**（控制端上行 98491 字节 == 被控端收到字节，monitor 录回比值 2.4e8 倍）；正式单元收尾账 `bytes=99975 frames=424 pcm=1620000 played=1620000 peak=2981`；现网回归 355 帧 / 丢帧 0 / 首帧 220 ms / 相关 **1.0000 / MAE 0.37%**。本轮顺带修掉声学判据器自身口径 bug（见 `docs/milestones/麦克风转接-2026-11-18.txt` 第八节 —— 交织立体声按 mono 时间基喂 Goertzel，比值随窗口相位抽签，「27/33 倍」旧数即此病）。收尾补验：**双向同会话 12/0**（--audio 与 --mic 互不拖垮：上行 1.3e7 倍、下行 9.80 秒、画面 2514 帧 / 丢帧 0）与**麒麟真麦采集观察**（alsa_input 上行 48254 字节 / peak=598，非静音即成立）；见 `docs/milestones/麦克风转接-2026-11-18.txt`。**同日 22:00 班销掉 M7 最后三格数字（播放延迟 / 双向延迟 / 信宿争用）**：`scripts/verify-audio-latency-e2e.sh` 真机 **22 通过 / 0 失败 / 1 跳过 × 两轮** —— 锚点用两端 INFO 时间戳、起声用 monitor 录回的带通能量过半判据（±0.15 s）；下行 1.29/1.19 s、上行 1.19/1.29 s，**总延迟 ≈ 播放末端段**（瓶颈在 aplay/Pulse 缓冲，不在网络）；争用段 = PulseAudio 混音共享：paplay 干扰音跳变 >9000 倍时 440 功率纹丝不动、控制端零句失败照常收工。仍缺的只有 Windows 侧末端段、跨机数值（需对表）与物理声学回路；见 `docs/milestones/音频延迟与信宿争用-2026-11-18.txt`。**01:00 班把其中两格补上（2026-11-19）**：共享 pump 加 `TailWatch` 自报「实时播放首包已播完 / 播放末端统计」锚点 + `scripts/clock-offset.py` 对表（常驻 ssh 往返，±0.002 s；旧记录「真机慢 10 分钟」已不存在，两机只差 −0.071 s）→ 新台架 `scripts/verify-audio-cross-e2e.sh` **20 通过 / 0 失败 / 0 跳过 × 两轮**；首跑就撞上并修掉**真产品 bug**：winmm `WaveHdr` 字段序错（真 WAVEHDR 的 dwUser 排在 dwFlags 前），`waveOutPrepareHeader` 回 11，**Windows 侧 --audio 此前从没真出过声**（历轮绿全是 --audio-save 落盘路径）—— 修正 + size_of/offset_of 断言钉死。数值：跨机下行首块放完 0.127/0.162/0.154/0.144 s（= 被控端起流 → 首块在 waveOut 上**播完**，DONE 语义=真放过），本机末端段 54 ms（首包解码 27~32 + 首块等放完 21~27）；跨机上行 0.071/0.081 s（注意 unix 侧「首包播完」=进缓冲，出声仍以上一班 monitor 的 ~1.2 s 为准 —— 两个后端的锚点语义不同）。现网回归 355 帧 / 丢帧 0 / 首帧 222 ms / corr 0.9999 / MAE 0.45%；麒麟侧 latency 台架复跑 22/0/1 同数无回归。见 `docs/milestones/跨机延迟与winmm修正-2026-11-19.txt`。**05:00 班把上一班留下的那句「要降延迟先动播放命令的缓冲参数」兑现**：真机两个独立口径量出 aplay 不给参数时播放末端段 = **0.437 s**（`pactl list sink-inputs` 的缓冲延迟 300208 + 信宿延迟 136571 µs，与录音时间基无关）/ 1.098 s（monitor 回采台架），`-B 50000 -F 12500` 分别降到 **0.046 / 0.498 s**，再小（-B 20000）没有可测收益 —— 于是候选表默认钉这一档，并加现场开关 `UULAN_AUDIO_TAIL_MS`（写坏就起流失败并把开关名写进错误，不静默退回默认）。**真机 A/B（同一台架同一脚本只换二进制）：Pulse 自报 0.4002/0.4018 → 0.0675/0.0533/0.0645/0.0644 s（**省 0.33~0.35 s，6~7.5 倍**），双向稳态都没掉过声音（无 xrun），`verify-audio-latency-e2e.sh` 终版判据下 26 通过 / 0 失败 / 1 跳过 与 25 / 0 / 2 两轮、`verify-audio-playback-e2e.sh` 15/0/0 复跑无回归**；档位自证进日志（`实时播放已接上 program=aplay buffer_us=50000 period_us=12500`），验收台加了「Pulse 自报末端段 < 0.25 s」这条硬判据。**判据器三个自身问题**一并挖掉：过半阈值落在启动爬坡里（同一二进制两轮差 0.75 s）、「每窗都过 90%」被 440/880 拍频纹波抽签（差 0.45 s）→ 最终用「0.45 s 段滑动中位数达稳态 90%」，以及 monitor 台架的绝对值不能当总延迟（它说 0.44~0.59 s 而 Pulse 说 0.064 s）。顺带定性：换上小缓冲后那段 2.2 s 的「爬坡-掉零-再爬」基本消失，所以它原先就是大缓冲的起流形状，不是网络也不是这台机器的固有性质（`scripts/probe-onset-ramp.sh` 四条台架排除法）。现网回归 355 帧 / 丢帧 0 / 首帧 209 ms / corr **0.9999** / MAE 0.45%。见 `docs/milestones/播放末端段缓冲档位-真机-2026-11-19.txt` |
-| **M8 bulk 按流流控** | ✅ | **按流滑动窗口（2026-11-22）**：`BulkKind::Credit`（`FLAG_CREDIT=0x02`，无载荷）+ `ClientHello` / `HostHelloOk` 的 `bulk_window`（`#[serde(default)]`，**双方都声明才启用**）；接收方每消费一帧还一条信用，发送方窗口用完等信用（`uulan_bulk::STREAM_WINDOW = 16` 帧 = 1 MiB 在途）；读任务先 `try_send`，满了才退回老的阻塞式分派（**不丢数据**）；新 `Stream::split()` 把发/收拆成两半（共享一个 Core，注销仍在 Drop）；连接断/收尾时关许可，卡在窗口上的发送立刻 `BrokenPipe`。两条端口映射桥改成「一个方向一个任务」（上行 = 本机 socket 读 + 等窗口发送，下行 = bulk 读 + 有界队列 + 独立写任务）——`send_data` 会等信用，绝不能再留在 `select!` 分支体里。**文件传输仍走 `register_unwindowed`**：控制端 `fsx` 是独占整条连接直写、不读信用，窗口由**接收方**逐流决定 | **真机 22/0/0 × 两轮**（`scripts/verify-samekind-concurrency-e2e.sh`，改前 21/0/1）：A 停读 10 s 期间另一条 1 MiB 往返 **19 ms / 30 ms**（改前 6892 ms），A 自己 4 MiB 恢复后回读 27 ms、零丢字节；6 条全双工流 sha256 全一致；同一真机日志里 `window=Some(16)`（新控制端）与 `window=None`（旧控制端）同时出现 = 兼容性现场证据。现网回归（旧 host + 新 client）355 帧 / 29.6 fps / 首帧 220 ms / corr 0.9985；换正式被控端到 HEAD 后 355 帧 / 首帧 230 ms / corr 0.9985，fs 2 MiB put/get sha256 三处一致。本机 616/0/1 零警告（基线 608），`verify-portmap-e2e`（含只发不收 4 MiB）与 `verify-files-e2e`（6 MiB）都通过。见 `docs/milestones/按流滑动窗口-真机-2026-11-22.txt`。**多控制端与高延迟链路（2026-11-23 01:00 班，真机两轮）**：`scripts/verify-multi-client-e2e.sh` —— 6 个控制端同时在**同一台**被控端上（3 个视频 + 3 个端口映射打**同一个**目标）**42/0/0 × 两轮**：三个视频端各 195 帧 / 丢帧 0 / 存帧与真机截图 corr 0.9999 MAE 0.45%，三条 1 MiB 全双工流 42~59 ms 逐流 sha256 一致、各自统计「连接 1」互不串，6 条会话都 `window=Some(16)`，被控端同 PID 全程没变且无 ABRT。会话反复开关（`scripts/verify-session-churn-e2e.sh`，串行 12 + 并发 4×3）**14/0/0 × 两轮**：ffmpeg 子进程与子进程数收尾全归零、句柄 10 全程不变、线程回到 17，RSS 增量 20 MB / 9.7 MB、预热后每条会话 730 KB / 193 KB（缓存与碎片，不是单调泄漏）。高延迟链路（`scripts/verify-bulk-window-wan-e2e.sh` + `latency-proxy.py` + `calibrate-latency-proxy.py`）**11/0/0**：控制端↔中继插 0/25/50/100 ms 单向延迟，每档 1 MiB + 4 MiB 全双工都 sha256 一致；1 MiB 往返 44 / 91 / 377 / 558 ms，同档**裸代理**地板 22 / 80 / 144 / 232 ms —— 内网没有窗口代价，广域网上吞吐被「窗口 16 帧 = 1 MiB」封顶（≈窗口/RTT）。见 `docs/milestones/多控制端并发与会话泄漏-真机-2026-11-23.txt`。**窗口帧数改成握手协商值（2026-11-23 05:00 班）**：`ClientHello` / `HostHelloOk` 各带 `bulk_window_frames: u16`（`#[serde(default)]`，0 = 没声明），口径只在一处 `uulan_bulk::negotiate_window((bool,u16),(bool,u16)) -> Option<usize>` —— 双方都声明才开、两端取**较小值**（发送方在途上限必须 ≤ 接收方能缓冲的量）、0 按 `STREAM_WINDOW`(16)、最后钳在 `WINDOW_MIN..=WINDOW_MAX`(1..=96)。被控端配置项 `bulk_window_frames`（默认 16，写出界**让服务起不来**）+ `--bulk-window`；控制端 `--bulk-window`（走 `UULAN_BULK_WINDOW` 环境变量，同 OS 模式凭据的做法）。PROTO_VERSION 仍 4、中继零改动：老端不发字段 → 0 → 16，行为与改前一致。 | 一条流的消费端卡住时，只有它自己停 —— 同连接上别的流照常（这就是本节的全部交付）。**已验**：三台及以上控制端（6 条并发会话）、跨会话三条端口映射打同一目标、会话反复开关不泄漏、高延迟下窗口/信用不丢字节不卡死。**窗口帧数协商（2026-11-23 05:00 班，真机 14/0/0 × 两轮）**：`scripts/verify-bulk-window-negotiation-e2e.sh` —— ①两端都写 64 → 控制端 `Some(64)`、被控端 `window=Some(64) client_frames=64 host_frames=64`（**两边各算一次、对上了才叫验过协商**）；②一端 64、一端 24 → 两端都 `Some(24)`（取 min 在线上真的生效）；③控制端不声明（等同老端）→ `Some(16)`，不被对面的 64 拉大；④50 ms 单向延迟下 4 MiB 全双工 **16 帧 857/859 ms vs 64 帧 340/318 ms（提速 60%/63%）**，四条流 sha256 全一致；⑤**新控制端 + 旧被控端二进制**（备份件 `uulan-host.bak-20261123_051410`，它根本不认识这个字段）→ 两端都 `Some(16)`、1 MiB 一致（17/0/0 那一轮）。「窗口 16 帧是广域网吞吐上限」这条从此有了对照组，而不再是一个常数。本机 616 → **620 passed / 0 failed / 1 ignored（零警告）**。见 `docs/milestones/窗口帧数协商-真机-2026-11-23.txt`。**双端都慢（2026-11-23 22:00 班，本机双代理，两轮 28/0/0）**：`scripts/verify-bulk-window-dual-leg-e2e.sh` —— 控制端腿与被控端腿各插一个用户态延迟代理（路程 RTT = 4d，d 是每腿单向）：d=50（200 ms）4 MiB 全双工 1764/1685 ms → 574/575 ms（**2.9~3.1 倍**，两轮），d=25（100 ms）562/562 → 323/213 ms（1.7~2.7 倍），每条流 sha256 一致、两端各自都 `window=Some(n) client_frames=n host_frames=n`；1 MiB 只有 1.5 倍（1 MiB 本身就等于 16 帧窗口，瓶颈换成建会话 —— 别拿 1 MiB 判窗口）。同轮顺带量出**一次 `--ls :/` 的固定开销 ≈ 6 个 RTT + 0.4 s 本机开销**（d=50 时 1510~1615 ms），于是 fs 4 MiB 在 200 ms 路程上「1745~1803 ms 里只有 0.2~0.3 s 是数据」，16 MiB 与 4 MiB 用时几乎一样 —— **fs 的短传输瓶颈是建会话，不是带宽**；把 `uulan_bulk::STREAM_QUEUE` 从 8 临时改成 64 实测毫无改善（1805/1598 vs 1752/1598），别再走「加大缓冲给 fs 提速」这条路。见 `docs/milestones/双端延迟与固定开销-2026-11-23.txt`。**仍未验**：多信宿音频争用（这台机器只有一块声卡）；窗口帧数的**上限 96** 是内存账定的（96 × 64 KiB = 6 MiB 在途/流）、不是测出来的最优点；延迟台架只有「延迟」这一项（没有丢包 / 带宽上限 / 抖动），两跳延迟下的视频首帧也没量；一次操作的 ~6 RTT 握手开销未优化 |
+| **M4 工具齐全** | ✅ | **文件传输 ✅**（列/取/送/建/删/改名/哈希 + 路径沙箱 + sha256，真二进制实测 6 MiB 往返一致）；**端口映射 ✅**（bulk 多路复用 + `--forward`，真二进制实测 256 KiB 单流 + 两条并发流逐字节一致；**真机 2026-11-13：过本机 sshd 的 SSH 长连接 ≥11 分钟不断线（心跳首尾实测 660 s，含 120 s 纯静默），64 MiB 经隧道 80.1 MiB/s 拉回 sha256 一致，15 断言全过**）；**终端（PTY）✅ 本机全链路 + 真机 Linux 侧**（真 `/dev/pts`、termios 默认、winsize 下发、退出码 7 原样回来、SIGHUP→SIGKILL 升级日志）；**终端尺寸跟随 ✅（2026-10-25，真机验：本地窗口变了远端 PTY 跟着变）**；**目录树传输 ✅（2026-10-26：`--put-tree` / `--get-tree`，真机双向 6/6 逐文件 sha256 一致）**、**Windows 控制端控制台原始模式 ✅（2026-10-31：真 ConPTY + 真 cmd.exe 端到端，单键不再等回车、Ctrl-C 打到远端）**、**终端会话清单 `--terms` 两端接线 ✅（2026-11-15：同连接 `list()` 看得见自己开的会话、独立连接清单必为空 —— 作用域钉进断言；纯函数 5 + 真链路 1 + 真 exe 冒烟 3，全过；**真机验收通过（2026-11-16 夜批）**：真机 terms_path 测试 1/1，麒麟自编控制端现网 `--terms` 如实回「远端当前没有终端会话」rc=0、`--terms --json` 出 `[]` —— 独立进程清单必空是**老实答案**不是 bug，作用域在真机复现无歧义）**、**相对移动发送半边接线 ✅（2026-11-17：`C2H::MouseMoveRel` 接收半边自 M2.5 就在，缺的是控制端构造点 —— 点名口径从「match 存在」改为「构造点存在」后抓到；`--inject moverel:DX,DY` + 尺寸无关性钉进单测 + 真机 Xvfb :99 xdotool 判据 13/13，见 `docs/milestones/相对移动发送半边接线-2026-11-17.txt`）、**鼠标捕获模式两端接线 ✅（2026-11-17 05:00 夜批：`--capture` 把本地指针锁进窗口并隐藏光标，移动改发相对增量原样上线 —— moverel 传输层就此兑现；纯状态机 5 条单测钉「不掺画幅换算 / 亚像素残余欠账必还 / 超 ±10000 拆条不夹掉」；F8 本地开关不转发；抓握失败绝不带病宣称在捕获；**真机 e2e 11 通过 / 0 失败**：SendInput（与硬件同源进 raw input）3×(80,-50) → xdotool 判据增量 (240,-150) 一字不差、被控端 events=3 **恰好等于注入次数**（抓握自造的 WM_MOUSEMOVE 零泄漏）、同会话 537 AU / 丢帧 0 / 首帧 222 ms；现网回归 355 帧 / 丢帧 0 / 首帧 231 ms / 相关 0.9986；**F8 真键盘路径已验（2026-11-18 14:40，Windows 解锁后）：`scripts/verify-capture-f8-e2e.sh` 7 通过 / 0 失败、退出码 0** —— SendInput 注入 VK 0x77（两次都 sent=2/2）后，日志「捕获模式已开启/已关闭」按序出现，**窗口标题里的「· 捕获模式（F8 退出）」后缀跟着消失又回来**（标题是独立于日志的第二判据），全程没有「指针锁定失败」。此前它卡在**这台 Windows 会话自己锁屏**（前台窗口=`Windows 默认锁屏界面`，锁屏会话不接受前台切换，ALT 技巧/AttachThreadInput/SwitchToThisWindow 三条兜底全无效 —— 当时误记成「夜批保证不了窗口焦点」，其实是环境问题，不是 winit 策略问题），见 `docs/milestones/判据加固与阻塞取证-2026-11-18.txt`；见 `docs/milestones/鼠标捕获模式两端接线-2026-11-17.txt`）、**电源动作两端接线 ✅（2026-11-16：`C2H::Power`/`H2C::PowerState`，默认全拒绝 + `power_allow` 必须显式放开、放行也只在名单内；采纳/拒绝/失败**必回话**，退出码与 stderr 尾部原样回线上；纯函数 15（被控端 11 + 控制端 4）+ 真链路 3 + 真 exe 冒烟 19 断言全过，本机假执行器验机理；**真机验收通过（2026-11-16 夜批，含一处真机暴露的必要改动）**：`loginctl lock-session` 在麒麟上退出码 0 却什么都不锁 —— Lock 的 unix 分支改为 `Exec::Chain`（gdbus 调 `org.ukui.ScreenSaver.Lock` 首选、loginctl 兜底），真机实测 `--power lock` → `GetLockState=(true,)`、dialog 进程 1、抓帧均值 103.6→77.1 **真锁住**；`--power reboot` 走被控端自己的授权路真重启（polkit 不拦，归档旧悬念落地），并同批合并开机自启回归（+20s 中继 active、被控端自动上线、重连取帧 corr 0.9987）；名单外 logout 回「未执行」且真实退出码 1、理由带可照抄改法；验完 power_allow 删回不配并在现网复验默认全拒。数字与机器状态回滚见 `docs/milestones/真机四条收尾与锁屏链-2026-11-16.txt`）** | 三项都用真 server + 真被控端 + 真客户端链路验过。终端已上真麒麟验 Linux 独有部分；尺寸跟随真机实测：本地 pty `100x30`→`132x43` 后远端 `stty size` 由 `30 100` 变 `43 132`，`--term-size` 钉死时不跟随（见 `docs/milestones/终端尺寸跟随-2026-10-25.txt`）。**剪贴板整链（Windows↔麒麟）在无人值守会话里验不了 —— 2026-10-31 夜批把上一条记录更正了**：早先记成「缺陷，Win32 后端 `OpenClipboard` 争用没有重试」，**不成立**（重试从 M2.5 首版就有：6×10ms，客户端还每 500ms 轮询，一整条会话上千次尝试仍 0 次成功）。真正原因是**这个会话整体拿不到 Windows 剪贴板**：同一会话里 python(ctypes) 20/20、30/30 次 `OpenClipboard` 全 `ERROR_ACCESS_DENIED(5)`，`clip.exe` 也「拒绝访问」、powershell `Get/Set-Clipboard` 也失败，而 session=1 / desktop=Default / Medium IL / job 无剪贴板 UI 限制 —— 与 lanlink 无关，机制未查明。本轮把「能力声明」改成真探测（`Clipboard::probe()` + `last_error()`，错误码当场取、翻成人话），修掉了「恒报发送 0 却查不出原因」这个真问题：改动前控制端统计 `发送 0 / 接收 0（写入失败 1）` + 一句无错误码的 `打不开剪贴板`，改动后直接打印 `剪贴板不可用：OpenClipboard 失败（Win32 错误 5：拒绝访问…）` 且不再声明 `Cap::Clipboard`；统计新增「本机读取失败」。**X11 ↔ X11 两个方向已在真机跨显示验过（2026-11-11 夜批：外部探针双向读回哨兵，发送 2 / 接收 1 / 失败 0，见 `docs/milestones/剪贴板跨显示-真机-2026-11-11.txt`）。** **Windows ↔ 麒麟两个方向已在真机验过（2026-11-12，交互式桌面会话）：A 向 Windows→麒麟、B 向 麒麟→Windows 各 1 次，双向标记都含中文并被正确读回（发送 1 / 接收 1 / 失败 0），6 断言全过、退出码 0。** 见 `docs/milestones/剪贴板跨机-2026-11-12.txt`。**顺带修掉判据自身的 bug**：`get_clip()` 用 `powershell Get-Clipboard -Raw` 却没设 `[Console]::OutputEncoding`，默认 OEM 代码页把非 ASCII 吐成 （U+FFFD），于是**只要标记带中文，B 向必然假失败** —— 第一轮就是这么红的（当时误判成客户端写坏了格式，逐码点检查才发现剪贴板里是正确的 UTF-16）。判据坏了比功能坏了更危险，因为它会把能用的东西报成缺陷、把真缺陷藏进噪声里。另外此前「拿不到剪贴板」的那条限制**不是 lanlink 的问题**，是无人值守会话的环境限制，交互式会话里一切正常。**目录树传输的真机数字**（2026-10-26）：Windows→麒麟 `--put-tree` 6 目录 / 6 文件 / 4194327 字节（含 4 MiB 文件）、0.1s，真机 `find + sha256sum` 6/6 一致；`--get-tree` 拉回 6/6 一致；重复上传幂等；真链接两侧都跳过（`evil.txt -> /etc/passwd`、`sub/up -> ..` 没有被带过去，也没有无限递归），见 `docs/milestones/目录树传输-2026-10-26.txt` |
+| **M5 麒麟落地** | ✅ | 离线安装包（tar.gz + install.sh + 3 个 systemd 单元）✅、systemd 开机自启 ✅（用户态装实测）、**就地重装（升级）✅**、**安装预检前移 ✅（缺输入不再留半装前缀）**、**对端中继 / 端口预检 ✅（2026-11-12 夜批：两套装法抢 21116 在动磁盘之前拦下，真机 34/0 + 实弹复现）**、**控制端可编可装 ✅（`--with-client` 打包 + install.sh 装进前缀，2026-10-24）**、部署文档 ✅（`deploy/README.md` + `docs/DEPLOY-KYLIN.md` 第 13/14/15 节）、**设备目录 ✅（`lanlink-client --devices`：中继在线表 ∪ 台账，`--no-list` 可关；2026-10-27 真机验）**、**记住上次连接 ✅（`--last` / `--forget`，`--devices` 给命中的那行标「← 上次」；2026-10-27 真机验）**、**现场自检 ✅（`lanlink-host --diagnose`：身份 / 配置可写 / 显示 / XTest / ffmpeg / **音频（M7）** / 中继 / 本机，一条命令 + 退出码；2026-10-31 真机 7 通过 / 1 警告 / 0 失败，16 条脚本断言全过）** | 真机上 `bash install.sh --userland` 一次装通：中继+被控端都是 `enabled`+`active`、`Linger=yes`、`ExecStartPre` 的 lanlink-wait-x 真的等到 `:0`；`systemctl --user kill -s KILL` 后 `NRestarts=1` 自动拉起并重新上线；包内二进制取帧 29.6fps、相关系数 0.9969。见 `docs/milestones/M5-麒麟落地-2026-10-23.txt`。**就地升级已验**（2026-10-24）：在服务正在跑的真机上从离线包装重装 → 设备 ID 与 host.json 一字未变、二进制被替换、KILL 后 systemd 拉起的是前缀里的新二进制、再连 29.2fps/丢帧 0；见 `docs/milestones/M5-就地升级与安装预检-2026-10-24.txt`。**控制端在麒麟上编+装已验**（2026-10-24，见 `docs/milestones/麒麟控制端-2026-10-24.txt`）：`--with-client` 的包 3.8M、重装后前缀里多出 `lanlink-client`（sha 与包内/`target` 三者一致）。**整机重启后的开机自启 ✅ 已验证（2026-10-31）**：`systemctl reboot` 后 43 秒 SSH 恢复、48 秒时 `lanlink-server` 与 `lanlink-host` 双双 `active`（host 于开机后 38 秒自行拉起、`NRestarts=0` 没走重试），控制端随即连上并解出 210+ 帧、首帧 212ms、丢包 0 —— 即「无人值守开机 → 自动上线 → 能被控」整条链成立。**系统装（root，/opt/lanlink）已验（2026-11-12，用户授权后代跑）**：`sudo bash install.sh --user mis --server 192.168.223.15:21116` 退出码 0；中继升为**系统单元**（active + enabled，监听 `0.0.0.0:21116`，台账在 `/opt/lanlink/state/devices.json`），被控端**仍是用户单元**（安装脚本的设计：必须以桌面用户身份运行才能拿到 `:0`）；设备 ID `805747189` 未因换前缀而改变；Windows 控制端连上 748 AU / 解出 745 / 丢帧 0 / 首帧 250 ms / 被控端 30 fps，`--diagnose` 8 通过 / 1 警告（警告=当时屏幕被 UKUI 锁着，锁屏门禁按策略生效）。见 `docs/milestones/M5-系统装root-2026-11-12.txt`。**root 装之后真的重启过一次并验通（2026-11-16）**：开机 1 秒被控端（用户单元，靠 `linger=yes`）起来、5 秒后系统单元中继就绪并注册成功；Windows 控制端连上取 42 AU / 首帧 221 ms，画面与真机截图 **MAE 1.02、相关系数 1.0000**；趁解锁态跑 `verify-input-e2e.sh` **4 通过 / 0 失败**（`xev` 独立判据 KeyPress=5 / ButtonPress=2 / ButtonRelease=2 / MotionNotify=3）。见 `docs/milestones/开机自启-root装-2026-11-16.txt`。**两个必须记住的坑**：① 装前必须先 `systemctl --user disable --now lanlink-server.service` —— 系统单元与用户单元抢 21116，而安装脚本过去**不会自动让位**（2026-11-12 夜批已做进预检：`install.sh` 动磁盘之前查对端单元 active/enabled 与端口占用，本形态自己的中继在跑不算、「就地升级」照常放行；撞车从「装到一半才炸」变成「退出码 1 + 给出确切的 disable --now 命令」，见 `docs/milestones/安装预检对端中继-2026-11-12.txt`）；② agent 侧命令守卫禁止把口令灌进 `sudo -S`（视为暴力猜测向量，这条是对的），而且经 `ssh` 的远端 sudo **拿不到** Hermes 的 `SUDO_PASSWORD` 注入（那只改写本地终端的裸 `sudo`）—— 本轮是靠 ssh 分配 pty、在中文提示「输入密码」处应答完成的；要真正无人值守，用 `deploy/lanlink.sudoers`（已收窄到 `systemctl`/`journalctl` 几条具体命令，**装完仍需人输一次口令**）。刻意**不给** `/tmp/lanlink-*/install.sh` 这类通配：`/tmp` 任何本地用户可写，等于给任意脚本开免密 root —— 那是提权后门，不是便利。2026-10-25 复核：`systemctl reboot` 对远程会话被 polkit 要求认证（`pkcheck --action-id org.freedesktop.login1.reboot` → *Authorization requires authentication*），mis 又没有免密 sudo，所以**无人值守时重启不了真机**——这条只能等人到机器跟前再验，别写成已验。**设备目录已验（2026-10-27）**：`--devices` 列出真机「805747189 麒麟真机 在线」，`kill -s KILL` 后 1 秒内变「在线 0 / 离线」、6 秒后回到「在线 1 / 空闲 1s」且设备 ID 不变；`--no-list` 用麒麟自己的客户端验过拒绝路径（rc=1 + 说清原因）；画面基线 29.5 fps / 丢帧 0 / 相关系数 0.9989 无回归。见 `docs/milestones/设备目录-2026-10-27.txt`。**记住上次连接已验（2026-10-27）**：Windows 控制端只写 `--last`（无 `--server`、无 `--device`）直接出画面 358 AU / 355 解出 / 丢帧 0 / 首帧 262 ms / 29.6 fps，存的帧与真机截图相关系数 0.9996 / MAE 0.50%；真机自编的控制端上 `client.json` 是 `-rw-------`（涨到 0600）、`--last` 首帧 261 ms / 29.0 fps、`--forget` 后 `--last` 退出码 1；错口令 / 错设备 ID 不但不覆盖旧记录、也不会凭空建文件，口令串在配置与日志里命中 0。见 `docs/milestones/最近连接-2026-10-27.txt` |
+| **M6 加固** | ✅ | **E2E 加密 ✅（本机全链路 + 中继抓包实测）**；**PAKE（CPace/Ristretto255）✅**：口令只用来生成生成元，会话密钥 = `HKDF(X25519 共享点 ‖ PAKE 共享点)` —— 主动 MITM 的中继既解不开任何通道、也没法拿证明离线撞字典；临时验证码「用一次即失效」✅ + **每小时自动轮换 ✅（只轮换已存在的码）**+ **运行中的服务能看见 `--new-temp-code` 新写的码 ✅**；**日志脱敏 ✅ 全量**（口令只在终端/`--show` 打；**2026-10-31 补掉中继「回收会话」漏票据原值**，验收脚本加 sweep 覆盖与临时码/注册令牌/文件内容四类；会话票据改成不可逆标签 `tXXXXXXXX`；终端内容/剪贴板只记长度；两个二进制的日志一律走 stderr）；控制端口令可走 `--password-file` / `LANLINK_PASSWORD`；**鉴权锁定 ✅（`AuthState`：连错 5 次起锁 60 秒、之后翻倍封顶 300 秒、成功清零、跨会话共享；`scripts/verify-auth-lockout-e2e.sh` 本机 + 真麒麟各 7 断言全过）**；**系统指标 ✅**（`H2C::Metrics`：CPU/内存/网速，被控端读 `/proc` 差分）；**锁屏状态 ✅**（`H2C::SystemState`：锁屏时被控端**在进 Mapper 之前**丢输入并松开已按下的键；控制端也停发）；**画面中断的原因由被控端自己说 ✅（2026-11-15，`H2C::VideoError` 两端接线：编码器死了不再被误判成「连接半开」，本机真链路已验，**真机已验（2026-11-16 夜批：会话第 10 秒真机 `pkill -x ffmpeg` 打死编码子进程，被控端 journal `编码源收尾…failed=true`（已出帧 308/关键帧 21）与控制端「原因来自对面，不是本机推断」0.27 秒同轴对上；不是 15 秒静默误判半开；1 秒接回后再跑 554 帧/丢帧 0 —— failed=true 的真链路欠账就此清掉）**）** | 中继抓包看不到明文内容 —— **已用「记录字节的代理」实测**：clipboard 两个方向共 10978 字节，找不到任何明文；日志脱敏见 `docs/milestones/M6-日志脱敏-2026-10-23.txt`；**PAKE 真机实测见 `docs/milestones/M6-PAKE-2026-10-24.txt`**：永久口令 29.6fps/首帧 227ms/丢帧 0/相关系数 0.9982（与改前 0.9980 同水平）、错口令被拒、临时码走候选序号 1 首次可用第二次被拒且用完不消耗永久口令、journal 122 行口令 0 命中。**指标与锁屏的真机数字见 `docs/milestones/M6-指标与锁屏状态-2026-10-25.txt`**：`--status` 报 locked=true、CPU 0.8–0.9% 与真机 `/proc/stat` 独立差分（0.72–2.00%）同量级，内存 3792–3800MB 对得上 `free` 的「总-可用」；用**旧客户端**（不认状态）往锁屏里 `--inject`，被控端 `dropped_locked=3`、`events=0`、指针一个像素没动。**唯一遗留**：PAKE 是本仓库自研实现，没有第三方审计。**断线重连 ✅（2026-10-25）**：被控端↔中继断线自动重连（退避 1/2/4/8/15/30 s 封顶，**进程不退、设备 ID 不变**），并加注册令牌让「同一台机器重连」能拿回自己的 ID、而「后来者」仍顶不掉在线设备。真机：中继连续 KILL 5 次，host 的 MainPID 与 NRestarts 一次都没变，每次约 2–3 秒重新上线且设备 ID 仍是 805747189；重连后取帧 29.6 fps / 丢帧 0 / 首帧 229 ms / 相关系数 0.9981（基线 0.9981）。见 `docs/milestones/断线重连-2026-10-25.txt`。**控制端的断线接回 ✅（2026-10-26）**：控制端新增 `session::Live` 会话槽 + `session::drive` 会话循环，窗口跨会话不重建；真机中继被 KILL 后 **4.3 秒接回**（会话 1 543 帧 / 会话 2 1575 帧、均 30 fps 丢帧 0），接回后的帧与真机截图相关系数 0.9970 / MAE 0.73%，窗口模式 `painted=1326` 且窗口只建了一次；本机 `scripts/verify-reconnect-e2e.sh` 两会话 1947 + 3379 帧。见 `docs/milestones/断线接回-控制端-2026-10-26.txt`。**半开连接判死 ✅（2026-10-26）**：中继按 `last_seen` + `DEVICE_STALE_TTL=45s` 摘掉沉默设备（心跳 30s→10s），只影响新连接、不断已有会话；真机把被控端 `SIGSTOP` 后 49 秒被判离线（`silent_s=49 ttl_s=45`），控制端连接**75 ms** 拿到 Offline（改造前要等 15 秒握手超时），`SIGCONT` 后 2 秒用原 ID 重新上线；25 秒 `--status` 期间 0 次误判。见 `docs/milestones/半开连接判死-2026-10-26.txt`。**控制端的会话级半开判死 ✅（2026-10-26）**：`watch.rs` 加静默看门狗（`SILENCE_LIMIT=15s`，判据是视频通道的**任意帧**），TCP 半开时不再永远等下去 —— 真机把被控端 `SIGSTOP` 后 **16.1 秒**判死（`silent_s=15`）、会话按「静默 15 秒（半开？）」收尾、`SIGCONT` 后 **0.2 秒**接回（headless 两会话 1273 帧 / 丢帧 0；窗口 `painted=1244`、「窗口已就绪」只出现一次）；同轮修掉 headless `--seconds` 的「5 秒没帧就算跑完」与「握手途中 io 断开不重试」两个 bug，并修掉被控端的 `free(): invalid pointer` 崩溃（没调 `XInitThreads`，并发会话下 Xlib 无锁；改后同场景连跑 2 次 MainPID/NRestarts 不变）。部署后验收 29.5 fps / 丢帧 0 / 首帧 216 ms / 相关系数 0.9999 / MAE 0.50%。见 `docs/milestones/半开判死-控制端-2026-10-26.txt` |
+| **M7 音频** | ✅ | **被控端采集 → Opus/Ogg → 第 4 条 `audio` 通道（加密）→ 控制端解码播放/落盘**：`C2H::AudioStart/AudioStop` + `H2C::AudioState`；被控端 `audio.rs`（`pactl` 自动探默认输出设备的 `.monitor`、`-application lowdelay -frame_duration 20 -page_duration 20000`）；控制端 `audioin.rs`（ffmpeg 解 Ogg → s16le 48k 立体声 → Windows `waveOut` 播放 / `--audio-save` 写 WAV）。协议 **v3→v4**。**非 Windows 平台的实时播放 ✅（2026-11-17 真机）**：`Sink::Speaker` 以前在 unix 上是一句「这个平台还没有实时播放后端」，音频到了本机却哪儿都不去；现在把 PCM 原样交给 `aplay -t raw` 的 stdin（**这条是实测挑的：这台麒麟的 `paplay` 13.99 吃不了 raw**，喂文件「打开声音文件失败」rc=1、喂 stdin「open() 没有那个文件或目录」rc=1；`pw-play` 没有机器可验就不写进候选表），反压靠 `write_all` 阻塞，收尾先关 stdin 让播放器把尾巴放完再 kill（多一条通道，旧端在 `ProtoMismatch` 上明确报错而不是挂住）。**音频状态两端接线 ✅（2026-11-15）**：被控端每一句 `H2C::AudioState`（含「起不来」的原因 `detail`）以前都掉在控制端 `control.rs` 的空兜底里被丢弃，`C2H::AudioStop` 是协议里有、控制端从没发的死消息——又是「协议先行、两端未接」。现在控制端 `audioin::AudioWatch` 纯状态机接住它（8 相位，时钟由调用方给，12 条单测钉住每条迁移），看门狗发 `AudioStop` 让被控端别再白编码，headless 收工统计补一行可 grep 的「音频状态 : …（被控端回了 N 条 / 起不来 K 次）…」。本机真链路（proto 4、真 ffmpeg）4/4 通过：Running 记到、叫停得「被控端已确认停止」且本机原因不被对面确认句盖掉、Ended 且「一个字节都没收到」、无能力记 Unsupported；本机全量 **489 passed / 0 failed / 1 ignored** 零警告，release + linux-target check 通过。**真机验收通过（2026-11-16 夜批）**：audio_path 集成测试真机 **4/4**（首跑 1 红坐实为判据排序 bug：`missing_audio_capability…` 的硬断言排在「有声卡就 SKIP」分支**之前**，在麒麟上 SKIP 永远跑不到 —— 已修，教训：**断言排在跳过前面，等于跳过形同虚设**）；叫停全链真机复现（`--ffmpeg` 坏路 → 控制端发 AudioStop、journal `音频已停止（控制端关掉的）`、统计行「被控端已确认停止」）；`paplay` 440Hz 真实声学反采：6.4s / 峰值 4034 / 440Hz 是 1000Hz 的 1.1e11 倍（首跑假红教训：paplay 静默失败时「峰值 0 但解出 7.0 秒」也自洽，字节数对不上 64kbps 才是穿帮点，**采证必须查播放退出码**）；采集源回话为真实 USB 声卡 monitor。见 `docs/milestones/真机四条收尾与锁屏链-2026-11-16.txt` | 本机全链路（`scripts/verify-audio-e2e.sh`）：`lavfi:sine=frequency=440` → 控制端 WAV **8.20 s / 峰值 2981 / 440 Hz 功率是 1000 Hz 的 1047 倍**、解码错误 0，同会话说视频仍 6554 帧 / 丢帧 0。**真机（麒麟 PulseAudio monitor → Windows 控制端）已验（2026-11-01）**：12 s 会话收到 299 帧 / 121017 字节、解出 **10.6 s** PCM、峰值 2858、错误 0；逐 2 秒窗口 440Hz/1000Hz 功率比 1502/3635/3327/21885（t=6 s 那格是 paplay 换段）；同会话视频 354 帧 / 丢帧 0 / 29.1 fps / 首帧 265 ms，存帧与真机截图相关 **0.9977** / MAE 0.92%。见 `docs/milestones/M7-音频-2026-11-01.txt`。**麒麟控制端真的出声了（2026-11-17 夜批）**：`scripts/verify-audio-playback-e2e.sh` 在真机上跑 **12 通过 / 0 失败 / 0 跳过**（两轮一致），判据不是「播放字节数」而是**把播出去的声音用 `parecord` 从信宿 monitor 再录回来** —— 10.03 秒 / 峰值 2841 / 440 Hz 是 1000 Hz 的 **27 倍**（第二轮 33 倍），对照组（没人播时录 3 秒）44 字节 / 峰值 0，证明那段正弦只可能来自这条链路；同会话 494 帧 / 113744 字节 → 解出 9.9 秒 PCM / 播放 1892640 字节 / 错误 0，日志两句硬证据「实时播放已接上 program=aplay」「实时播放已收尾」。现网回归 355 帧 / 丢帧 0 / 首帧 216 ms / 与真机截图相关 **1.0000**。数字、被实测否掉的几条路（含 `PULSE_SINK` 对 ALSA→pulse 插件不起作用这条）与机器状态撤法见 `docs/milestones/麒麟实时播放-真机-2026-11-17.txt`；仍未验：信宿被争用时的表现、播放延迟。**麦克风转接 ✅（2026-11-18 夜批接线，05:00 班真机验收）**：`C2H::MicStart{bitrate_kbps}` + `H2C::MicState{running,codec,detail}` 两端接通，**协议里刻意没有 MicStop**（「停」= 控制端采集结束 → 写半端 EOF → 对面 read_frame 收尾）；播放层从控制端 audioin 下沉到 `lanlink-media::playback`，被被控端 mic 复用（同一份 aplay/raw-stdin/尾巴纪律只留一份副本）；控制端 `--mic / --mic-source / --mic-bitrate`（Windows dshow 枚举、unix pulse:default、lavfi 带 -re；**本机采集起来了才发 MicStart**）；被控端 `mic_sink`（speaker/null，拼错让服务起不来）。真机测试台 `verify-mic-realkylin-e2e.sh` **18/0/0 两轮一致**（monitor 录回 8.45 秒 / 峰值 2841 / 440Hz 是 1000Hz 的 6.9e7 倍；对照组峰值 0；EOF 后无幽灵音；MicStart 整轮恰好 1 次；测试台口令 0 命中）；**Windows→麒麟跨机一轮 13/0/1 跳过**（控制端上行 98491 字节 == 被控端收到字节，monitor 录回比值 2.4e8 倍）；正式单元收尾账 `bytes=99975 frames=424 pcm=1620000 played=1620000 peak=2981`；现网回归 355 帧 / 丢帧 0 / 首帧 220 ms / 相关 **1.0000 / MAE 0.37%**。本轮顺带修掉声学判据器自身口径 bug（见 `docs/milestones/麦克风转接-2026-11-18.txt` 第八节 —— 交织立体声按 mono 时间基喂 Goertzel，比值随窗口相位抽签，「27/33 倍」旧数即此病）。收尾补验：**双向同会话 12/0**（--audio 与 --mic 互不拖垮：上行 1.3e7 倍、下行 9.80 秒、画面 2514 帧 / 丢帧 0）与**麒麟真麦采集观察**（alsa_input 上行 48254 字节 / peak=598，非静音即成立）；见 `docs/milestones/麦克风转接-2026-11-18.txt`。**同日 22:00 班销掉 M7 最后三格数字（播放延迟 / 双向延迟 / 信宿争用）**：`scripts/verify-audio-latency-e2e.sh` 真机 **22 通过 / 0 失败 / 1 跳过 × 两轮** —— 锚点用两端 INFO 时间戳、起声用 monitor 录回的带通能量过半判据（±0.15 s）；下行 1.29/1.19 s、上行 1.19/1.29 s，**总延迟 ≈ 播放末端段**（瓶颈在 aplay/Pulse 缓冲，不在网络）；争用段 = PulseAudio 混音共享：paplay 干扰音跳变 >9000 倍时 440 功率纹丝不动、控制端零句失败照常收工。仍缺的只有 Windows 侧末端段、跨机数值（需对表）与物理声学回路；见 `docs/milestones/音频延迟与信宿争用-2026-11-18.txt`。**01:00 班把其中两格补上（2026-11-19）**：共享 pump 加 `TailWatch` 自报「实时播放首包已播完 / 播放末端统计」锚点 + `scripts/clock-offset.py` 对表（常驻 ssh 往返，±0.002 s；旧记录「真机慢 10 分钟」已不存在，两机只差 −0.071 s）→ 新台架 `scripts/verify-audio-cross-e2e.sh` **20 通过 / 0 失败 / 0 跳过 × 两轮**；首跑就撞上并修掉**真产品 bug**：winmm `WaveHdr` 字段序错（真 WAVEHDR 的 dwUser 排在 dwFlags 前），`waveOutPrepareHeader` 回 11，**Windows 侧 --audio 此前从没真出过声**（历轮绿全是 --audio-save 落盘路径）—— 修正 + size_of/offset_of 断言钉死。数值：跨机下行首块放完 0.127/0.162/0.154/0.144 s（= 被控端起流 → 首块在 waveOut 上**播完**，DONE 语义=真放过），本机末端段 54 ms（首包解码 27~32 + 首块等放完 21~27）；跨机上行 0.071/0.081 s（注意 unix 侧「首包播完」=进缓冲，出声仍以上一班 monitor 的 ~1.2 s 为准 —— 两个后端的锚点语义不同）。现网回归 355 帧 / 丢帧 0 / 首帧 222 ms / corr 0.9999 / MAE 0.45%；麒麟侧 latency 台架复跑 22/0/1 同数无回归。见 `docs/milestones/跨机延迟与winmm修正-2026-11-19.txt`。**05:00 班把上一班留下的那句「要降延迟先动播放命令的缓冲参数」兑现**：真机两个独立口径量出 aplay 不给参数时播放末端段 = **0.437 s**（`pactl list sink-inputs` 的缓冲延迟 300208 + 信宿延迟 136571 µs，与录音时间基无关）/ 1.098 s（monitor 回采台架），`-B 50000 -F 12500` 分别降到 **0.046 / 0.498 s**，再小（-B 20000）没有可测收益 —— 于是候选表默认钉这一档，并加现场开关 `LANLINK_AUDIO_TAIL_MS`（写坏就起流失败并把开关名写进错误，不静默退回默认）。**真机 A/B（同一台架同一脚本只换二进制）：Pulse 自报 0.4002/0.4018 → 0.0675/0.0533/0.0645/0.0644 s（**省 0.33~0.35 s，6~7.5 倍**），双向稳态都没掉过声音（无 xrun），`verify-audio-latency-e2e.sh` 终版判据下 26 通过 / 0 失败 / 1 跳过 与 25 / 0 / 2 两轮、`verify-audio-playback-e2e.sh` 15/0/0 复跑无回归**；档位自证进日志（`实时播放已接上 program=aplay buffer_us=50000 period_us=12500`），验收台加了「Pulse 自报末端段 < 0.25 s」这条硬判据。**判据器三个自身问题**一并挖掉：过半阈值落在启动爬坡里（同一二进制两轮差 0.75 s）、「每窗都过 90%」被 440/880 拍频纹波抽签（差 0.45 s）→ 最终用「0.45 s 段滑动中位数达稳态 90%」，以及 monitor 台架的绝对值不能当总延迟（它说 0.44~0.59 s 而 Pulse 说 0.064 s）。顺带定性：换上小缓冲后那段 2.2 s 的「爬坡-掉零-再爬」基本消失，所以它原先就是大缓冲的起流形状，不是网络也不是这台机器的固有性质（`scripts/probe-onset-ramp.sh` 四条台架排除法）。现网回归 355 帧 / 丢帧 0 / 首帧 209 ms / corr **0.9999** / MAE 0.45%。见 `docs/milestones/播放末端段缓冲档位-真机-2026-11-19.txt` |
+| **M8 bulk 按流流控** | ✅ | **按流滑动窗口（2026-11-22）**：`BulkKind::Credit`（`FLAG_CREDIT=0x02`，无载荷）+ `ClientHello` / `HostHelloOk` 的 `bulk_window`（`#[serde(default)]`，**双方都声明才启用**）；接收方每消费一帧还一条信用，发送方窗口用完等信用（`lanlink_bulk::STREAM_WINDOW = 16` 帧 = 1 MiB 在途）；读任务先 `try_send`，满了才退回老的阻塞式分派（**不丢数据**）；新 `Stream::split()` 把发/收拆成两半（共享一个 Core，注销仍在 Drop）；连接断/收尾时关许可，卡在窗口上的发送立刻 `BrokenPipe`。两条端口映射桥改成「一个方向一个任务」（上行 = 本机 socket 读 + 等窗口发送，下行 = bulk 读 + 有界队列 + 独立写任务）——`send_data` 会等信用，绝不能再留在 `select!` 分支体里。**文件传输仍走 `register_unwindowed`**：控制端 `fsx` 是独占整条连接直写、不读信用，窗口由**接收方**逐流决定 | **真机 22/0/0 × 两轮**（`scripts/verify-samekind-concurrency-e2e.sh`，改前 21/0/1）：A 停读 10 s 期间另一条 1 MiB 往返 **19 ms / 30 ms**（改前 6892 ms），A 自己 4 MiB 恢复后回读 27 ms、零丢字节；6 条全双工流 sha256 全一致；同一真机日志里 `window=Some(16)`（新控制端）与 `window=None`（旧控制端）同时出现 = 兼容性现场证据。现网回归（旧 host + 新 client）355 帧 / 29.6 fps / 首帧 220 ms / corr 0.9985；换正式被控端到 HEAD 后 355 帧 / 首帧 230 ms / corr 0.9985，fs 2 MiB put/get sha256 三处一致。本机 616/0/1 零警告（基线 608），`verify-portmap-e2e`（含只发不收 4 MiB）与 `verify-files-e2e`（6 MiB）都通过。见 `docs/milestones/按流滑动窗口-真机-2026-11-22.txt`。**多控制端与高延迟链路（2026-11-23 01:00 班，真机两轮）**：`scripts/verify-multi-client-e2e.sh` —— 6 个控制端同时在**同一台**被控端上（3 个视频 + 3 个端口映射打**同一个**目标）**42/0/0 × 两轮**：三个视频端各 195 帧 / 丢帧 0 / 存帧与真机截图 corr 0.9999 MAE 0.45%，三条 1 MiB 全双工流 42~59 ms 逐流 sha256 一致、各自统计「连接 1」互不串，6 条会话都 `window=Some(16)`，被控端同 PID 全程没变且无 ABRT。会话反复开关（`scripts/verify-session-churn-e2e.sh`，串行 12 + 并发 4×3）**14/0/0 × 两轮**：ffmpeg 子进程与子进程数收尾全归零、句柄 10 全程不变、线程回到 17，RSS 增量 20 MB / 9.7 MB、预热后每条会话 730 KB / 193 KB（缓存与碎片，不是单调泄漏）。高延迟链路（`scripts/verify-bulk-window-wan-e2e.sh` + `latency-proxy.py` + `calibrate-latency-proxy.py`）**11/0/0**：控制端↔中继插 0/25/50/100 ms 单向延迟，每档 1 MiB + 4 MiB 全双工都 sha256 一致；1 MiB 往返 44 / 91 / 377 / 558 ms，同档**裸代理**地板 22 / 80 / 144 / 232 ms —— 内网没有窗口代价，广域网上吞吐被「窗口 16 帧 = 1 MiB」封顶（≈窗口/RTT）。见 `docs/milestones/多控制端并发与会话泄漏-真机-2026-11-23.txt`。**窗口帧数改成握手协商值（2026-11-23 05:00 班）**：`ClientHello` / `HostHelloOk` 各带 `bulk_window_frames: u16`（`#[serde(default)]`，0 = 没声明），口径只在一处 `lanlink_bulk::negotiate_window((bool,u16),(bool,u16)) -> Option<usize>` —— 双方都声明才开、两端取**较小值**（发送方在途上限必须 ≤ 接收方能缓冲的量）、0 按 `STREAM_WINDOW`(16)、最后钳在 `WINDOW_MIN..=WINDOW_MAX`(1..=96)。被控端配置项 `bulk_window_frames`（默认 16，写出界**让服务起不来**）+ `--bulk-window`；控制端 `--bulk-window`（走 `LANLINK_BULK_WINDOW` 环境变量，同 OS 模式凭据的做法）。PROTO_VERSION 仍 4、中继零改动：老端不发字段 → 0 → 16，行为与改前一致。 | 一条流的消费端卡住时，只有它自己停 —— 同连接上别的流照常（这就是本节的全部交付）。**已验**：三台及以上控制端（6 条并发会话）、跨会话三条端口映射打同一目标、会话反复开关不泄漏、高延迟下窗口/信用不丢字节不卡死。**窗口帧数协商（2026-11-23 05:00 班，真机 14/0/0 × 两轮）**：`scripts/verify-bulk-window-negotiation-e2e.sh` —— ①两端都写 64 → 控制端 `Some(64)`、被控端 `window=Some(64) client_frames=64 host_frames=64`（**两边各算一次、对上了才叫验过协商**）；②一端 64、一端 24 → 两端都 `Some(24)`（取 min 在线上真的生效）；③控制端不声明（等同老端）→ `Some(16)`，不被对面的 64 拉大；④50 ms 单向延迟下 4 MiB 全双工 **16 帧 857/859 ms vs 64 帧 340/318 ms（提速 60%/63%）**，四条流 sha256 全一致；⑤**新控制端 + 旧被控端二进制**（备份件 `lanlink-host.bak-20261123_051410`，它根本不认识这个字段）→ 两端都 `Some(16)`、1 MiB 一致（17/0/0 那一轮）。「窗口 16 帧是广域网吞吐上限」这条从此有了对照组，而不再是一个常数。本机 616 → **620 passed / 0 failed / 1 ignored（零警告）**。见 `docs/milestones/窗口帧数协商-真机-2026-11-23.txt`。**双端都慢（2026-11-23 22:00 班，本机双代理，两轮 28/0/0）**：`scripts/verify-bulk-window-dual-leg-e2e.sh` —— 控制端腿与被控端腿各插一个用户态延迟代理（路程 RTT = 4d，d 是每腿单向）：d=50（200 ms）4 MiB 全双工 1764/1685 ms → 574/575 ms（**2.9~3.1 倍**，两轮），d=25（100 ms）562/562 → 323/213 ms（1.7~2.7 倍），每条流 sha256 一致、两端各自都 `window=Some(n) client_frames=n host_frames=n`；1 MiB 只有 1.5 倍（1 MiB 本身就等于 16 帧窗口，瓶颈换成建会话 —— 别拿 1 MiB 判窗口）。同轮顺带量出**一次 `--ls :/` 的固定开销 ≈ 6 个 RTT + 0.4 s 本机开销**（d=50 时 1510~1615 ms），于是 fs 4 MiB 在 200 ms 路程上「1745~1803 ms 里只有 0.2~0.3 s 是数据」，16 MiB 与 4 MiB 用时几乎一样 —— **fs 的短传输瓶颈是建会话，不是带宽**；把 `lanlink_bulk::STREAM_QUEUE` 从 8 临时改成 64 实测毫无改善（1805/1598 vs 1752/1598），别再走「加大缓冲给 fs 提速」这条路。见 `docs/milestones/双端延迟与固定开销-2026-11-23.txt`。**仍未验**：多信宿音频争用（这台机器只有一块声卡）；窗口帧数的**上限 96** 是内存账定的（96 × 64 KiB = 6 MiB 在途/流）、不是测出来的最优点；延迟台架只有「延迟」这一项（没有丢包 / 带宽上限 / 抖动），两跳延迟下的视频首帧也没量；一次操作的 ~6 RTT 握手开销未优化 |
 
 ### M5 落地：部署形态（systemd + 离线安装包）
 
 内网没有公网、没有 apt 源，所以**没有 deb/rpm 仓库**：安装包就是
-`uulan-<ver>-x86_64-linux.tar.gz`（三个二进制 + 三个 systemd 单元 + `install.sh` + 文档），
-两条安装路径：`sudo bash install.sh`（root，`/opt/uulan`）或 `bash install.sh --userland`
-（普通用户，`~/.local/uulan`，现场拿不到 sudo 口令时用）。
+`lanlink-<ver>-x86_64-linux.tar.gz`（三个二进制 + 三个 systemd 单元 + `install.sh` + 文档），
+两条安装路径：`sudo bash install.sh`（root，`/opt/lanlink`）或 `bash install.sh --userland`
+（普通用户，`~/.local/lanlink`，现场拿不到 sudo 口令时用）。
 
 几个决定不是风格问题，是「起不起来」的问题：
 
 - **被控端永远是 systemd 用户单元。** 它要 x11grab 抓 `:0`、要 XTest 注入、要读
   `~/.Xauthority`；系统单元跑在 root 下没有会话，X11 授权直接拦住 → 黑屏。
-- **开机顺序不靠 autologin**：用户单元挂 `default.target`，`ExecStartPre=uulan-wait-x 300`
+- **开机顺序不靠 autologin**：用户单元挂 `default.target`，`ExecStartPre=lanlink-wait-x 300`
   先等 `xdpyinfo` 能打开 `:0`，超时以 1 退出 → `Restart=always` 再等一轮。
   于是「先开机、后登录」也能在登录后自己追上。
-- **口令不进 journal**：`uulan-host` 的访问密码只在 stdout 是终端、或显式 `--show` 时才打印
-  （`journalctl --user -u uulan-host` 现场最容易被贴进工单）。
+- **口令不进 journal**：`lanlink-host` 的访问密码只在 stdout 是终端、或显式 `--show` 时才打印
+  （`journalctl --user -u lanlink-host` 现场最容易被贴进工单）。
 - **中继要两份模板**：系统装带 `ProtectHome/ProtectSystem` 沙箱；用户态装**不能** hide 家目录
-  （台账 `state/devices.json` 就写在那里），所以单独一份 `uulan-server.user.service`。
+  （台账 `state/devices.json` 就写在那里），所以单独一份 `lanlink-server.user.service`。
 - **打包与安装的路径约定，必须由「从包里装一遍」来证**：第一次从离线包装就断在
-  `uulan-wait-x` 的位置差异上（源码树在 `deploy/`，包里在 `bin/`），`set -e` 把安装打断，
-  留下一个只有 `uulan-host` 的半装前缀。
+  `lanlink-wait-x` 的位置差异上（源码树在 `deploy/`，包里在 `bin/`），`set -e` 把安装打断，
+  留下一个只有 `lanlink-host` 的半装前缀。
 
 实测（2026-10-23 真麒麟，用户态装）：`enabled`+`active`、`Linger=yes`、
 `systemctl --user kill -s KILL` 后 `NRestarts=1` 自动拉起并重新上线（同一设备 ID）、
 包内二进制取帧 29.6 fps、与真机截图相关系数 0.9969。
-**这两格后来都补验了**：整机重启后的自启（2026-10-31：`systemctl reboot` 后 43 秒 SSH 恢复、48 秒双双 `active`）、root 系统装 `/opt/uulan`（2026-11-12，设备 ID 未变）。详见 `docs/milestones/M5-麒麟落地-2026-10-23.txt`、`docs/milestones/M5-系统装root-2026-11-12.txt`。
+**这两格后来都补验了**：整机重启后的自启（2026-10-31：`systemctl reboot` 后 43 秒 SSH 恢复、48 秒双双 `active`）、root 系统装 `/opt/lanlink`（2026-11-12，设备 ID 未变）。详见 `docs/milestones/M5-麒麟落地-2026-10-23.txt`、`docs/milestones/M5-系统装root-2026-11-12.txt`。
 
 #### 就地升级与安装预检（2026-10-24）
 
-内网现场的升级路径只有一条：把新的 `uulan-<ver>-x86_64-linux.tar.gz` 拷进去、解包、
+内网现场的升级路径只有一条：把新的 `lanlink-<ver>-x86_64-linux.tar.gz` 拷进去、解包、
 在**服务正在跑**的机器上重跑一遍 `install.sh`。这条路径的真机实测结论：
 
-- **配置与身份不会被覆盖**：重装前后 `~/.config/uulan/host.json` 的 sha256 一字未变
+- **配置与身份不会被覆盖**：重装前后 `~/.config/lanlink/host.json` 的 sha256 一字未变
   （设备 ID 805747189、访问口令、临时码全在），安装摘要会自己把设备 ID 读出来打印。
 - **跑起来的是前缀里的新二进制**：`systemctl --user kill -s KILL` 让 systemd 重新拉起后，
-  `readlink /proc/<pid>/exe` 指向 `~/.local/uulan/bin/uulan-host`，其 sha256 与 `target/release` 一致。
+  `readlink /proc/<pid>/exe` 指向 `~/.local/lanlink/bin/lanlink-host`，其 sha256 与 `target/release` 一致。
 - **在 ext4 上替换正在运行的可执行文件不需要先停服务**：`install` 走的是 unlink+create，
   同物异位对照（运行中的 `sleep` 被 install 覆盖）退出码 0、进程照旧跑；
   所以「升级 = 重装 + 重启服务」，没有 ETXTBSY 这一关。
 
-**安装预检必须挡在动磁盘之前。** 原来的预检漏了 `uulan-wait-x`（它在 `install -d $PREFIX`
+**安装预检必须挡在动磁盘之前。** 原来的预检漏了 `lanlink-wait-x`（它在 `install -d $PREFIX`
 和两个二进制落盘**之后**才去找），于是缺它就在装到一半时 die —— 真机上真的留下过
 一个只有 host+server 的半装前缀，`systemctl` 显示 failed，而安装输出看着只是「报了个错」。
 现在三种布局的查找都在预检段（前缀一个字节都不写），并由 `scripts/verify-install-preflight.sh`
@@ -408,17 +408,17 @@ uulan/
 #### 控制端（麒麟）编得出来、装得进去（2026-10-24）
 
 设计目标一直是「控制端同时支持麒麟和 Windows」，但到这一轮之前，**麒麟侧的二进制从来没存在过**：
-`libx11-dev` 在麒麟源里装不上，`x11.pc` / `X11/*.h` / `libX11.so` 全缺，`cargo build -p uulan-client`
+`libx11-dev` 在麒麟源里装不上，`x11.pc` / `X11/*.h` / `libX11.so` 全缺，`cargo build -p lanlink-client`
 直接断在 `tiny-xlib` 的 `pkg-config x11` 上。两处修法（都是构建期的事，不动业务代码）：
 
 - **softbuffer 走 dlopen**：unix 段加 `x11-dlopen` 特性（`tiny-xlib/dlopen` + `x11rb/dl-libxcb`），
   libX11/libxcb 变成运行期 `dlopen`，构建期不需要任何 X11 开发文件。
-- **`#[link(name = "X11")]` 的链接期软链自己造**：`uulan-clip` / `uulan-host` 各加一个 `build.rs`，
+- **`#[link(name = "X11")]` 的链接期软链自己造**：`lanlink-clip` / `lanlink-host` 各加一个 `build.rs`，
   系统里没有 `libX11.so` 时在 `OUT_DIR/x11-link/` 里软链出这个名字再 `cargo:rustc-link-search`。
   以前这条路要走 root 改 `/usr/lib`，现场没有 sudo 口令就断在这里。
 
 由此 `make-package.sh --with-client` 能打出带控制端的离线包，`install.sh` 见到包里有
-`uulan-client` 就装进前缀（它不是服务，不建单元）。真机实测：麒麟控制端 headless 29.7 fps /
+`lanlink-client` 就装进前缀（它不是服务，不建单元）。真机实测：麒麟控制端 headless 29.7 fps /
 首帧 256ms / 丢帧 0 / 与真机截图相关系数 0.9998、MAE 0.50%；开窗 15 s `painted=870`；
 `--term` 里 shell 的 `exit 3` 原样回来。详见 `docs/milestones/麒麟控制端-2026-10-24.txt`
 与 `docs/DEPLOY-KYLIN.md` 第 15 节。
@@ -426,7 +426,7 @@ uulan/
 #### 对端中继 / 端口预检（2026-11-12 夜批，真机）
 
 「两种装法不能同时跑中继」原来只是文档纪律，白天那次 root 系统装第一次真的撞上
-（`docs/milestones/M5-系统装root-2026-11-12.txt` 第 1 条）。撞车的形态和当年 `uulan-wait-x`
+（`docs/milestones/M5-系统装root-2026-11-12.txt` 第 1 条）。撞车的形态和当年 `lanlink-wait-x`
 一模一样：**失败要到 restart 才暴露，那时 prefix 已建、二进制已换、单元已写** —— 半装前缀
 加起不来的服务。所以预检清单加了两行（`install.sh`，全只读）：
 
@@ -438,7 +438,7 @@ uulan/
   否则「就地升级」（M5 验过的正式路径）会被自己的端口挡死；放行条件写成断言钉住。
 
 验收：`scripts/verify-install-preflight.sh` 从 15 条扩到 34 条（系统装分支靠
-`UULAN_FAKE_ROOT` / `UULAN_SYSTEM_UNIT_DIR` 两个测试覆盖项在沙箱里演 —— 真非 root 时它
+`LANLINK_FAKE_ROOT` / `LANLINK_SYSTEM_UNIT_DIR` 两个测试覆盖项在沙箱里演 —— 真非 root 时它
 写不进 `/etc`，不构成提权）：真机 34/0、本机 32/0（3 条正常路径在 MSYS 标 SKIP）。
 实弹复现：真机现网「系统单元在跑」状态下 `--userland` 安装退出码 1、prefix 未创建、
 让位命令正确。数字见 `docs/milestones/安装预检对端中继-2026-11-12.txt`。
@@ -448,7 +448,7 @@ uulan/
 控制端不再是 headless —— **默认开窗口**显示画面，加 `--headless` 回到命令行模式
 （原来的统计输出格式一字未变，端到端测试仍走那条路）。
 
-实现都在 `crates/uulan-client/src/window.rs`，四个要点：
+实现都在 `crates/lanlink-client/src/window.rs`，四个要点：
 
 - **winit 的事件循环必须在主线程。** `#[tokio::main]` 的 async 主体本来就在主线程，
   所以直接在里头同步调用；**不要**为了「把主线程留给窗口」去 spawn 线程 ——
@@ -474,10 +474,10 @@ painted=653             # 10 秒里窗口真的呈现了 653 帧
 
 ```
 控制端窗口事件 (window.rs)
-  → uulan_client::input：坐标归一化 / 滚轮折算 / 物理键查表 / 输入法分流
-  → uulan_client::control::ControlLink（一半任务写、一半任务读）
+  → lanlink_client::input：坐标归一化 / 滚轮折算 / 物理键查表 / 输入法分流
+  → lanlink_client::control::ControlLink（一半任务写、一半任务读）
   → C2H 帧 → 中继 → 被控端 control_loop (session.rs)
-  → uulan_host::input::Mapper（纯状态机）→ Inject → InputSink
+  → lanlink_host::input::Mapper（纯状态机）→ Inject → InputSink
   → Linux: XTest (x11.rs)；其他平台: NullSink 如实报 InputError
 ```
 
@@ -494,7 +494,7 @@ painted=653             # 10 秒里窗口真的呈现了 653 帧
 - **连发不叠加**。被控端在会话开始时 `XAutoRepeatOff`（退出时恢复），连发只来自控制端
   的 `Key{repeat:true}`：收到一次就再发一次「按下」、**不配松开**。若两端都连发，速率会翻倍。
 - **绝不把 VK 当 keycode**。未知 VK 直接不注入。这条有跨 crate 测试钉住：
-  `VK_TABLE` 里每个 VK 都必须被 `uulan-protocol::vk` 认识 —— 写完第一次跑就抓出一个
+  `VK_TABLE` 里每个 VK 都必须被 `lanlink-protocol::vk` 认识 —— 写完第一次跑就抓出一个
   `VK_OEM_102 (0xe2)` 没映射，表现会是「这个键按下去没反应」。
 - **收尾要松开所有键**。按「后按先松」的顺序释放（`Vec` 保序，不是 `BTreeSet` 的字典序），
   修饰键最后起来。网络断了、客户端崩了都不能在被控端留下一个「一直按住 Ctrl」的键盘。
@@ -509,10 +509,10 @@ painted=653             # 10 秒里窗口真的呈现了 653 帧
 ```
 cargo test --workspace        181 passed / 0 failed   （原基线 146，新增 35）
 cargo build --release         0 警告
-cargo check -p uulan-host --target x86_64-unknown-linux-gnu   0 警告（X11 后端在 Linux 目标下编译通过）
+cargo check -p lanlink-host --target x86_64-unknown-linux-gnu   0 警告（X11 后端在 Linux 目标下编译通过）
 ```
 
-新增的两条**两端全链路**测试在 `crates/uulan-client/tests/input_path.rs`：真 server、
+新增的两条**两端全链路**测试在 `crates/lanlink-client/tests/input_path.rs`：真 server、
 真被控端会话、真 wire 报文，被控端只把 XTest 换成「记录型 sink」，逐条比对注入指令：
 
 ```
@@ -567,7 +567,7 @@ unknown_vk_and_sub_notch_wheel_inject_nothing
 #### 真机验收（2026-10-23）：XTest 真的把键鼠打进了 X 服务器
 
 两种验法以前都没有：窗口模式要人手点，命令行没有注入开关。这一轮补的是
-**`uulan-client --inject`**（`crates/uulan-client/src/inject.rs`）—— 把一串动作写成脚本，
+**`lanlink-client --inject`**（`crates/lanlink-client/src/inject.rs`）—— 把一串动作写成脚本，
 沿真实链路发出去（控制通道 → 中继 → 被控端 `Mapper` → XTest），再由**第三方观察者**
 给结论：
 
@@ -591,7 +591,7 @@ xset q → auto repeat: on                              ← 会话结束还原�
 
 ### M2.5 进行中：剪贴板双向（文本已完成）
 
-独立 crate `crates/uulan-clip`，沿用键鼠那套分层：
+独立 crate `crates/lanlink-clip`，沿用键鼠那套分层：
 
 ```
 ClipSync（纯状态机：该不该发 / 该不该写 / 该不该闭嘴）        ← 任何平台都能 cargo test
@@ -599,7 +599,7 @@ ClipSync（纯状态机：该不该发 / 该不该写 / 该不该闭嘴）      
   └─ X11 后端（麒麟被控端 + Linux 控制端）：CLIPBOARD/PRIMARY selection
 ```
 
-两端各一条 500ms 轮询（[`uulan_clip::POLL_INTERVAL`]），走的是**已有的 control 连接**，
+两端各一条 500ms 轮询（[`lanlink_clip::POLL_INTERVAL`]），走的是**已有的 control 连接**，
 协议一行没改 —— `C2H::Clip` / `H2C::Clip` 早就在 `msg.rs` 里躺着。
 
 #### 几个不是「照协议填一遍」的地方
@@ -634,10 +634,10 @@ ClipSync（纯状态机：该不该发 / 该不该写 / 该不该闭嘴）      
 ```
 cargo test --workspace                                         200 passed / 0 failed  （基线 187，+13）
 cargo build --release                                          0 警告
-cargo check -p uulan-host -p uulan-clip --target x86_64-unknown-linux-gnu   0 警告
+cargo check -p lanlink-host -p lanlink-clip --target x86_64-unknown-linux-gnu   0 警告
 ```
 
-两端全链路（`crates/uulan-client/tests/clipboard_path.rs`，真 server + 真会话 + 真 wire，
+两端全链路（`crates/lanlink-client/tests/clipboard_path.rs`，真 server + 真会话 + 真 wire，
 只把「系统剪贴板」换成内存版）：
 
 ```
@@ -692,7 +692,7 @@ SET-OK <<<PROBE-WRITE-42>>>
 外部客户端：OR-GET len=14 <<<PROBE-WRITE-42>>>  我们的 owner 侧能应答外部 requestor
 ```
 
-`crates/uulan-clip/examples/x11_clip_probe.rs` 就是这条验收的探针（写完保持持有 N 秒，
+`crates/lanlink-clip/examples/x11_clip_probe.rs` 就是这条验收的探针（写完保持持有 N 秒，
 好让外部客户端在这期间读回）。**跨机整链（Windows ↔ 麒麟）仍未验**：cron 上下文里整个会话都拿不到
 Windows 剪贴板（`OpenClipboard` 一律 `ERROR_ACCESS_DENIED(5)`，连 `clip.exe` 都「拒绝访问」），
 所以既不能说通也不能说不通 —— 取证见 `docs/milestones/剪贴板跨机-环境判定-2026-10-31.txt`。
@@ -700,7 +700,7 @@ Windows 剪贴板（`OpenClipboard` 一律 `ERROR_ACCESS_DENIED(5)`，连 `clip.
 验收入口是 `scripts/verify-clipboard-cross.sh`，**必须在交互式桌面会话里跑**：
 它的第 0 步先探本会话能否读写剪贴板，探不到就退出 2（并明说「不要据此判定不通」）。
 
-**2026-11-11 夜批补：麒麟 ↔ 麒麟跨显示整链两个方向都验过**（真 v4 加密链路）：控制端 `uulan-client` 跑在
+**2026-11-11 夜批补：麒麟 ↔ 麒麟跨显示整链两个方向都验过**（真 v4 加密链路）：控制端 `lanlink-client` 跑在
 物理 `:0`（剪贴板跟 `$DISPLAY`），测试台被控端 `--capture x11::99.0`（后端跟 capture 显示号走，
 `host/session.rs` 的 `params.capture.display()`），两条 X 连接上的独立进程。判据用 `x11_clip_probe`：
 `:0` SET `XCLIPA-…` → `:99` 探针 `GET-BEFORE len=17 <<<XCLIPA-…>>>`；`:99` SET `XCLIPB-…` → `:0` 探针读回。
@@ -717,7 +717,7 @@ Windows 剪贴板（`OpenClipboard` 一律 `ERROR_ACCESS_DENIED(5)`，连 `clip.
    不加就报 `error calling dlltool 'dlltool.exe': program not found`。
 2. **位于 `D:/default-workspace/` 下的 exe 写不了任何文件**（换到 `D:/` 下立刻正常）。
    这是目录级执行策略，不是代码问题，但会让 `cargo test` 里所有涉及写盘的断言失真。
-   诊断工具：`cargo run -q -p uulan-host --example fs_probe`，把它拷到 `D:/` 下再跑一遍对照。
+   诊断工具：`cargo run -q -p lanlink-host --example fs_probe`，把它拷到 `D:/` 下再跑一遍对照。
 
 ### M4 剪贴板：能力探测与失败留痕（2026-10-31 夜批）
 
@@ -752,7 +752,7 @@ Windows 剪贴板（`OpenClipboard` 一律 `ERROR_ACCESS_DENIED(5)`，连 `clip.
 | 控制端 | ffmpeg 解码的 rawvideo 每帧字节数也定死了 | 收到新尺寸的 `VideoCfg` → 杀旧解码器、起新解码器、**socket 不断**接着收 |
 | 被控端 | 注入的坐标按屏幕尺寸换算 | 同一个信号同步给 `Mapper`，否则「画面变了、点哪儿都不对」 |
 
-#### 控制端：按「代」重建解码器（`crates/uulan-client/src/watch.rs`）
+#### 控制端：按「代」重建解码器（`crates/lanlink-client/src/watch.rs`）
 
 ```
 supervise（总管，一个任务）
@@ -776,7 +776,7 @@ supervise（总管，一个任务）
 - 统计里新增 `resizes` / `cfg_w` / `cfg_h`：`--headless` 的统计会打
   「解码器重建 N 次」「当前画幅 WxH」，窗口模式打在关窗那行。
 
-#### 被控端：探针 + 重开编码源（`crates/uulan-host/src/session.rs`）
+#### 被控端：探针 + 重开编码源（`crates/lanlink-host/src/session.rs`）
 
 - **探针是可注入的**（`ScreenProbe = Arc<dyn Fn() -> Option<Screen> + Send + Sync>`）：
   生产环境是 `xdpyinfo`（放进 `spawn_blocking`，不占 tokio worker），测试塞一个按剧本
@@ -795,10 +795,10 @@ supervise（总管，一个任务）
 ```
 cargo test --workspace                                          206 passed / 0 failed（基线 200，+6）
 cargo build --release                                           0 警告
-cargo check -p uulan-host --target x86_64-unknown-linux-gnu     0 警告
+cargo check -p lanlink-host --target x86_64-unknown-linux-gnu     0 警告
 ```
 
-控制端单独一代（`crates/uulan-client/tests/resize_path.rs`，假发流器 + 真 ffmpeg 解码）：
+控制端单独一代（`crates/lanlink-client/tests/resize_path.rs`，假发流器 + 真 ffmpeg 解码）：
 先 320x240 一段、再插一条**只报帧率**的 `VideoCfg`、再 480x360 一段。
 
 ```
@@ -806,7 +806,7 @@ cargo check -p uulan-host --target x86_64-unknown-linux-gnu     0 警告
 断言：三条 VideoCfg 只重建了一次（帧率上报不触发）；两代帧字节数各自正确；三类画幅之外不出现别的
 ```
 
-两端全链路（`crates/uulan-client/tests/resize_host.rs`，真 server + 真被控端会话 +
+两端全链路（`crates/lanlink-client/tests/resize_host.rs`，真 server + 真被控端会话 +
 真 lavfi 采集 + 真 x264 + 真协议 + 真解码；替身只有探针与注入 sink）：
 
 ```
@@ -858,7 +858,7 @@ cargo check -p uulan-host --target x86_64-unknown-linux-gnu     0 警告
   注入』的入口」—— 入口现在有了：`--inject-live` 在**正在看的这条会话里**按脚本发键鼠，
   每一步都现取当时的画幅（`--inject` 是独立会话 + 握手时的固定尺寸，天生验不了这条）。
   判据脚本 `scripts/verify-resize-input-e2e.sh`（2026-11-12 写好，2026-11-13 夜批第一次
-  跑真机，物理 `:0`、现网 `/opt/uulan/bin/uulan-host`，**23 断言全过 / 退出码 0**）。
+  跑真机，物理 `:0`、现网 `/opt/lanlink/bin/lanlink-host`，**23 断言全过 / 退出码 0**）。
   独立判据是同机 `xdotool getmouselocation`：换代前 `move:960,540`→(960,540)；随即把帧缓冲
   换成 1280x720（按日志行号核死「解码器已重建」夹在两次注入之间）；换代后 `move:640,360`→
   (640,360) 且该行「注入换算」自报画幅=1280x720（钉住控制端那一半）；`movn:0.9,0.9`→
@@ -927,7 +927,7 @@ cargo check -p uulan-host --target x86_64-unknown-linux-gnu     0 警告
 
 - **协议**：`HostVideoCfg` 加 `enc_w/enc_h`（`serde(default)`，0 = 与 `w/h` 相同，老被控端照旧）。
   控制端解码器按 `encoded_size()` 起、按它判「要不要重建」；**输入换算仍用 `w/h`**。
-- **唯一换算处**：`uulan_media::ffmpeg::scaled_size(w, h, scale)` —— 向下取整再清最低位（偶数），
+- **唯一换算处**：`lanlink_media::ffmpeg::scaled_size(w, h, scale)` —— 向下取整再清最低位（偶数），
   因为 h264 的 yuv420 要求宽高都能被 2 整除。ffmpeg 的滤镜直接用这对具体像素数
   （`scale=960:540`），不再写 `scale=iw*0.5:ih*0.5`：后者由 ffmpeg 自己取整，和报给控制端的数
   可能差 1 像素 —— 那 1 像素就是「一屏斜条纹、永远不自愈」。
@@ -937,7 +937,7 @@ cargo check -p uulan-host --target x86_64-unknown-linux-gnu     0 警告
 #### 实测
 
 本机 `cargo test --workspace` **431 passed / 0 failed / 0 ignored**（基线 423），零警告。
-新增 `crates/uulan-client/tests/video_set.rs`（真 server + 真被控端 + 真 lavfi + 真 x264 + 真解码）：
+新增 `crates/lanlink-client/tests/video_set.rs`（真 server + 真被控端 + 真 lavfi + 真 x264 + 真解码）：
 下发 `fps=6, scale=0.25` 后解出 **80x60** 帧（重建 1 次）、屏幕尺寸仍是 320x240、
 `0.5,0.5` 仍换算成 **160,120**（不是 40,30）。
 
@@ -962,15 +962,15 @@ cargo check -p uulan-host --target x86_64-unknown-linux-gnu     0 警告
 
 ### M4 进行中：文件传输（已完成 · 本机已实测）
 
-新 crate `crates/uulan-fs`，沿用键鼠/剪贴板那套分层：**能在本机钉住的逻辑，绝不留给真机去发现**。
+新 crate `crates/lanlink-fs`，沿用键鼠/剪贴板那套分层：**能在本机钉住的逻辑，绝不留给真机去发现**。
 
 | 层 | 位置 | 本机可测 |
 |---|---|---|
-| 路径解析（`:/`、`~/`、绝对路径、`..` 不许越界） | `uulan_fs::path` | ✅ 纯函数 |
-| 「此电脑」条目（盘符 / 挂载点） | `uulan_fs::mounts` | ✅ 传一段 `/proc/self/mounts` 文本进去测 |
-| 文件服务（列/取/送/建/删/改名/哈希 + bulk 传输） | `uulan_fs::server` | ✅ 收发只依赖 `AsyncRead/AsyncWrite`，用 `duplex` 就能测 |
-| 控制端 CLI（`--ls/--get/--put/--rm/--mkdir`） | `uulan_client::fsx` | ✅ 真 socket + 真文件 |
-| 被控端接线 | `uulan_host::session` 的 `fs_loop` | ✅ 端到端集成测试 |
+| 路径解析（`:/`、`~/`、绝对路径、`..` 不许越界） | `lanlink_fs::path` | ✅ 纯函数 |
+| 「此电脑」条目（盘符 / 挂载点） | `lanlink_fs::mounts` | ✅ 传一段 `/proc/self/mounts` 文本进去测 |
+| 文件服务（列/取/送/建/删/改名/哈希 + bulk 传输） | `lanlink_fs::server` | ✅ 收发只依赖 `AsyncRead/AsyncWrite`，用 `duplex` 就能测 |
+| 控制端 CLI（`--ls/--get/--put/--rm/--mkdir`） | `lanlink_client::fsx` | ✅ 真 socket + 真文件 |
+| 被控端接线 | `lanlink_host::session` 的 `fs_loop` | ✅ 端到端集成测试 |
 
 #### 这一轮里被迫想清楚的几件事
 
@@ -981,7 +981,7 @@ cargo check -p uulan-host --target x86_64-unknown-linux-gnu     0 警告
   里，另一支被选中就会吞掉半个帧头 —— 症状是「偶发协议解析错」，几乎无法复现。
   现在：读帧只在 `read_loop`，写帧只在 `write_loop`，主循环两边都只排队列
   （mpsc 的 `recv/send` 是 cancel-safe 的）。这条对 M4 后面的终端 I/O 是必需的。
-- **上传先写 `.uulan-part`，校验过了才 rename。** 直接往目标写，传到一半断线会留下
+- **上传先写 `.lanlink-part`，校验过了才 rename。** 直接往目标写，传到一半断线会留下
   「大小对、内容半截」的文件 —— 用户看不出来，比传失败更坏。测试钉住了这条：
   声明 100 字节只发 50 字节 → 目标文件**不存在**、临时文件也不存在。
 - **不自动建上级目录。** 静默把文件落进一个本来不存在的目录，用户回头找不到。
@@ -999,23 +999,23 @@ cargo check -p uulan-host --target x86_64-unknown-linux-gnu     0 警告
 ```
 cargo test --workspace        256 passed / 0 failed   （上一轮基线 206，新增 50）
 cargo build --release         0 警告
-cargo check -p uulan-host -p uulan-fs --target x86_64-unknown-linux-gnu   0 警告
+cargo check -p lanlink-host -p lanlink-fs --target x86_64-unknown-linux-gnu   0 警告
 bash scripts/verify-files-e2e.sh
 ```
 
-`verify-files-e2e.sh` 跑的是**真二进制**（拷到 `D:/uulan-bin/fs-*` 下执行，见坑 2）：
+`verify-files-e2e.sh` 跑的是**真二进制**（拷到 `D:/lanlink-bin/fs-*` 下执行，见坑 2）：
 
 ```
 ① --ls :/            2 项（C:\ 、D:\）
 ② --mkdir            被控端磁盘上真的建出来了
-③ --put 6 MiB        real 0m0.267s   sha256 一致（2fb40c0ef380…）  无 .uulan-part 残留
+③ --put 6 MiB        real 0m0.267s   sha256 一致（2fb40c0ef380…）  无 .lanlink-part 残留
 ④ --get               real 0m0.219s   下载内容与源文件一致
 ⑤ --ls 远端目录      列表里能看到 upload.bin
 ⑥ --rm               远端文件已删除
 OK：文件传输全链路通过（6 MiB，sha256 往返一致）
 ```
 
-进程内集成测试 `crates/uulan-client/tests/fs_path.rs` 另有三条（真 server + 真被控端会话 +
+进程内集成测试 `crates/lanlink-client/tests/fs_path.rs` 另有三条（真 server + 真被控端会话 +
 真 wire）：8 MiB 上传/下载/`Hash` 三方 sha256 一致；`~/../..` 被拒；**上传中途断开 bulk，
 目标文件与临时文件都不留**。
 
@@ -1034,9 +1034,9 @@ OK：文件传输全链路通过（6 MiB，sha256 往返一致）
 ### M4 进行中：端口映射（已完成 · 本机已实测）
 
 语义等价于 `ssh -L`：控制端在本机监听一个端口，字节经被控端转到**被控端所在网络**的目标上。
-`uulan-client --forward 2222:127.0.0.1:22` 就是「连被控端本机的 22 端口」。
+`lanlink-client --forward 2222:127.0.0.1:22` 就是「连被控端本机的 22 端口」。
 
-#### 先把 bulk 拆成多路复用（`crates/uulan-bulk`）
+#### 先把 bulk 拆成多路复用（`crates/lanlink-bulk`）
 
 端口映射和文件传输对通道的要求不一样：文件传输是「传完就走」，端口映射是「一条 SSH 长占一个 id」。
 原来的 `fs_loop` 独占 bulk、一次处理一条 `FsOp`，会把端口映射堵在队列里。所以先把连接拆成三个角色
@@ -1059,7 +1059,7 @@ OK：文件传输全链路通过（6 MiB，sha256 往返一致）
   文件传输和端口映射的消费端都是本地 socket，不会无故停读。
 - **未知 id 的帧丢弃 + 记日志**，绝不能让一个陌生 id 把整条连接搞断（对面可能正在收尾）。
 
-#### 被控端：白名单是安全边界（`crates/uulan-host/src/portmap.rs`）
+#### 被控端：白名单是安全边界（`crates/lanlink-host/src/portmap.rs`）
 
 端口映射天然是「内网跳板」：拿到密码的人能用它访问被控端所在的整个内网。所以判定放在**被控端**，
 而且默认最严：
@@ -1095,7 +1095,7 @@ OK：文件传输全链路通过（6 MiB，sha256 往返一致）
 - 会话收尾时被控端 `PortMap::shutdown()` 把所有桥任务 abort ——
   **用户以为断了、其实内网连接还开着**是这类功能最坏的收尾方式。
 
-#### 控制端：`--forward`（`crates/uulan-client/src/forward.rs`）
+#### 控制端：`--forward`（`crates/lanlink-client/src/forward.rs`）
 
 - 建映射要 DNS + TCP，最长几秒，所以走独立的 `portmap_loop` 队列，
   **绝不在 `control_loop` 里 await** —— 那条循环还负责键鼠和剪贴板。
@@ -1112,7 +1112,7 @@ cargo build --release         0 警告
 bash scripts/verify-portmap-e2e.sh
 ```
 
-`verify-portmap-e2e.sh` 跑的是**真二进制**（拷到 `D:/uulan-bin/pm-*` 下执行，见坑 2）：
+`verify-portmap-e2e.sh` 跑的是**真二进制**（拷到 `D:/lanlink-bin/pm-*` 下执行，见坑 2）：
 真 server + 真被控端（lavfi 合成画面）+ 真控制端 `--forward` + 本机真 TCP echo 服务当目标。
 
 ```
@@ -1124,7 +1124,7 @@ bash scripts/verify-portmap-e2e.sh
                                端口映射已建立 id=1..3（三个 id 各自 up/down 对称）
 ```
 
-进程内集成测试 `crates/uulan-client/tests/portmap_path.rs` 另有四条（真 server + 真被控端会话 +
+进程内集成测试 `crates/lanlink-client/tests/portmap_path.rs` 另有四条（真 server + 真被控端会话 +
 真 wire + 真 TCP，替身只有画面源）：
 
 ```
@@ -1134,7 +1134,7 @@ dead_target_fails_the_local_connection_quickly   目标没人听 → 本机连�
 target_outside_whitelist_is_rejected_by_the_host 192.0.2.1 被拒，错误里必须出现「白名单」
 ```
 
-`uulan-bulk` 自己的 8 条单元测试钉住多路复用的语义：两条流不串、END 按流送达、未知 id 丢弃、
+`lanlink-bulk` 自己的 8 条单元测试钉住多路复用的语义：两条流不串、END 按流送达、未知 id 丢弃、
 同 id 不能注册两次、Drop 释放 id、对端 EOF 唤醒所有流、`close()` 之后不能注册、64 KiB 往返。
 
 回归（这一轮改了 bulk 的所有权，所以这两个必须一起跑）：
@@ -1158,7 +1158,7 @@ bash scripts/verify-window-e2e.sh    窗口呈现 506 帧 / 首帧 74ms         
 之后**完全静默 120 s 一个字节都不走**，同一条连接照样把 FINAL 与退出码原样送回来（远端
 `exit 9` → 本地 9，半关闭映射正确）；64 MiB 随机数据经隧道 scp **0.799 s ≈ 80.1 MiB/s**、
 sha256 逐字节一致；客户端收尾自报连接 4 / 上行 153 KB / 下行 67.3 MB；真机 `ss -tnp` 当场
-抓到隧道流就是麒麟侧 `uulan-host` 进程亲手发起的 127.0.0.1:22 本机连接（一一对应）。
+抓到隧道流就是麒麟侧 `lanlink-host` 进程亲手发起的 127.0.0.1:22 本机连接（一一对应）。
 数字归档 `docs/milestones/端口映射真机ssh长连接-2026-11-13.txt`；复跑约 15 分钟。
 
 **仍然没有假装验过的**：VNC / 内网数据库这类**别的**服务经隧道的表现（真机上没有现成服务 ——
@@ -1189,11 +1189,11 @@ bulk 帧，反压照旧传回对面，但不再堵住另一个方向。两端同
 
 协议（`term` / `term_out` / `term_exit` / `term_list`）早就定好了，这一轮把**两端接上**：
 
-- 被控端 `crates/uulan-host/src/term.rs`：`PtyFactory` / `PtyHandle` 是可注入的后端
+- 被控端 `crates/lanlink-host/src/term.rs`：`PtyFactory` / `PtyHandle` 是可注入的后端
   （生产 `portable-pty`，测试用内存假 shell），`run()` 是纯逻辑 —— id 注册表、会话数上限（8）、
   输出切帧（每帧 16 KiB 原始字节，base64 后约 21.8 KiB）、退出码映射（被信号杀 → `128+signo`）、
   收尾（SIGHUP → 800ms → SIGKILL）。
-- 控制端 `crates/uulan-client/src/termx.rs`：`TermLink` 只做「字节 ↔ 协议消息」（所以能自动测），
+- 控制端 `crates/lanlink-client/src/termx.rs`：`TermLink` 只做「字节 ↔ 协议消息」（所以能自动测），
   `run()` 才把本机 stdin/stdout 接上去；unix 上进 raw 模式，客户端退出码 = 远端 shell 的退出码。
 - 协议补了一条 `H2C::TermError{id,error}`：开不出 shell / id 不认识 / 输入不是合法 base64
   必须能说清是**哪条会话**出错 —— 静默丢弃会变成「按了键、屏幕没反应、日志也没有」。
@@ -1202,8 +1202,8 @@ bulk 帧，反压照旧传回对面，但不再堵住另一个方向。两端同
 
 ```text
 # 第一层：协议与状态机（PTY 换成内存假 shell，可以断言每个细节）
-cargo test -p uulan-host --lib term              16 passed
-cargo test -p uulan-client --test term_path       4 passed
+cargo test -p lanlink-host --lib term              16 passed
+cargo test -p lanlink-client --test term_path       4 passed
   回显逐字节一致；退出码 7 原样上报；
   10009 字节切成 3+ 帧且一个字节不少（单帧 ≤ 16 KiB）；
   resize 到 140x40 后 shell 读到的窗口大小确实是 140x40；
@@ -1212,20 +1212,20 @@ cargo test -p uulan-client --test term_path       4 passed
 # 第二层：真 PTY + 真进程（真二进制、真 server、真 client）
 bash scripts/verify-term-e2e.sh
   → 被控端日志 backend="portable-pty"、shell=cmd.exe
-  → 远端 cmd.exe 真的执行了 echo uulan-term-ok
+  → 远端 cmd.exe 真的执行了 echo lanlink-term-ok
   → 客户端退出码 = 远端 shell 的退出码（7）
 ```
 
 #### 真机验收（2026-10-23）：麒麟上的 /dev/ptmx + termios + SIGHUP→SIGKILL
 
 ```text
-printf 'tty; echo "SHELL=$0"; stty -a | head -3; echo UULAN-TERM-$((6*7)); exit 7\n' \
-  | uulan-client ... --term --term-shell /bin/bash
+printf 'tty; echo "SHELL=$0"; stty -a | head -3; echo LANLINK-TERM-$((6*7)); exit 7\n' \
+  | lanlink-client ... --term --term-shell /bin/bash
 
 tty   → /dev/pts/1                                 真 PTY（/dev/ptmx），不是管道
 $0   → /bin/bash                                   麒麟 bash 启动文件生效（提示符 mis@mis-pc:~$）
 stty  → rows 30; columns 120; intr=^C; erase=^? …   termios 默认齐全、winsize 按 --term-size 下发
-输出 → UULAN-TERM-42；客户端退出码 → 7             退出码原样回来
+输出 → LANLINK-TERM-42；客户端退出码 → 7             退出码原样回来
 ```
 
 收尾（这轮真正想验的一步）—— 交互式 bash 里 `bash -c 'trap "" HUP; sleep 300' &` 之后关会话：
@@ -1256,7 +1256,7 @@ SIGHUP→SIGKILL 的收尾），见 docs/DEPLOY-KYLIN.md §10。
   shell 就卡在那里（表现是「连上了、什么都没有、3 秒后会话被杀」）。
   现在控制端在输出里见到 DSR 就回 `ESC[1;1R`（跨帧也要认，所以留了 3 字节尾巴）。
   这不是做终端仿真，只是把「必须回的那一条」回了；unix 的 PTY 不发这个，麒麟路径上是空转。
-- **本机 stdin 结束 ≠ 用户要断开**：`printf 'ls\nexit 7\n' | uulan-client --term` 里
+- **本机 stdin 结束 ≠ 用户要断开**：`printf 'ls\nexit 7\n' | lanlink-client --term` 里
   stdin 一关就发 `Close` 会把 shell 杀掉，退出码变成 129。现在按终端惯例先发 EOT（Ctrl-D），
   再挂一个 3 秒看门狗：对方自己走就拿它的退出码，赖着不走才强关。
 - **`Close` 之后退出事件找不到会话**：`Close` 必须把 id 从注册表摘掉（之后的输入不能进死进程），
@@ -1273,7 +1273,7 @@ SIGHUP→SIGKILL 的收尾），见 docs/DEPLOY-KYLIN.md §10。
 | 控制端 unix raw 模式（stdin 是管道时自动跳过）、ConPTY 的 DSR 应答 | 真终端上的方向键 / `vim` / `top`；**Windows 控制端的 raw 模式尚未接（`SetConsoleMode`）** |
 
 **没有假装验过的**：Linux 的 PTY 路径一行都没跑过。本机跑通的是 Windows ConPTY；
-`cargo check -p uulan-host --target x86_64-unknown-linux-gnu` 只证明 `cfg(unix)` 那几行
+`cargo check -p lanlink-host --target x86_64-unknown-linux-gnu` 只证明 `cfg(unix)` 那几行
 （`libc::kill(SIGKILL)`）类型上成立，不证明它在麒麟上行为正确。
 
 #### 终端尺寸跟随（2026-10-25 · 真机验）
@@ -1327,7 +1327,7 @@ SIGHUP→SIGKILL 的收尾），见 docs/DEPLOY-KYLIN.md §10。
   于是重复 `--put-tree` 到同一目标是安全的。
 - **请求 id 不复用**：被控端 `mux.register(id)` 在 id 还被上一条流占着时返回 None，
   串行复用同一个 id 有窗口；每条请求一个新编号最省心（从 2 起）。
-- **一个文件不完整就不算传完**：每个文件仍然 `.uulan-part` + sha256，所以
+- **一个文件不完整就不算传完**：每个文件仍然 `.lanlink-part` + sha256，所以
   「目标文件存在」永远等于「内容完整」。
 
 真机实测（麒麟 V10 SP1，HEAD 部署后）：
@@ -1345,7 +1345,7 @@ Windows → 麒麟  --put-tree：目录 6 / 文件 6 / 4194327 字节（含 4 Mi
 
 本机 `scripts/verify-tree-e2e.sh`：13 项全绿（多层 / 空目录 / 中文名 / 0 字节 / 700 KB 跨 chunk，
 逐文件 sha256、重复上传幂等、远端根不存在时退出码 1 且不建本地目录、把文件当根被拒）。
-真麒麟上 `cargo test -p uulan-fs --lib` 34/34 全绿（Windows 上这批用例多数因测试 exe 所在目录
+真麒麟上 `cargo test -p lanlink-fs --lib` 34/34 全绿（Windows 上这批用例多数因测试 exe 所在目录
 不可写而跳过，这也是为什么那个「失败的 Get 不发 bulk 帧」的测试助手 bug 只在 Linux 上暴露）。
 数字见 `docs/milestones/目录树传输-2026-10-26.txt`。
 
@@ -1371,17 +1371,17 @@ Windows 控制端的 `--term` 一直是**行模式**：每个键都要等到回�
 `SetConsoleMode` 拒绝 VT 输入（老 Windows，要 10 1809+）—— 宁可保持「要回车」，
 也不要把扫描码当字符发给远端。
 
-#### 怎么才算验过（`crates/uulan-client/tests/term_raw_console.rs`）
+#### 怎么才算验过（`crates/lanlink-client/tests/term_raw_console.rs`）
 
 这条路径只能在一个**真控制台**上验。做法是拿 `portable-pty` 给客户端进程造一个 ConPTY 当它的
 终端（它只是 Windows 侧的 dev-dependency，不进离线包）：客户端拿到的就是真控制台，
 `GetConsoleMode` / `SetConsoleMode` / VT 输入全都真的生效；master 端还能喂按键、收屏幕字节，
 于是整件事变成机器可查的断言。
 
-四条断言，每条都能在改动前的二进制上变红（`UULAN_CLIENT_EXE=<旧 exe>` 跑一次即可复现）：
+四条断言，每条都能在改动前的二进制上变红（`LANLINK_CLIENT_EXE=<旧 exe>` 跑一次即可复现）：
 
 1. 日志里出现「已进入控制台原始模式」（`saved_mode=0x01f7 saved_cp=936`）；
-2. 单打字串 `uulanraw`（**不带回车**）远端立刻回显 —— 行模式下远端一个字节都收不到；
+2. 单打字串 `lanlinkraw`（**不带回车**）远端立刻回显 —— 行模式下远端一个字节都收不到；
 3. 方向键 `ESC[A` 的三个字节立刻到远端（屏幕上显示 `^[[A`）；
 4. Ctrl-C 之后**本机客户端还活着**，并且会话还能继续执行命令 —— 行模式下客户端当场被打死。
 
@@ -1412,17 +1412,17 @@ MainPID 3980524→4027473）后画面基线无回归：355 帧解出 / 丢帧 0 
 中继一直是「看不懂内容的盲转发」，但过去这只是**约定**：它是明文转发，谁在 server 上抓一次包，
 就拿到了屏幕、键盘、剪贴板、文件。M6 把这条约定变成事实。
 
-**分层**（`crates/uulan-protocol/src/crypto.rs`，约 700 行含单测）：
+**分层**（`crates/lanlink-protocol/src/crypto.rs`，约 700 行含单测）：
 
 | 层 | 内容 | 为什么这么放 |
 |---|---|---|
 | 握手 | X25519 临时密钥对 + 双方随机数 → HKDF-SHA256 → 会话主密钥 K；SHA-256 转录哈希把两个公钥、两个随机数绑在一起 | 只在 control 通道做一次；视频/端口映射不额外往返 |
-| 子密钥 | `HKDF(K, "uulan-ch-v1" ‖ 通道号 ‖ 方向)` | 换通道/换方向就换密钥，两个方向的计数器各自从 0 起也不会撞 nonce |
-| 记录层 | 每个帧一个记录：`u32 长度 ‖ ChaCha20-Poly1305(帧字节)`，nonce = 连接内 64 位计数器，AAD = `"uulan-rec-v1" ‖ 通道号` | 贴在 `frame` 层做，业务代码零改动 |
-| 口令证明 | `HMAC-SHA256(K, "uulan-auth-v1" ‖ 标签 ‖ 转录哈希 ‖ 口令)`，控制端 `-c1` / 被控端 `-h1` | `Auth` 不再发明文口令；双向都要验（否则中继能冒充被控端） |
+| 子密钥 | `HKDF(K, "lanlink-ch-v1" ‖ 通道号 ‖ 方向)` | 换通道/换方向就换密钥，两个方向的计数器各自从 0 起也不会撞 nonce |
+| 记录层 | 每个帧一个记录：`u32 长度 ‖ ChaCha20-Poly1305(帧字节)`，nonce = 连接内 64 位计数器，AAD = `"lanlink-rec-v1" ‖ 通道号` | 贴在 `frame` 层做，业务代码零改动 |
+| 口令证明 | `HMAC-SHA256(K, "lanlink-auth-v1" ‖ 标签 ‖ 转录哈希 ‖ 口令)`，控制端 `-c1` / 被控端 `-h1` | `Auth` 不再发明文口令；双向都要验（否则中继能冒充被控端） |
 
 **为什么用 `SecReader`/`SecWriter` 而不是「改所有消息类型」**：两者实现了 `AsyncRead`/`AsyncWrite`，
-于是 `read_frame`/`write_frame` 的调用点一个字都没变 —— `uulan-bulk` 的多路复用、`uulan-fs` 的
+于是 `read_frame`/`write_frame` 的调用点一个字都没变 —— `lanlink-bulk` 的多路复用、`lanlink-fs` 的
 `Bulk<R,W>`、终端的切帧、视频泵的交接全部照旧。整个改动只落在「连接怎么造」那几行：
 被控端 `session.rs` 开头、控制端 `connect.rs`。
 
@@ -1432,11 +1432,11 @@ MainPID 3980524→4027473）后画面基线无回归：355 帧解出 / 丢帧 0 
 
 **实测（2026-10-22，本机）**：
 
-- `cargo test -p uulan-protocol` 58 passed（其中 crypto 16 项：两端密钥一致、通道/方向密钥互不相同、
+- `cargo test -p lanlink-protocol` 58 passed（其中 crypto 16 项：两端密钥一致、通道/方向密钥互不相同、
   跨会话密钥不同、证明方向不可冒用、版本/低阶点拒绝、记录往返、**密文里搜不到明文**、
   篡改一个 bit 必须失败、**重放上一条记录必须失败**、换方向密钥读不了、截断报 UnexpectedEof、
   2 MiB 大帧往返、200 条小记录按序、帧辅助函数拒绝坏数据）
-- `crates/uulan-client/tests/crypto_mitm.rs`：控制端 → **记录字节的代理（扮演中继）** → 真 server
+- `crates/lanlink-client/tests/crypto_mitm.rs`：控制端 → **记录字节的代理（扮演中继）** → 真 server
   → 真被控端。代理记录 **10978 字节**，两个方向都**找不到** canary 明文；与此同时被控端的
   假剪贴板确实收到了那段文字（写入 1 次）——「看不见明文」不是因为没发。
   同一份记录里仍能看到会合阶段的明文 JSON（`relay_open`/`client_connect`），
@@ -1455,7 +1455,7 @@ MainPID 3980524→4027473）后画面基线无回归：355 帧解出 / 丢帧 0 
 
 - X25519/AEAD 本身与平台无关，单测已覆盖；麒麟上只需确认 `getrandom` 能正常取熵（麒麟 V10 SP1 正常）。
 - 加密后 CPU 占用已在真机上量过（2026-10-24，Hygon C86 3250 8 核 16 线程，1080p@30 推流 20 分钟）：
-  `uulan-host`（含加解密、协议、输入）**0.9%** 单核、`uulan-server` **0.4%**，
+  `lanlink-host`（含加解密、协议、输入）**0.9%** 单核、`lanlink-server` **0.4%**，
   大头是软件编码 `ffmpeg(x11grab+libx264)` **130%**。所以加密本身的开销可以忽略，
   1080p 的 CPU 预算全在 x264 上（要省就得换硬件编码或降帧/降分辨率）。
   采样时屏幕基本静止，是 x264 最省的一档；动态桌面上编码那部分会更高。
@@ -1465,7 +1465,7 @@ MainPID 3980524→4027473）后画面基线无回归：355 帧解出 / 丢帧 0 
 
 ### M6 加固：一次性临时码的热加载（已完成 · 真机实测）
 
-装好的机器上，被控端是常驻的 systemd 用户单元；而 `uulan-host --new-temp-code` 是**另一个进程**
+装好的机器上，被控端是常驻的 systemd 用户单元；而 `lanlink-host --new-temp-code` 是**另一个进程**
 （现场就是「敲一条命令，把码发给同事」）。原来 `HostState` 只在启动时读一次 `host.json`
 并把凭据留在内存里，于是：
 
@@ -1482,12 +1482,12 @@ MainPID 3980524→4027473）后画面基线无回归：355 帧解出 / 丢帧 0 
 
 ```
 # 改前（旧二进制）
-uulan-host --new-temp-code → 生成的码连上去：「被控端拒绝：密码不正确」（exit 1）
+lanlink-host --new-temp-code → 生成的码连上去：「被控端拒绝：密码不正确」（exit 1）
 
 # 改后（2f44513）
-uulan-host --new-temp-code → 新码第一次连接：已连上（exit 0），journal:
-    INFO uulan_host::session: 配置文件里的一次性临时验证码变了（新码不写日志）
-    INFO uulan_host::session: 鉴权通过 peer=… used_temp_code=true
+lanlink-host --new-temp-code → 新码第一次连接：已连上（exit 0），journal:
+    INFO lanlink_host::session: 配置文件里的一次性临时验证码变了（新码不写日志）
+    INFO lanlink_host::session: 鉴权通过 peer=… used_temp_code=true
   同一个码再连一次：「被控端拒绝：密码不正确」（exit 1）
   host.json 里 temp_code 已清成 null（用一次即失效，落盘生效）
   永久密码照旧可用（exit 0）
@@ -1498,7 +1498,7 @@ uulan-host --new-temp-code → 新码第一次连接：已连上（exit 0），j
 
 ### M6 加固：日志脱敏（已完成 · 本机 + 真机）
 
-远控系统最容易被忽视的一条攻击面不是网络，而是**日志**：`journalctl --user -u uulan-host`
+远控系统最容易被忽视的一条攻击面不是网络，而是**日志**：`journalctl --user -u lanlink-host`
 一行就能导出全部历史，而工单、聊天群、邮件里贴的日志从来不会先做脱敏。
 
 这一轮把「哪些东西可以进日志」定成规矩，并做成可重复的验收：
@@ -1506,16 +1506,16 @@ uulan-host --new-temp-code → 新码第一次连接：已连上（exit 0），j
 | 东西 | 以前 | 现在 |
 |---|---|---|
 | 访问密码 / 临时码 | 只在终端或 `--show` 时打印（已经是这样） | 不变；新增 `scripts/verify-log-hygiene.sh` 把它变成**每轮可执行的断言** |
-| **会话票据**（32 hex，60 秒有效，能拨 relay 三条通道） | 原样打进出 5 处日志（服务端 3、被控端 1、控制端 1） | `uulan_protocol::redact::tag()`：`t` + SHA-256 前 4 字节，稳定但不可逆 |
+| **会话票据**（32 hex，60 秒有效，能拨 relay 三条通道） | 原样打进出 5 处日志（服务端 3、被控端 1、控制端 1） | `lanlink_protocol::redact::tag()`：`t` + SHA-256 前 4 字节，稳定但不可逆 |
 | 终端里敲的命令 / 剪贴板内容 | 只记字节数与 id（本来就没打过内容） | 不变；金丝雀测试把它钉住 |
-| 控制端口令的传递方式 | 只有 `--password`（会进 `ps`、shell 历史、工单截图） | 新增 `--password-file`（取首行去空白）与 `UULAN_PASSWORD`，优先级命令行 > 文件 > 环境 |
+| 控制端口令的传递方式 | 只有 `--password`（会进 `ps`、shell 历史、工单截图） | 新增 `--password-file`（取首行去空白）与 `LANLINK_PASSWORD`，优先级命令行 > 文件 > 环境 |
 | 日志的输出通道 | `tracing_subscriber::fmt()` 默认写 **stdout** | 两个二进制都显式 `.with_writer(std::io::stderr)` |
 
 **为什么票据必须脱敏而不是「反正 60 秒就过期」**：60 秒足够一条脚本把三条通道拨起来并挂着；
 而 journal 默认永久保留。真机实测里，改前那 15 行旧票据至今仍躺在 journal 里 ——
 日志一旦写出就收不回来，所以只能在写的时候就不写。
 
-**为什么日志必须走 stderr**：`RUST_LOG=info uulan-client --term > out.bin` 里，stdout 是
+**为什么日志必须走 stderr**：`RUST_LOG=info lanlink-client --term > out.bin` 里，stdout 是
 **要被程序消费的 PTY 字节流**。把 `INFO 鉴权通过` 混进终端字节，轻则终端花屏，
 重则「脚本按 \r 切命令」的逻辑错位。日志归 stderr，stdout 只留终端字节、目录列表、统计 JSON。
 
@@ -1568,7 +1568,7 @@ uulan-host --new-temp-code → 新码第一次连接：已连上（exit 0），j
   正式服务重装后两个单元 active、MainPID 4041048、设备 ID 仍是 805747189
 ```
 
-`tempcode.out` 刻意**不在**被搜索的日志表里：`uulan-host --new-temp-code` 的**产品输出**
+`tempcode.out` 刻意**不在**被搜索的日志表里：`lanlink-host --new-temp-code` 的**产品输出**
 就是那个码（操作员要读它），把它算进「日志」等于断言这条命令不能用。
 改后的真机复跑数字见 `docs/milestones/日志脱敏补漏-2026-10-31.txt`。
 
@@ -1576,9 +1576,9 @@ uulan-host --new-temp-code → 新码第一次连接：已连上（exit 0），j
 
 上面那张表里「剪贴板内容」一行写的是「本来就没打过内容、金丝雀把它钉住」——但**钉它的
 测试一直没做**，当时的结论是「:0 上没有能当剪贴板所有者的外部工具」（`xclip`/`xsel` 不在，
-python3 不带 tkinter）。这个「做不了」不成立：仓库自带的 `crates/uulan-clip/examples/
+python3 不带 tkinter）。这个「做不了」不成立：仓库自带的 `crates/lanlink-clip/examples/
 x11_clip_probe` 本身就是独立的所有者/请求者，再配一个百来行裸 Xlib 的 python 持有者
-（按 `code 30` 应答 SelectionRequest，字段顺序与 `uulan-clip/src/x11.rs` 的
+（按 `code 30` 应答 SelectionRequest，字段顺序与 `lanlink-clip/src/x11.rs` 的
 `SelectionRequestEvent` 一致，可挂任意大小）就够造出全部场景。
 
 **为什么值得补**：剪贴板是唯一「用户随手就能把口令/敏感文档贴进被控端」的通道，而它走的
@@ -1588,14 +1588,14 @@ x11_clip_probe` 本身就是独立的所有者/请求者，再配一个百来行
 
 **做法**（麒麟 ↔ 麒麟跨显示，与 `docs/milestones/剪贴板跨显示-真机-2026-11-11.txt` 同一套台子）：
 被控端 = Xvfb :99 上的测试台 host（`--capture x11::99.0`，`RUST_LOG=trace`，独立配置与中继，
-不碰正式服务的身份与口令）；控制端 = 真机自编 `uulan-client` 跑物理 :0（`RUST_LOG=trace`，
+不碰正式服务的身份与口令）；控制端 = 真机自编 `lanlink-client` 跑物理 :0（`RUST_LOG=trace`，
 剪贴板跟 `$DISPLAY`）。哨兵四个：A 20,000 字符（:0→对面）、B 20,000 字符（对面→:99 后由 :0 读回）、
 200 KB 超限（必须被 ClipSync 拒发）、21 字节小哨兵（对照组，证明「拒发」不是链路死了）。
 
 ```text
 同步互证（不是空跑）：控制端 发送 2 / 接收 1（本机写入失败 0 / 本机读取失败 0）
   被控端 sent=1 recv=2 errors=0 skipped_same=61；第二轮 控制端发送 1 / 被控端接收 1
-  超限拒发只留数：DEBUG uulan_clip: 剪贴板内容超过上限，不同步 bytes=200000 cap=196608
+  超限拒发只留数：DEBUG lanlink_clip: 剪贴板内容超过上限，不同步 bytes=200000 cap=196608
 哨兵命中（host.log / server.log / client.log / client2.log 四份 TRACE 日志，
   外加 journalctl --user 近 2 小时 363 行）：
   A=0  B=0  200KB=0  小哨兵=0        ✓ 测试台口令（host.json 里的 password）在 4 份日志里也是 0
@@ -1614,7 +1614,7 @@ x11_clip_probe` 本身就是独立的所有者/请求者，再配一个百来行
 
 `RUST_LOG=debug/trace` 一开就是原文落 journal，而且这两条都是「对面发了我没预料的东西」
 那条路径 —— 恰恰是排障时最需要打开日志的场合。修法不是删日志（排障要知道**是哪一类**消息），
-而是新增 `crates/uulan-protocol/src/shape.rs`：`Shape::shape()` 对每个变体返回 `'static` 类名，
+而是新增 `crates/lanlink-protocol/src/shape.rs`：`Shape::shape()` 对每个变体返回 `'static` 类名，
 **实现是 exhaustive match，以后新增消息忘了考虑脱敏就编译不过**。
 
 测试三条（`shape::tests`）：`debug_derivation_really_does_leak_payloads` 把「反面事实」钉住
@@ -1639,7 +1639,7 @@ x11_clip_probe` 本身就是独立的所有者/请求者，再配一个百来行
 同时拿到两份主密钥 —— 于是它既能解密全部流量，又拿着 `HMAC(会话密钥, …‖口令)` 这份证明
 去**离线**校验每一个口令猜测（每猜一次不需要再连一次）。
 
-改成 CPace（balanced PAKE，Ristretto255，`crates/uulan-protocol/src/pake.rs`）：
+改成 CPace（balanced PAKE，Ristretto255，`crates/lanlink-protocol/src/pake.rs`）：
 
 ```text
 控制端                                            被控端
@@ -1681,7 +1681,7 @@ x11_clip_probe` 本身就是独立的所有者/请求者，再配一个百来行
 本轮第一次上机就复现了 —— 门禁没生效时 `--inject move:700,400` 真的把指针从
 `x:1599 y:0` 挪到了 `x:700 y:400`（当时 `:0` 正被 `ukui-screensaver-dialog` 锁着）。
 
-#### 被控端：`crates/uulan-host/src/probe/`
+#### 被控端：`crates/lanlink-host/src/probe/`
 
 - **纯逻辑与平台代码分开**（同键鼠那套）：`/proc` 解析、差分、锁屏窗口名判定全是纯函数，
   Windows 上 `cargo test` 就能钉住；只有碰 X 的那一步在 `probe/x11.rs`（`cfg(linux)`）。
@@ -1755,7 +1755,7 @@ x11_clip_probe` 本身就是独立的所有者/请求者，再配一个百来行
 两者要同时成立，只能让被控端**证明自己是这台机器**：
 
 - **注册令牌**：`host.json` 里的 `reg_token`（与口令无关的随机值；老配置在 `load_or_create`
-  时补一个并落盘）。注册时明文带上，服务端只存 `SHA-256("uulan-reg-token-v1"‖token)`。
+  时补一个并落盘）。注册时明文带上，服务端只存 `SHA-256("lanlink-reg-token-v1"‖token)`。
   判定三条：ID 空着 → 照收；已注册且令牌哈希一致 → 同一台机器重连，照收并**替换**旧注册；
   已注册但令牌不符/没给 → 不许顶，分配新 ID 并写清原因。
 - **令牌不是凭据**：泄漏只意味着别人能占用某个设备 ID（连不进来、解不开任何通道），
@@ -1887,11 +1887,11 @@ systemd 2 秒后拉起）：
 栈顶 `XTestQueryExtension → _XReply → xcb_wait_for_reply64`，发生在「上一条会话在别的线程
 Drop（`XCloseDisplay` + 还原键盘映射）、新会话正在 open」的当口。根因是进程里从没调过
 `XInitThreads()`，而被控端允许并发会话 —— `unsafe impl Send for X11Sink` 的前提
-「同一时刻只有一个线程用它」在两个会话之间不成立。现在 `uulan_clip::x11::init_xlib()`
+「同一时刻只有一个线程用它」在两个会话之间不成立。现在 `lanlink_clip::x11::init_xlib()`
 （进程级 `Once`）在剪贴板两处 `XOpenDisplay`、`input/x11::open`、`probe/x11::system_state`
 之前各调一次；放 clip 里是因为两端都依赖它，每个 crate 各一个 `Once` 仍可能并发进 Xlib。
 
-真机实测（麒麟 V10 SP1，`systemctl --user kill -s STOP uulan-host` 造半开）：
+真机实测（麒麟 V10 SP1，`systemctl --user kill -s STOP lanlink-host` 造半开）：
 
 | 步骤 | 改造前 | 改造后 |
 |---|---|---|
@@ -1977,7 +1977,7 @@ KILL 后 systemd 用前缀里的新二进制拉起（sha256 与 `target/release`
 `--terms` 永远「没有」不是 bug；要看见会话，得在开它的那条连接上用 `list()`。跨连接、跨机器的
 「到底谁开着会话」= 被控端注册表改造（按会话 → 按机器，PTY 生命周期作用域一起想），单列后续项。
 
-验收：`crates/uulan-client/tests/terms_path.rs`（真 TCP + 真注册表 + 假 shell：同连接清单 1 条、
+验收：`crates/lanlink-client/tests/terms_path.rs`（真 TCP + 真注册表 + 假 shell：同连接清单 1 条、
 独立连接必空）+ `terms.rs` 纯函数 5 条 + `scripts/verify-terms-e2e.sh`（真 exe 冒烟 3 用例）。
 数字见 `docs/milestones/终端会话清单两端接线-2026-11-15.txt`。**真机验收通过（2026-11-16 夜批）**：terms_path 在真机（真 Linux PTY 后端 + 真注册表）1/1；麒麟自编控制端现网 `--terms` 如实回「远端当前没有终端会话」rc=0、`--terms --json` 出 `[]`。见新归档第三节。
 
@@ -2076,7 +2076,7 @@ B4 假程序睡 15 秒、被控端 3 秒宽限回「仍在执行」、控制端 
 | `cat raw \| paplay --format=... -` | 「open()：没有那个文件或目录」rc=1 | **不通**：这个版本根本没有 raw/stdin 这条路 |
 | `cat raw \| aplay -q -t raw -f S16_LE -c 2 -r 48000 -` | rc=0，且信宿 monitor 录得到 | **采用**（ALSA default 经 `pulse-alsa.conf` 落到 pulse 的默认信宿） |
 | `pw-play` | `which pw-play` 空 | 没验过的东西**不写进候选表**，免得它去抢播放顺序 |
-| null sink + `PULSE_SINK=uulan_verify aplay` | monitor 录回 451700 字节**全是零** | **别打这个主意**：ALSA→pulse 插件按默认信宿落，`PULSE_SINK` 对它不起作用 |
+| null sink + `PULSE_SINK=lanlink_verify aplay` | monitor 录回 451700 字节**全是零** | **别打这个主意**：ALSA→pulse 插件按默认信宿落，`PULSE_SINK` 对它不起作用 |
 
 - **候选表 `player_candidates()` 与 PATH 查找 `find_in_path_with(name, dirs, is_exe)` 都是纯函数**。
   为什么必须是纯函数：Windows 上编译不到 `cfg(not(windows))` 的任何代码，这是本仓库唯一能给这段逻辑
@@ -2143,7 +2143,7 @@ audioin.rs 的 Windows 播放路径后必跑 —— WAVEHDR 布局 bug 就是它
   不许记成对面 Failed。**收尾账目必须说得出话**：pump 的每条返回路径在真正 return 前跑 `on_end`
   —— spawn_blocking 线程是 abort 杀不到的，而「控制端进程先退」是常态；正式单元 journal 里那条
   `麦克风转接收尾 bytes=99975 … peak=2981` 就是这条修正的立身证据。
-- **播放层下沉到 `uulan-media::playback`**（本轮唯一重构）：下行（控制端 audioin）与上行
+- **播放层下沉到 `lanlink-media::playback`**（本轮唯一重构）：下行（控制端 audioin）与上行
   （被控端 mic）收的是同一种流，2026-11-17 真机实测出的全部纪律（paplay 不吃 raw、
   尾巴 1500ms 宽限、播放侧先死必须先杀解码器）从两份变一份；两句可 grep 证据原样保留。
 - 采集源与闸门：**本机采集起来了才发 MicStart**（对面不许为永不到来的流白起管道）；Windows
@@ -2156,7 +2156,7 @@ audioin.rs 的 Windows 播放路径后必跑 —— WAVEHDR 布局 bug 就是它
 **18/0/0 两轮一致**（上行 90005 字节 / 394 帧；被控端 `pcm==played=1508640 / peak=2945`；
 monitor 录回 8.45 秒 / 峰值 2841 / 440Hz 是 1000Hz 的 4.7e7~6.9e7 倍；对照组峰值 0；EOF 后
 3 秒安静；MicStart 整轮恰好 1 次；坏源名 LocalDead 零外发；测试台口令日志 0 命中）；
-**Windows→麒麟跨机一轮 13/0/1 跳过**（`UULAN_EXTERNAL_CLIENT=1`，控制端 = HEAD 现编 exe；
+**Windows→麒麟跨机一轮 13/0/1 跳过**（`LANLINK_EXTERNAL_CLIENT=1`，控制端 = HEAD 现编 exe；
 上行 98491 字节 == 被控端收到字节，monitor 录回比值 2.4e8 倍 ——「采集进程 → 加密上行 →
 aplay → 空气」整条跨机链路第一次被外部声学判据钉住）；现网回归 355 帧 / 丢帧 0 /
 首帧 220 ms / 相关 1.0000 / MAE 0.37%。本机 547/0/1 零警告。
@@ -2217,7 +2217,7 @@ aplay 读 stdin / aplay 读 stdin + 小缓冲，全程挂静音保活流钉住�
 
 * 候选表仍是**纯函数**（`player_candidates_with(tail)`），Windows 上没有 aplay 也能钉住参数；
   默认档由单测钉成实测档（改这两个数就得重测末端段）。
-* 现场换档走 `UULAN_AUDIO_TAIL_MS=<5..1000 整数毫秒>`；**写坏就起流失败并把开关名写进错误**
+* 现场换档走 `LANLINK_AUDIO_TAIL_MS=<5..1000 整数毫秒>`；**写坏就起流失败并把开关名写进错误**
   （与 `power_allow` / `mic_sink` 同一条纪律 —— 「拼错的词被当成没配」的静默降级最难查），
   空值按没配处理。
 * `program=` 必须是「实时播放已接上」那行的**第一个**字段：三条验收脚本 grep 的是
@@ -2230,10 +2230,10 @@ aplay 读 stdin / aplay 读 stdin + 小缓冲，全程挂静音保活流钉住�
 ### M5 落地：设备目录（`--devices`，已完成 · 真机实测 2026-10-27）
 
 现场最烦的一步从来不是「连不上」，而是「先知道该连哪台」—— 以前只能挨个走到机器跟前
-执行 `bash ~/.local/uulan/run.sh status` 抄下那个 9 位设备 ID。现在控制端直接问中继：
+执行 `bash ~/.local/lanlink/run.sh status` 抄下那个 9 位设备 ID。现在控制端直接问中继：
 
 ```
-$ uulan-client --server 192.168.223.15:21116 --devices
+$ lanlink-client --server 192.168.223.15:21116 --devices
 中继 192.168.223.15:21116：1 台设备（在线 1）
   805747189  麒麟真机  在线  空闲 0s
 
@@ -2260,11 +2260,11 @@ $ uulan-client --server 192.168.223.15:21116 --devices
 
 #### 真机实测（`docs/milestones/设备目录-2026-10-27.txt`）
 
-部署即 HEAD `d43fe5e`（`cargo build --release -p uulan-server -p uulan-host -p uulan-client`
+部署即 HEAD `d43fe5e`（`cargo build --release -p lanlink-server -p lanlink-host -p lanlink-client`
 37.3 s 零警告，前缀与 target 三个二进制 sha256 逐个一致）：
 
 - Windows 控制端 `--devices` → `805747189 麒麟真机 在线`；`--devices --json` 同样内容；
-- `systemctl --user kill -s KILL uulan-host` → **1 秒内**「在线 0 / 麒麟真机 离线」，
+- `systemctl --user kill -s KILL lanlink-host` → **1 秒内**「在线 0 / 麒麟真机 离线」，
   6 秒后「在线 1 / 空闲 1s」且**设备 ID 未变**（顺带又验了一遍重连身份）；
 - 真机上另起一个 `--no-list` 中继（`127.0.0.1:21996`），用**麒麟自己编的客户端**查：
   `rc=1` +「这台中继没有开放设备目录（服务端用 --no-list 关掉了）」；
@@ -2283,14 +2283,14 @@ $ uulan-client --server 192.168.223.15:21116 --devices
 现在连成功一次就记在本机，下次只写 `--last`：
 
 ```
-$ uulan-client --last --password-file ~/.uulan-pw
+$ lanlink-client --last --password-file ~/.lanlink-pw
 按 --last 用上次连过的设备：805747189「麒麟真机」，13 分钟前
 已连上「麒麟真机」（linux 0.1.0，屏幕 1920x1080，编码器 4）
 ```
 
-- 文件：`crates/uulan-client/src/recent.rs`，路径 `$UULAN_CLIENT_CONFIG` >
-  `$XDG_CONFIG_HOME/uulan/client.json` > `$HOME/.config/uulan/client.json` >
-  `%USERPROFILE%\.config\uulan\client.json`（与 `host.json` 同一套约定）。
+- 文件：`crates/lanlink-client/src/recent.rs`，路径 `$LANLINK_CLIENT_CONFIG` >
+  `$XDG_CONFIG_HOME/lanlink/client.json` > `$HOME/.config/lanlink/client.json` >
+  `%USERPROFILE%\.config\lanlink\client.json`（与 `host.json` 同一套约定）。
   内容只有 `server / device / host_name / saved_unix` 四项。
 - **口令绝不落盘**：`saved_file_carries_no_credential` 把序列化结果扫一遍（password/passwd/口令/密码/
   temp_code/secret/token），谁以后想「顺手把口令也存上」它立刻红。
@@ -2313,7 +2313,7 @@ $ uulan-client --last --password-file ~/.uulan-pw
 
 #### 真机实测（`docs/milestones/最近连接-2026-10-27.txt`）
 
-部署即 HEAD `ad05994`（真机 `cargo build --release -p uulan-server -p uulan-host -p uulan-client`
+部署即 HEAD `ad05994`（真机 `cargo build --release -p lanlink-server -p lanlink-host -p lanlink-client`
 **37.26 s 零警告**，前缀与 target 三个二进制 sha256 两两一致；server MainPID 2398509 / NRestarts 19、
 host 2398540 / 22，设备 ID 仍是 805747189）：
 
@@ -2324,10 +2324,10 @@ host 2398540 / 22，设备 ID 仍是 805747189）：
   首帧 261 ms / 29.0 fps；`--devices` → `805747189  麒麟真机  在线  空闲 7s  ← 上次`；`--forget` 后
   `--last` 退出码 1 + 「还没有记住任何设备」。
 - 另一条要记住的环境事实：**`recent` 的写盘单测在 Windows 上是跳过的**（exe 在
-  `D:/default-workspace` 下时写不了盘），所以真机 `cargo test -p uulan-client --lib recent:: -- --nocapture`
+  `D:/default-workspace` 下时写不了盘），所以真机 `cargo test -p lanlink-client --lib recent:: -- --nocapture`
   那 **8/8 全过、一条不跳** 才是这条路径真被跑过的证据。
 
-### 现场自检：`uulan-host --diagnose`（2026-10-31 真机验）
+### 现场自检：`lanlink-host --diagnose`（2026-10-31 真机验）
 
 内网落地最费时间的不是功能，是「这台机器为什么连不上」。以前现场要逐个手敲
 `xdpyinfo`（屏幕尺寸）、`ffmpeg -encoders`（编码器）、`nc`（中继端口）、`--show`（身份），
@@ -2403,9 +2403,9 @@ M3 的最后一项一直是「往应用里打字/拖拽」，卡的不是代码�
 - **为什么这条链路算真**：采集、注入、锁屏探测**全都跟着 `--capture` 里的显示号走**
   （`capture.display()` 同时喂给 x11grab、`default_sink`、`production_probe`），所以 :99 上跑的是
   同一个二进制、同一条 XTest 路径，只是桌面内容不是用户那一个。`:99` 也**不需要**解锁。
-- **测试台是独立的**：`--config /tmp/uulan-input-app/host.json` + `--state …/devices.json` + 独立端口，
-  绝不动 `~/.config/uulan/host.json`（那是真机正式服务的身份与口令），正式服务全程没停过。
-- **判据用 xev**（与 uulan 无关，只打印收到的事件）：`KeyPress×5 / KeyRelease×5 / ButtonPress×2 /
+- **测试台是独立的**：`--config /tmp/lanlink-input-app/host.json` + `--state …/devices.json` + 独立端口，
+  绝不动 `~/.config/lanlink/host.json`（那是真机正式服务的身份与口令），正式服务全程没停过。
+- **判据用 xev**（与 lanlink 无关，只打印收到的事件）：`KeyPress×5 / KeyRelease×5 / ButtonPress×2 /
   ButtonRelease×2 / MotionNotify（含 state 0x100 的那条在 root:(400,310)）`，keysym 依次 `h e l l o`；
   指针最终 `x:400 y:310`。被控端自报 `events=17 inject_errors=0 dropped_locked=0`、收尾还原键盘映射与 autorepeat。
 - **中文单独一轮**（`type:中文`）：走 `KeyChar` → 动态注册 Unicode keycode（0x01000000+码点），
@@ -2421,7 +2421,7 @@ M3 的最后一项一直是「往应用里打字/拖拽」，卡的不是代码�
 
 M2 分两层验收，**两层都做完了**。
 
-**第一层：自动化测试。** `crates/uulan-client/tests/end_to_end.rs` 在同一个进程里
+**第一层：自动化测试。** `crates/lanlink-client/tests/end_to_end.rs` 在同一个进程里
 起真 server、真被控端会话、真 FFmpeg 编码与解码，断言帧数、帧尺寸、画面非全黑、
 关键帧存在、零丢帧。这一层可在 Windows 开发机上重复跑，用于防回归。
 
@@ -2476,13 +2476,13 @@ M2 分两层验收，**两层都做完了**。
   日志与 journal 对哨兵命中 0，
   正向对照 `bytes=` 命中 28 处（见 `docs/milestones/剪贴板金丝雀-真机-2026-11-12.txt`）。
   当时判「做不了」的原因（:0 没有 `xclip`/`xsel`、python3 不带 tkinter）已被绕开：用
-  `crates/uulan-clip/examples/x11_clip_probe` 或百来行裸 Xlib 的 python 持有者当外部所有者。
+  `crates/lanlink-clip/examples/x11_clip_probe` 或百来行裸 Xlib 的 python 持有者当外部所有者。
   口令/临时码/注册令牌/票据/终端原文/文件正文这六类早有真机金丝雀实测
   （见 `docs/milestones/日志脱敏补漏-2026-10-31.txt`）。
 - **剪贴板只同步文本**（第一版）。图片、文件列表（`text/uri-list`）不同步；
   单条上限 192 KiB，超过就整条不同步（不截断）；「清空剪贴板」不传播
   （X11 上读不到不等于内容变空，按「没读到」处理）。
-- **控制端只记住最后一台（`--last`）**：换着连两台机器时它只认最近成功的那次，想固定连哪台就写显式 `--device`；且本机文件里**没有任何凭据**（口令继续走 `--password-file` / `UULAN_PASSWORD`）。
+- **控制端只记住最后一台（`--last`）**：换着连两台机器时它只认最近成功的那次，想固定连哪台就写显式 `--device`；且本机文件里**没有任何凭据**（口令继续走 `--password-file` / `LANLINK_PASSWORD`）。
 - **换分辨率会重开编码源，画面会断约 0.3–1 秒**（探针周期 + 编码器重启 + 控制端重建解码器）。
   期间丢掉的帧不补发；控制端此时若正好在拖动/输入，落点按新尺寸算，不会错位。
 - 分辨率跟随：不指定 `@N` 时看整帧缓冲（老行为）；指定后 1 秒探针跟的是**那块屏的区域**
@@ -2525,13 +2525,13 @@ M2 分两层验收，**两层都做完了**。
   剩下的边界：**远端是 Windows（ConPTY）时方向键到不了应用** —— 远端会 `ESC[?9001h` 要
   win32-input-mode，而控制端是纯字节透传，`ESC[A` 只被当成三个字符（屏幕上 `^[[A`）；
   要支持得加一层 VT→win32-input-mode 转码，**没做**。远端是麒麟的 Linux PTY 时没有这层问题。
-  **IME 上屏已验（2026-11-18，`scripts/verify-ime-e2e.sh` 8 通过 / 0 失败）**：Windows 上 IME 提交汉字进应用的形态是 WM_CHAR（Unicode、无扫描码），用 `SendInput(KEYEVENTF_UNICODE)` 注入即走同一条 OS 路径 —— 中文 `中文测试IME上屏` 真的落进对面 pluma 并 Ctrl+S 存盘；同一份文档里物理键 VK A/B 打的 `ab` 也在（两条分支并存），且**没有拼音字母残骸**（钉住 `key_action` 那条「非 ASCII 只发字符、不发物理键」的纪律）。不覆盖第三方 IME 自己的候选窗行为（不属于 uulan）。**注意通路本来就存在**：`window.rs` 把 `event.text` 传给 `key_action`，5 条单测早就钉着这些语义 —— 之前写成「没验过真实 IME」容易被读成「没有通路」，是措辞不准确，见 `docs/milestones/IME上屏-2026-11-18.txt`；**粘贴已验（2026-11-17 真机：`scripts/verify-paste-e2e.sh` 8 通过 / 0 失败，Windows 剪贴板 → 麒麟 X11 剪贴板 → pluma 里 Ctrl+V → Ctrl+S 落盘，中文逐字没坏；同步半条由外部探针独立读回 `发送 1 / 接收 0`，粘贴半条 8 条按键帧「未送出 0 / 被控端拒绝 0」，见 `docs/milestones/粘贴真机-2026-11-17.txt`）**；**右键菜单粘贴这条已从「未验」撤掉（2026-11-18）** —— 它验的其实是应用自己的上下文菜单：uulan 在这条里只出两半，剪贴板同步（11-12 跨机双向 + 今天 pluma 落盘 8/0）和右键按钮事件（M3 输入验收里 ButtonPress 已验，按钮号 3 对得上）。点菜单项要靠屏幕坐标，判据脆弱且**测不到 uulan**，不做；如果将来要测的是「菜单弹出时画面是否跟得上」，那是另一条题，另开。
+  **IME 上屏已验（2026-11-18，`scripts/verify-ime-e2e.sh` 8 通过 / 0 失败）**：Windows 上 IME 提交汉字进应用的形态是 WM_CHAR（Unicode、无扫描码），用 `SendInput(KEYEVENTF_UNICODE)` 注入即走同一条 OS 路径 —— 中文 `中文测试IME上屏` 真的落进对面 pluma 并 Ctrl+S 存盘；同一份文档里物理键 VK A/B 打的 `ab` 也在（两条分支并存），且**没有拼音字母残骸**（钉住 `key_action` 那条「非 ASCII 只发字符、不发物理键」的纪律）。不覆盖第三方 IME 自己的候选窗行为（不属于 lanlink）。**注意通路本来就存在**：`window.rs` 把 `event.text` 传给 `key_action`，5 条单测早就钉着这些语义 —— 之前写成「没验过真实 IME」容易被读成「没有通路」，是措辞不准确，见 `docs/milestones/IME上屏-2026-11-18.txt`；**粘贴已验（2026-11-17 真机：`scripts/verify-paste-e2e.sh` 8 通过 / 0 失败，Windows 剪贴板 → 麒麟 X11 剪贴板 → pluma 里 Ctrl+V → Ctrl+S 落盘，中文逐字没坏；同步半条由外部探针独立读回 `发送 1 / 接收 0`，粘贴半条 8 条按键帧「未送出 0 / 被控端拒绝 0」，见 `docs/milestones/粘贴真机-2026-11-17.txt`）**；**右键菜单粘贴这条已从「未验」撤掉（2026-11-18）** —— 它验的其实是应用自己的上下文菜单：lanlink 在这条里只出两半，剪贴板同步（11-12 跨机双向 + 今天 pluma 落盘 8/0）和右键按钮事件（M3 输入验收里 ButtonPress 已验，按钮号 3 对得上）。点菜单项要靠屏幕坐标，判据脆弱且**测不到 lanlink**，不做；如果将来要测的是「菜单弹出时画面是否跟得上」，那是另一条题，另开。
   stdin 是管道/重定向时仍然退回行模式（脚本化验证走的就是这条路，行为没变）。
-- **图形入口已有 v1，但只是"按钮版的命令行"**（2026-11-18，`crates/uulan-gui`，egui/eframe）：
-  面板**不接管**画面与输入，而是 spawn 同一个 `uulan-client` —— 因为那些路径都在真机上一条条
+- **图形入口已有 v1，但只是"按钮版的命令行"**（2026-11-18，`crates/lanlink-gui`，egui/eframe）：
+  面板**不接管**画面与输入，而是 spawn 同一个 `lanlink-client` —— 因为那些路径都在真机上一条条
   验收过，另起一套事件循环等于**把验收当场作废**。要长期留的东西进仓库、入口做成双击，
   这两件事可以分开做。仍未做：单进程合并（v2）、文件传输/端口映射的专门图形页。
-  **「麒麟侧 GUI 构建」这条已作废（2026-11-22）**：麒麟上 `cargo build --release -p uulan-gui`
+  **「麒麟侧 GUI 构建」这条已作废（2026-11-22）**：麒麟上 `cargo build --release -p lanlink-gui`
   零警告通过，面板在 :0 上从「开始远程控制」真的连出一条会话（497~597 帧 / 丢帧 0 / 首帧
   246~269 ms / 递归镜像截图），见下面「面板在麒麟上真的跑通一条会话」一节。
   **打包必读**：eframe 默认 wgpu 后端在这台 Windows 上一起窗就段错误（空模板探针同样崩，
@@ -2543,7 +2543,7 @@ M2 分两层验收，**两层都做完了**。
   长会话结束时面板以前一声不吭（用户自己关窗、退出码 4 放弃重连、崩溃，三种长得一样），
   现在退出码说人话、结论落盘 `gui-actions.log`、状态栏显示「会话进行中（已 N 秒）」，
   并且整页可滚动（长提示不再把按钮顶出窗口），见下面「面板上的会话结论与整页滚动」一节。
-- **PAKE 是本仓库自己写的实现**（`crates/uulan-protocol/src/pake.rs`），没有第三方审计。
+- **PAKE 是本仓库自己写的实现**（`crates/lanlink-protocol/src/pake.rs`），没有第三方审计。
   用到的都是成熟原语（Ristretto255 哈希到群、常数标量乘、SHA-512/256 域分隔），
   但「自研密码学」这件事要写在明处：现场安全评估时按未审计实现对待。
   PAKE 之后主动 MITM 的中继既解不开流量，也**不能**离线撞口令（每猜一次必须在线连一次），
@@ -2552,11 +2552,11 @@ M2 分两层验收，**两层都做完了**。
   （`failures=5 locked_ms=60000`）、锁定期间**正确口令也被拒**（理由「已锁定，请等 59 秒」）、
   68 秒后正确口令能进；计数跨会话共享，鉴权成功清零。
 - **设备目录默认开放**（中继加 `--no-list` 可关）：任何能连到中继端口的人都能用
-  `uulan-client --devices` 看到「内网里有哪些机器、叫什么名字、在不在线」。它不含任何凭据
+  `lanlink-client --devices` 看到「内网里有哪些机器、叫什么名字、在不在线」。它不含任何凭据
   （有单测钉着），但在「连得上端口本身就是一种信息」的现场应当关掉；关掉后控制端拿到的是
   明确错误，不是空目录。
 - **`--password` 仍会留在 `ps` / shell 历史里**：控制端优先用 `--password-file`（首行）
-  或环境变量 `UULAN_PASSWORD`。被控端的口令在 `~/.config/uulan/host.json`，不在命令行上。
+  或环境变量 `LANLINK_PASSWORD`。被控端的口令在 `~/.config/lanlink/host.json`，不在命令行上。
 - **改前的旧日志里仍可能有明文票据**：票据脱敏从 0.3.x 起生效，之前写进 journal 的
   32 字符票据**改不回来**（只活 60 秒，但会一直留在日志里）。现场可以用
   `journalctl --user --vacuum-time=1d` 清一遍，或者接受它。
@@ -2599,8 +2599,8 @@ M2 分两层验收，**两层都做完了**。
   物理 `:0` 上的键盘与拖拽**已在解锁态验过（2026-10-31：`scripts/verify-input-e2e.sh` 4 通过 /
   0 失败，判据是同机 `xev`）**；仍没覆盖的是 `:99` 那种「没有窗管时的窗口激活/焦点策略」。
 - **整机重启后的开机自启已在 2026-10-31 验过**（不是「仍未验」）：`systemctl reboot` 后 43 秒
-  SSH 恢复、48 秒时 `uulan-server` 与 `uulan-host` 双双 `active`（host 开机后 38 秒自起、
-  `NRestarts=0`），控制端随即连上解出 210+ 帧。仍然验不了的只有 **root 系统装（`/opt/uulan`）**：
+  SSH 恢复、48 秒时 `lanlink-server` 与 `lanlink-host` 双双 `active`（host 开机后 38 秒自起、
+  `NRestarts=0`），控制端随即连上解出 210+ 帧。仍然验不了的只有 **root 系统装（`/opt/lanlink`）**：
   mis 没有免密 sudo，`systemctl reboot` 对远程 ssh 会话又被 polkit 要求认证 —— 这两件都只能
   有人到机器跟前做，别在报告里写成已验。
 
@@ -2608,7 +2608,7 @@ M2 分两层验收，**两层都做完了**。
 
 | 维度 | 参考项目 | 本项目 |
 |---|---|---|
-| 信令 | 网易云 Socket.IO | 自建 `uulan-server`，纯内网 |
+| 信令 | 网易云 Socket.IO | 自建 `lanlink-server`，纯内网 |
 | 传输 | WebRTC（ICE/DTLS/SRTP/SCTP） | 自建 TCP 三通道 + 自定义帧 |
 | 登录 | 网易账号扫码 | 无账号，device_id + 本机密码/临时码 |
 | 中继 | 网易 TURN | 自建盲转发，可直连 |
@@ -2618,7 +2618,7 @@ M2 分两层验收，**两层都做完了**。
 
 ## 被控端图形客户端与离线安装包（2026-11-18）
 
-- **交付形态**：被控端那一屏是「需要时双击桌面的 uulan 远程协助」，**不是开机自启**。
+- **交付形态**：被控端那一屏是「需要时双击桌面的 lanlink 远程协助」，**不是开机自启**。
   自启会把验证码长时间摊在屏幕上，也不符合"要协助了才打开"的实际用法。
 - **默认给出去的是临时码，不是永久口令**：面板把临时码做成大字，永久口令默认掩码。
   （一次性、每整点轮换、用一次即作废；永久口令一直有效且连错 5 次锁 60 秒。）
@@ -2649,8 +2649,8 @@ M2 分两层验收，**两层都做完了**。
 
 ## 直连模式（2026-11-19）
 
-`uulan-host --listen 0.0.0.0:21117`（默认开，`--no-listen` 关）+
-`uulan-client --direct <IP>:21117`（此时不需要 `--device`）。
+`lanlink-host --listen 0.0.0.0:21117`（默认开，`--no-listen` 关）+
+`lanlink-client --direct <IP>:21117`（此时不需要 `--device`）。
 
 - 地基：`RelaySet` 本来就是四条 `TcpStream`。直连只把"谁在另一端"从中继换成控制端；
   `session::run`、PAKE、加密、推流、文件/终端/端口映射、锁屏判定**全部照用**。
@@ -2702,7 +2702,7 @@ M2 分两层验收，**两层都做完了**。
 
 ## 控制端面板 → 控制端二进制：那条缝合上了（2026-11-20）
 
-`uulan-gui` 不接管画面，它 spawn 同一个 `uulan-client` —— 这是 v1 的形状，也是它最大的风险点：
+`lanlink-gui` 不接管画面，它 spawn 同一个 `lanlink-client` —— 这是 v1 的形状，也是它最大的风险点：
 **「面板能不能用」整个落在那份 argv 上**，而 GUI 子系统没有控制台，参数错一个，现场只有
 「点了没反应」。以前这条缝唯一的证据是「人点了一下，窗口出来了」。
 
@@ -2721,10 +2721,10 @@ M2 分两层验收，**两层都做完了**。
   ⚠ 发完还必须把对端在途的字节**读干**再收尾：带未读数据关 socket，Windows 会回 RST，
   排队中的 Bye 当场被丢掉 —— 第一版就是这么失败的，台架实测撞到才补上。
 
-可测性：`uulan-gui --print-args [--argv-out <文件>]` 把「面板会怎么跑控制端」原样打出来
+可测性：`lanlink-gui --print-args [--argv-out <文件>]` 把「面板会怎么跑控制端」原样打出来
 （屏幕上是**脱敏**形状，逐行原始 argv 落盘给脚本）。它**不建窗口、不连网、不抢单实例锁**，
 而且与点按钮走**同一段** `prepare()` —— 否则脚本验过的形状就不是按钮跑的形状。
-口令与系统密码只从 `UULAN_GUI_PASSWORD` / `UULAN_GUI_OS_PASSWORD` 取，不进 argv。
+口令与系统密码只从 `LANLINK_GUI_PASSWORD` / `LANLINK_GUI_OS_PASSWORD` 取，不进 argv。
 
 验收 `scripts/verify-gui-args-e2e.sh`（本机真中继 + 真被控端 + 真控制端 + 真面板）：
 **18 通过 / 0 失败**。A 案把面板拼出的 argv 直接跑控制端 → 收到 AU 22519 / 解出 22513 /
@@ -2738,7 +2738,7 @@ M2 分两层验收，**两层都做完了**。
 面板 v1 不动画面，但**它自己也得是活的**。真机 :0 上一验就掉出两个真问题：
 
 - **点「刷新设备」冻 10 秒**：`refresh_devices()` 在 UI 线程里 `Command::output()` 等
-  `uulan-client --devices`，而后者的中继连接超时是 **10 秒**（`RvConn::connect`）。
+  `lanlink-client --devices`，而后者的中继连接超时是 **10 秒**（`RvConn::connect`）。
   黑洞中继（10.255.255.1:21116）实测：点刷新后 1.5 秒点页签**换不过去**、状态栏 10 秒一字未变，
   10 秒后那次点击才被排队处理。**恰好是「中继地址没填对」的时候会按这个按钮** ——
   反馈最该来的时刻最不来。现在 `start_refresh()` 起线程、`poll_refresh()` 每帧收结果：
@@ -2768,7 +2768,7 @@ M2 分两层验收，**两层都做完了**。
   「被控端可能关机/断网，可再点一次」）、3 = 被控端没接受注入、其它 = 异常结束带退出码、
   None = 被强制结束；时长 `fmt_dur` 写成「1 分 5 秒」。**退出码不是内部细节** ——
   现场看到「窗口自己没了」时，最需要的就是这一句。
-- 结论落 `~/.config/uulan/gui-actions.log`（>64 KiB 轮转）：**可 grep 的才是证据**，
+- 结论落 `~/.config/lanlink/gui-actions.log`（>64 KiB 轮转）：**可 grep 的才是证据**，
   截图为辅。状态栏在会话进行中显示「· 会话进行中（已 N 秒）」。
 - **布局会杀人**：上一轮给提示加了日志尾巴三行，真机 720x520 默认窗口里提示有 6~8 行，
   把「开始远程控制 / 开一个远端终端」顶到窗口外 —— 截图里只露 15 px，**提示把「再试一次」按没了**。
@@ -2777,7 +2777,7 @@ M2 分两层验收，**两层都做完了**。
   缩进整体 +4、跨行字符串 0 处（脚本断言 `skipped_in_string=0`），文案零改动。
 - 真机验收：会话中读「会话进行中（已 38 秒）」；`wmctrl -ic`（= 点 × 的 `_NET_CLOSE_WINDOW`）
   关窗 → `远程会话已结束（正常收工，用时 12 秒）`；外部毁窗（退出码 101）→ 红字带三行尾巴 +
-  全文路径，滚轮下滚后两个按钮完整可见。`cargo test -p uulan-gui` 19 → 24。
+  全文路径，滚轮下滚后两个按钮完整可见。`cargo test -p lanlink-gui` 19 → 24。
   ⚠ `xdotool windowclose` 走的是 XDestroyWindow（winit 随即在 GetGeometry 上 panic，退出码 101），
   那是**台架**路径；用户点 × 不会 101。见 `docs/milestones/面板会话结论与整页滚动-真机-2026-11-21.txt`。
 
@@ -2811,11 +2811,11 @@ M2 分两层验收，**两层都做完了**。
 - **坏目标**（规则指向没人监听的端口）：本机连接 19/4 ms 内被关掉，`WARN … 被控端拒绝建立映射
   … Connection refused`，统计「连接 0 / 0 / 0」—— 既不计连接也不搬字节。
 - **观察项**：一条流灌满后**停读 10 s**，同一会话里另一条的 1 MiB 往返被拖到 **6892 ms**
-  （同轮 6 条共 4.5 MiB 才 602 ms）。这与 `uulan-bulk` 文件头写明的代价一致 ——
+  （同轮 6 条共 4.5 MiB 才 602 ms）。这与 `lanlink-bulk` 文件头写明的代价一致 ——
   读任务单线程分派 + 每条流队列 8 帧，**反压是全连接级的**。它不是缺陷，但现场「别的转发
   突然不动了」要先想到这一条；要消除得给 bulk 加**按流的信用/暂停语义**（协议变更，
   建议单独立项），见 `docs/milestones/同种工具并发-真机-2026-11-22.txt` 第五节。
-- 台架 `scripts/verify-samekind-concurrency-e2e.sh`（开发机跑，`UULAN_CLIENT=` 指工作区外 exe）。
+- 台架 `scripts/verify-samekind-concurrency-e2e.sh`（开发机跑，`LANLINK_CLIENT=` 指工作区外 exe）。
   它自己的两个坑写进脚本注释了：① 本地 `printf | client --term` 在最后一行就 EOF，
   客户端按纪律发 EOT、3 秒看门狗会把还在 `sleep` 的 shell 杀掉（rc=129），所以输入要
   用 `{ printf …; sleep 12; }` 保持打开；② `netstat` 判本地端口占用必须只看 `LISTENING`，
@@ -2823,13 +2823,13 @@ M2 分两层验收，**两层都做完了**。
 
 ## 面板在麒麟上真的跑通一条会话（2026-11-22 01:00 班）
 
-DESIGN 一直写着「控制端同时支持麒麟和 Windows」，但 `uulan-gui` 在麒麟上只验到「窗口能起来、
+DESIGN 一直写着「控制端同时支持麒麟和 Windows」，但 `lanlink-gui` 在麒麟上只验到「窗口能起来、
 本机信息页排版正确」。控制端那一页（第一个标签页）**从来没在麒麟上驱动过真会话** —— 那条缝
 和 Windows 上一样的风险：没有控制台，参数错一个现场只有「点了没反应」。
 
 - **从面板到画面（麒麟，HEAD 构建 `55784f69…`）**：点「开始远程控制」→ 子进程 argv 里口令
   只以 `--password-file …/gui-current.pw`（0600）出现 → 会话 **497~597 帧 / 丢帧 0 /
-  首帧 246~269 ms / 被控端自报 30 fps**，窗口标题 `uulan · 麒麟真机(linux) · 1920x1080 ·
+  首帧 246~269 ms / 被控端自报 30 fps**，窗口标题 `lanlink · 麒麟真机(linux) · 1920x1080 ·
   画面 1280x720 · 30 fps · 5620 kbps · 首帧 246ms …`，截图是**递归镜像**（远程窗口里又套一层
   远程窗口）= 画面真的是这台机器的实时桌面。`wmctrl -ic`（= 点标题栏 ×，走 WM_DELETE_WINDOW）
   后进程退出 0，面板记「远程会话已结束（正常收工，用时 16 秒）」。
@@ -2847,14 +2847,14 @@ DESIGN 一直写着「控制端同时支持麒麟和 Windows」，但 `uulan-gui
   可照抄的命令；Windows 终端模式改 `CREATE_NEW_CONSOLE` 且不再重定向输出。收尾措辞分家 ——
   终端模式下面板手里是**终端模拟器**的退出码，不是远端 shell 的（实测 mate-terminal 把子进程
   非零退出压成 **255**，正是必须写清归属的例子）。
-- 真机复验：`mate-terminal -x … --term` 窗口里 `echo UULAN-GUI-TERM-OK; id -un; date` 打出
-  `UULAN-GUI-TERM-OK` / `mis` / `2026年 11月 22日 星期日 01:14:47 CST`，`exit 5` 后面板记
+- 真机复验：`mate-terminal -x … --term` 窗口里 `echo LANLINK-GUI-TERM-OK; id -un; date` 打出
+  `LANLINK-GUI-TERM-OK` / `mis` / `2026年 11月 22日 星期日 01:14:47 CST`，`exit 5` 后面板记
   「远端终端窗口已关闭（终端程序退出码 255，用时 33 秒）—— 远端 shell 自己的退出码在那个窗口里」。
 - 这条验收已固化成 `scripts/verify-gui-term-e2e.sh`（真机跑，无参数）：11 条断言、三轮
   **11/0/0**。判据不靠 OCR —— 在终端窗口里让远端 shell 写一个文件，再读回来；另外它把
   「不到 10 秒秒退只弹红字不写动作日志」「红字会把按钮行顶下去」这些台架坑都写在注释里。
 - 本机 `cargo test --workspace` **608 passed / 0 failed / 1 ignored（零警告）**，
-  `cargo test -p uulan-gui` 24 → 31。数字与撤法见
+  `cargo test -p lanlink-gui` 24 → 31。数字与撤法见
   `docs/milestones/麒麟面板驱动会话与终端窗口修复-真机-2026-11-22.txt`。
 
 ## 未做的
@@ -2934,7 +2934,7 @@ DESIGN 一直写着「控制端同时支持麒麟和 Windows」，但 `uulan-gui
 3. **高延迟链路下的按流窗口**（`scripts/verify-bulk-window-wan-e2e.sh` + `latency-proxy.py`，
    11/0/0）：控制端↔中继插 0/25/50/100 ms 单向延迟（用户态代理，字节盲转发、加密仍在两端），
    每档 1 MiB + 4 MiB 全双工都 sha256 一致、不卡死。1 MiB 往返 44 / 91 / 377 / 558 ms，
-   而同档**裸代理**（不含 uulan，`scripts/calibrate-latency-proxy.py`）只要 22 / 80 / 144 / 232 ms：
+   而同档**裸代理**（不含 lanlink，`scripts/calibrate-latency-proxy.py`）只要 22 / 80 / 144 / 232 ms：
    内网没有窗口代价；RTT 变大后多出来的那截就是「窗口 16 帧换一次信用」的代价，
    吞吐封顶 ≈ 窗口/RTT（1 MiB / 200 ms ≈ 5.2 MB/s，4 MiB 档实测 2.4 MB/s）。
    **口径**：延迟只加控制端↔中继一腿，RTT 是下界、吞吐是上界；要做广域网吞吐就得把窗口帧数
@@ -2951,14 +2951,14 @@ DESIGN 一直写着「控制端同时支持麒麟和 Windows」，但 `uulan-gui
 - **协议**：`ClientHello.bulk_window_frames` / `HostHelloOk.bulk_window_frames`（`u16`，
   `#[serde(default)]`，0 = 没声明）。**没有涨 `PROTO_VERSION`**：老端不发这个字段 → 解成 0，
   协商按 `STREAM_WINDOW`(16) 走，行为与改前一致；中继一个字节没改（它只转发）。
-- **口径只有一处**：`uulan_bulk::negotiate_window((bool,u16),(bool,u16)) -> Option<usize>`。
+- **口径只有一处**：`lanlink_bulk::negotiate_window((bool,u16),(bool,u16)) -> Option<usize>`。
   双方都声明 `bulk_window` 才谈得上协商；帧数取**较小值** —— 发送方的在途上限必须 ≤ 接收方
   能缓冲的量，两端算出的数不一致就会出现「一端窗口大、一端队列小」，等于没修；0 按默认；
   最后钳在 `WINDOW_MIN..=WINDOW_MAX`（1..=96）——对端发来的数不可信，钳而不拒。
 - **为什么「一端没写帧数 = 16」而不是「听写了的那端」**：没写的那端，它自己的接收队列就是按
   16 建的；照 64 发就会在队列上憋住。**所以放大窗口必须两端都写**（这条写进了两边的帮助与报错）。
 - **配置与开关**：被控端 `host.json` 的 `bulk_window_frames`（默认 16）+ `--bulk-window`；
-  控制端 `--bulk-window`（1..=96，只经 `UULAN_BULK_WINDOW` 环境变量传进 `connect()`，
+  控制端 `--bulk-window`（1..=96，只经 `LANLINK_BULK_WINDOW` 环境变量传进 `connect()`，
   同 OS 模式凭据的做法 —— argv 里不出现额外形态）。**写坏了就让服务起不来 / 参数错退出**，
   不静默夹住：夹住会让「我明明配了 96」在日志里查不出来（同 `mic_sink` / `power_allow` 纪律）。
 - **可 grep 的双边证据**：控制端 `按流窗口 : Some(n)`；被控端

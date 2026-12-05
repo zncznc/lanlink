@@ -23,33 +23,33 @@
 #      锁屏门禁会丢输入；而且不该动用户桌面的指针）。
 #
 # 全程用测试台自己的 relay(:$RPORT)、独立 host.json 与设备身份，
-# 绝不动 ~/.config/uulan/host.json 与正式服务。口令经 ssh 标记过滤落本地 0600 文件，绝不上屏。
+# 绝不动 ~/.config/lanlink/host.json 与正式服务。口令经 ssh 标记过滤落本地 0600 文件，绝不上屏。
 #
 # 用法（Windows 侧编排，真机侧全部走 ssh）：
 #   bash scripts/verify-monitor-select-e2e.sh
-# 环境变量：UULAN_CLIENT（默认 /d/uulan-bin/uulan-client.exe）/ UULAN_SSH / UULAN_SCP
-#           UULAN_BIN（真机侧二进制目录，默认 ~/.local/uulan/src/target/release）
-#           UULAN_RELAY（默认 192.168.223.15:21997）/ UULAN_WORK（默认 /d/uulan-bin）
-#           UULAN_TOL（落点容差 px，默认 3）
+# 环境变量：LANLINK_CLIENT（默认 /d/lanlink-bin/lanlink-client.exe）/ LANLINK_SSH / LANLINK_SCP
+#           LANLINK_BIN（真机侧二进制目录，默认 ~/.local/lanlink/src/target/release）
+#           LANLINK_RELAY（默认 192.168.223.15:21997）/ LANLINK_WORK（默认 /d/lanlink-bin）
+#           LANLINK_TOL（落点容差 px，默认 3）
 # 退出码：0 = 全过；1 = 有断言不达标；2 = 环境做不了（连不上真机 / 缺工具 / 缺参数）
 set -uo pipefail
 
-CLIENT=${UULAN_CLIENT:-/d/uulan-bin/uulan-client.exe}
-SSH=${UULAN_SSH:-ssh -o ConnectTimeout=12 kylin}
-SCP=${UULAN_SCP:-scp -q}
-RELAY=${UULAN_RELAY:-192.168.223.15:21997}
+CLIENT=${LANLINK_CLIENT:-/d/lanlink-bin/lanlink-client.exe}
+SSH=${LANLINK_SSH:-ssh -o ConnectTimeout=12 kylin}
+SCP=${LANLINK_SCP:-scp -q}
+RELAY=${LANLINK_RELAY:-192.168.223.15:21997}
 RPORT=21997
-WORK=${UULAN_WORK:-/d/uulan-bin}
+WORK=${LANLINK_WORK:-/d/lanlink-bin}
 HERE=$(cd "$(dirname "$0")" && pwd)
 TS=$(date +%Y%m%d_%H%M%S)
-RDIR="/tmp/uulan-monitor.$TS"          # 真机侧独立测试台目录（带时间戳；旧的不删）
+RDIR="/tmp/lanlink-monitor.$TS"          # 真机侧独立测试台目录（带时间戳；旧的不删）
 XD=2048; YD=768; MW=1024               # Xvfb :97 帧缓冲与「每块屏」尺寸
 RIGHT_X=$((XD - MW))                   # 右半块原点 = +1024
-TOL=${UULAN_TOL:-3}
+TOL=${LANLINK_TOL:-3}
 # BIN 是要**拼进远端命令串**的，所以默认值里的家目录必须留给远端 shell 展开。
 # 写成 ~ 会被本地 bash 先展开成 MSYS 家目录（/c/Users/xxx），远端路径当场作废 ——
-# 表现为「真机上没有当前二进制」的假 FAIL，只有手动传 UULAN_BIN 时才跑得动。
-BIN=${UULAN_BIN:-\$HOME/.local/uulan/src/target/release}
+# 表现为「真机上没有当前二进制」的假 FAIL，只有手动传 LANLINK_BIN 时才跑得动。
+BIN=${LANLINK_BIN:-\$HOME/.local/lanlink/src/target/release}
 
 # 原生程序只认 C:/ D:/，MSYS 工具只认 /d/ —— 两套路径都备着。
 WORKN=$(cygpath -m "$WORK" 2>/dev/null || echo "$WORK")
@@ -97,13 +97,13 @@ rlast "echo READY" | grep -q READY || { echo "FAIL 连不上真机（ssh kylin�
 for c in Xvfb xev xdotool ffmpeg python3; do
   rlast "command -v $c" | grep -q "^/" || { echo "  SKIP 真机缺 $c，这条验做不了"; exit 2; }
 done
-rlast "test -x $BIN/uulan-host && test -x $BIN/uulan-server && echo HAVE" | grep -q HAVE || {
-  echo "FAIL 真机上没有 $BIN 下的当前二进制（先从 HEAD 部署并 cargo build --release -p uulan-server -p uulan-host）"; exit 2; }
+rlast "test -x $BIN/lanlink-host && test -x $BIN/lanlink-server && echo HAVE" | grep -q HAVE || {
+  echo "FAIL 真机上没有 $BIN 下的当前二进制（先从 HEAD 部署并 cargo build --release -p lanlink-server -p lanlink-host）"; exit 2; }
 
 # 测试台的进程特征（供开跑前清扫与收尾判据共用）。
 # 方括号写法 [X]vfb 让模式**不匹配执行这条命令的 shell 自己** —— 否则 pgrep/grep 会
 # 把自己数进去，收尾永远报「残留 1~3 条」的假失败（2026-11-16 撞过）。
-BENCH="pgrep -f '[/]tmp/uulan-monitor\.'; pgrep -f '[X]vfb :97'; pgrep -f '[x]ev -geometry 300x200'"
+BENCH="pgrep -f '[/]tmp/lanlink-monitor\.'; pgrep -f '[X]vfb :97'; pgrep -f '[x]ev -geometry 300x200'"
 
 # 开跑前扫陈旧测试台：上一轮若中途死掉（脚本 bug / 超时 / Ctrl-C），Xvfb :97 和两个 xev
 # 会留在真机上，新一轮 Xvfb 因显示号被占起不来，故障会被误报成「被控端 A 没起来」。
@@ -140,7 +140,7 @@ rlast "setsid nohup env DISPLAY=:97 xev -geometry 300x200+1250+250 > $RDIR/xev-r
 sleep 1.5
 NW=$(rlast "DISPLAY=:97 xdotool search --name 'Event Tester' 2>/dev/null | grep -c .")
 chk "两块 xev 标记窗都在" "$([ "${NW:-0}" -ge 2 ] && echo 1)" "${NW:-0}"
-rlast "setsid nohup $BIN/uulan-server --bind 0.0.0.0:$RPORT --state $RDIR/cfg/devices.json > $RDIR/server.log 2>&1 < /dev/null & echo \$! > $RDIR/server.pid; echo OK" >/dev/null
+rlast "setsid nohup $BIN/lanlink-server --bind 0.0.0.0:$RPORT --state $RDIR/cfg/devices.json > $RDIR/server.log 2>&1 < /dev/null & echo \$! > $RDIR/server.pid; echo OK" >/dev/null
 sleep 1.5
 
 kill_pid() { local p; p=$(rlast "cat $RDIR/$1.pid 2>/dev/null"); [ -n "$p" ] && rssh "kill $p 2>/dev/null" >/dev/null; }
@@ -149,7 +149,7 @@ kill_pid() { local p; p=$(rlast "cat $RDIR/$1.pid 2>/dev/null"); [ -n "$p" ] && 
 start_host() {
   local nm=$1 spec=$2 shim=$3 pre=""
   [ "$shim" = "1" ] && pre="PATH=$RDIR/bin:\$PATH "
-  rlast "setsid nohup env $pre NO_COLOR=1 $BIN/uulan-host --config $RDIR/cfg/$nm.json --capture '$spec' --server 127.0.0.1:$RPORT --name MonSel-$nm > $RDIR/$nm.log 2>&1 < /dev/null & echo \$! > $RDIR/$nm.pid; echo OK" >/dev/null
+  rlast "setsid nohup env $pre NO_COLOR=1 $BIN/lanlink-host --config $RDIR/cfg/$nm.json --capture '$spec' --server 127.0.0.1:$RPORT --name MonSel-$nm > $RDIR/$nm.log 2>&1 < /dev/null & echo \$! > $RDIR/$nm.pid; echo OK" >/dev/null
   local dev=""
   for i in $(seq 1 24); do
     dev=$($SSH "python3 -c \"import json;print('DEVID='+json.load(open('$RDIR/cfg/$nm.json'))['device_id'])\"" 2>/dev/null | tr -d '\r' | grep -a 'DEVID=' | head -1 | sed 's/.*DEVID=//')
@@ -261,7 +261,7 @@ else
   WANT='显示器1 不存在'
 fi
 if [ -n "$FB0" ]; then
-  rssh "DISPLAY=:0 NO_COLOR=1 $BIN/uulan-host --diagnose --config $RDIR/cfg/C.json --capture 'x11::0@1' > $RDIR/diagC.txt 2>&1; echo RC=\$?" | grep -q 'RC=0' \
+  rssh "DISPLAY=:0 NO_COLOR=1 $BIN/lanlink-host --diagnose --config $RDIR/cfg/C.json --capture 'x11::0@1' > $RDIR/diagC.txt 2>&1; echo RC=\$?" | grep -q 'RC=0' \
     && ok "C --diagnose 退出码 0（WARN 不算 FAIL）" || bad "C --diagnose 退出码非 0"
   WLINE=$(rssh "grep -a '^\\[WARN\\] 显示器' $RDIR/diagC.txt" | head -1)
   chk "C --diagnose 显示器件降级为「$WANT」（已连接 ${CONN0:-?} 块）" "$(printf '%s' "$WLINE" | grep -q "$WANT" && echo 1)" "[$WLINE]"

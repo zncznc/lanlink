@@ -16,19 +16,19 @@
 #
 # 用法：
 #   bash scripts/verify-window-blackframe-e2e.sh --device <ID> --password-file <文件>
-# 环境变量：UULAN_CLIENT / UULAN_SSH / UULAN_SERVER / UULAN_DISPLAY / UULAN_ALT / UULAN_WORK / UULAN_PY
+# 环境变量：LANLINK_CLIENT / LANLINK_SSH / LANLINK_SERVER / LANLINK_DISPLAY / LANLINK_ALT / LANLINK_WORK / LANLINK_PY
 # 退出码：0 全过；1 有断言失败（含「确实存在黑闪」——那是真回归）；2 环境做不了（抓不到窗口/改不动 fb），
 #   此时**不得**据此判定功能好坏。
 set -uo pipefail
 
-CLIENT=${UULAN_CLIENT:-/d/uulan-bin/uulan-client.exe}
-SSH=${UULAN_SSH:-ssh -o ConnectTimeout=12 kylin}
-SERVER=${UULAN_SERVER:-192.168.223.15:21116}
-DISP=${UULAN_DISPLAY:-:0}
-ALT=${UULAN_ALT:-800x600}
-WORK=${UULAN_WORK:-/d/uulan-bin}
-PY=${UULAN_PY:-python}
-SECS=${UULAN_SECONDS:-46}
+CLIENT=${LANLINK_CLIENT:-/d/lanlink-bin/lanlink-client.exe}
+SSH=${LANLINK_SSH:-ssh -o ConnectTimeout=12 kylin}
+SERVER=${LANLINK_SERVER:-192.168.223.15:21116}
+DISP=${LANLINK_DISPLAY:-:0}
+ALT=${LANLINK_ALT:-800x600}
+WORK=${LANLINK_WORK:-/d/lanlink-bin}
+PY=${LANLINK_PY:-python}
+SECS=${LANLINK_SECONDS:-46}
 HERE=$(cd "$(dirname "$0")/.." && pwd)
 TS=$(date +%Y%m%d_%H%M%S)
 
@@ -40,7 +40,7 @@ while [ $# -gt 0 ]; do
     *) echo "未知参数：$1" 2>&1; exit 2 ;;
   esac
 done
-DEV=${DEV:-${UULAN_DEVICE:-}}
+DEV=${DEV:-${LANLINK_DEVICE:-}}
 [ -n "$DEV" ] || { echo "FAIL 需要 --device <设备 ID>"; exit 2; }
 [ -n "$PWF" ] && [ -s "$PWF" ] || { echo "FAIL 需要 --password-file <文件>"; exit 2; }
 [ -x "$CLIENT" ] || { echo "FAIL 找不到控制端 $CLIENT（先 cargo build --release，再拷出工作区）"; exit 2; }
@@ -77,8 +77,8 @@ set_fb() { $SSH "DISPLAY=$DISP xrandr --fb $1 >/dev/null 2>&1; sleep 0.8; DISPLA
 strip() { sed -E 's/\x1b\[[0-9;]*m//g' "$1" | tr -d '\r'; }
 
 # 0. 别留旧控制端进程（窗口标题匹配会撞车）
-OLD=$(tasklist 2>/dev/null | grep -ciE '^uulan-client' || true)
-[ "$OLD" = "0" ] || { env "已有 $OLD 个 uulan-client 进程在跑，先收掉再验"; exit 2; }
+OLD=$(tasklist 2>/dev/null | grep -ciE '^lanlink-client' || true)
+[ "$OLD" = "0" ] || { env "已有 $OLD 个 lanlink-client 进程在跑，先收掉再验"; exit 2; }
 
 # 1. 探当前分辨率；ALT 必须比它小（黑边几何才成立）
 ORIG=$(dim)
@@ -98,7 +98,7 @@ if [ "$READY" = "1" ]; then ok "窗口起来了（日志出现「窗口已就绪
 sleep 3   # 首帧与几秒稳定画面
 
 # 3. 开抓（20 ms 分辨率，34 秒覆盖两次换代）
-$PY "$HEREN/tools/win_window_capture.py" --out "$CSVN" --seconds 34 --interval-ms 20 --match uulan \
+$PY "$HEREN/tools/win_window_capture.py" --out "$CSVN" --seconds 34 --interval-ms 20 --match lanlink \
   > "$CAPLOG" 2>&1 &
 CAP_PID=$!
 sleep 6

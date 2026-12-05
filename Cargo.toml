@@ -1,15 +1,15 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/uulan-protocol",
-    "crates/uulan-media",
-    "crates/uulan-clip",
-    "crates/uulan-fs",
-    "crates/uulan-bulk",
-    "crates/uulan-server",
-    "crates/uulan-host",
-    "crates/uulan-client",
-    "crates/uulan-gui",
+    "crates/lanlink-protocol",
+    "crates/lanlink-media",
+    "crates/lanlink-clip",
+    "crates/lanlink-fs",
+    "crates/lanlink-bulk",
+    "crates/lanlink-server",
+    "crates/lanlink-host",
+    "crates/lanlink-client",
+    "crates/lanlink-gui",
 ]
 
 [workspace.package]
@@ -41,8 +41,8 @@ chacha20poly1305 = "0.10"
 hkdf = "0.12"
 hmac = "0.12"
 
-uulan-protocol = { path = "crates/uulan-protocol" }
-uulan-fs = { path = "crates/uulan-fs" }
+lanlink-protocol = { path = "crates/lanlink-protocol" }
+lanlink-fs = { path = "crates/lanlink-fs" }
 
 [profile.release]
 lto = "thin"

@@ -36,7 +36,7 @@ if [ -z "$BIN_SRC" ]; then
   command -v cargo >/dev/null 2>&1 || { echo "既没在包里找到 lanlink-gui，也没有 cargo；装不了。" >&2; exit 1; }
   [ -d "$SRC_DIR" ] || { echo "找不到源码目录 $SRC_DIR（可用 SRC_DIR=... 指定）" >&2; exit 1; }
   echo "现场编译 lanlink-gui（海光 CPU 上约 20 秒～几分钟）…"
-  ( cd "$SRC_DIR" && cargo build --release -p uulan-gui )
+  ( cd "$SRC_DIR" && cargo build --release -p lanlink-gui )
   BIN_SRC="$SRC_DIR/target/release/lanlink-gui"
 fi
 

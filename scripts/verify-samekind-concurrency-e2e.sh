@@ -15,28 +15,28 @@
 # 终端要真 /dev/ptmx；两者都得在两台机器之间过真 wire。
 #
 # 用法：
-#   UULAN_CLIENT=D:/uulan-bin/uulan-client.exe bash scripts/verify-samekind-concurrency-e2e.sh
-# 可覆盖：KYLIN_TARGET / KYLIN_IP / UULAN_SK_PORT(默认 21986) / UULAN_SK_LP1(默认 23351) / UULAN_SK_BYTES
+#   LANLINK_CLIENT=D:/lanlink-bin/lanlink-client.exe bash scripts/verify-samekind-concurrency-e2e.sh
+# 可覆盖：KYLIN_TARGET / KYLIN_IP / LANLINK_SK_PORT(默认 21986) / LANLINK_SK_LP1(默认 23351) / LANLINK_SK_BYTES
 # 退出码：0 = 全过；1 = 断言失败（产品问题）；2 = 台架/环境给不出判据（别记成产品缺陷）。
 set -u
 
 KY="${KYLIN_TARGET:-kylin}"
 KY_IP="${KYLIN_IP:-192.168.223.15}"
-PORT="${UULAN_SK_PORT:-21986}"
+PORT="${LANLINK_SK_PORT:-21986}"
 E1=$((PORT + 1))
 E2=$((PORT + 2))
 EP=$((PORT + 3))                        # 没人监听：坏目标（错误路径）
-LP1="${UULAN_SK_LP1:-23351}"
+LP1="${LANLINK_SK_LP1:-23351}"
 LP3=$((LP1 + 2))
 LP4=$((LP1 + 3))
 LP5=$((LP1 + 4))
 LP2=$((LP1 + 1))
-BYTES="${UULAN_SK_BYTES:-786432}"        # 单流负载 768 KiB（6 条流 ≈ 4.5 MiB 双向）
-CLI="${UULAN_CLIENT:?要 UULAN_CLIENT=<工作区外的 Windows 控制端 exe，D:/ 形式>}"
+BYTES="${LANLINK_SK_BYTES:-786432}"        # 单流负载 768 KiB（6 条流 ≈ 4.5 MiB 双向）
+CLI="${LANLINK_CLIENT:?要 LANLINK_CLIENT=<工作区外的 Windows 控制端 exe，D:/ 形式>}"
 TS=$(date +%Y%m%d-%H%M%S)
 RID="$TS"
-WORKW="D:/uulan-bin/sk.$TS"
-WORKK="/tmp/uulan-sk.$TS"
+WORKW="D:/lanlink-bin/sk.$TS"
+WORKK="/tmp/lanlink-sk.$TS"
 NO_COLOR=1
 export NO_COLOR
 
@@ -54,7 +54,7 @@ mkdir -p "$WORKW" || env_out "建不了 $WORKW"
 cat > "$WORKW/remote.sh" <<'RSH'
 #!/usr/bin/env bash
 set -u
-BIN="$HOME/.local/uulan/src/target/release"
+BIN="$HOME/.local/lanlink/src/target/release"
 WORK="$1"; PORT="$2"; E1="$3"; E2="$4"
 mkdir -p "$WORK" || exit 1
 cat > "$WORK/echo.py" <<'PY'
@@ -88,7 +88,7 @@ python3 "$WORK/echo.py" "$E2" >"$WORK/echo2.log" 2>&1 &
 echo $! >> "$WORK/supid"
 (
   while true; do
-    "$BIN/uulan-server" --bind "0.0.0.0:$PORT" --state "$WORK/devices.json" >>"$WORK/server.log" 2>&1 &
+    "$BIN/lanlink-server" --bind "0.0.0.0:$PORT" --state "$WORK/devices.json" >>"$WORK/server.log" 2>&1 &
     sp=$!
     echo "$sp" > "$WORK/srvpid"
     wait "$sp"
@@ -100,7 +100,7 @@ for _ in $(seq 1 100); do
   (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null && { exec 3>&-; break; }
   sleep 0.1
 done
-RUST_LOG=info NO_COLOR=1 "$BIN/uulan-host" --server "127.0.0.1:$PORT" --config "$WORK/host.json" \
+RUST_LOG=info NO_COLOR=1 "$BIN/lanlink-host" --server "127.0.0.1:$PORT" --config "$WORK/host.json" \
   --capture "lavfi:testsrc2=size=640x360:rate=10" --name sk-bench >"$WORK/host.log" 2>&1 &
 echo $! >> "$WORK/supid"
 dev=""
@@ -126,9 +126,9 @@ fi
 if [ -f "$W/srvpid" ]; then kill "$(cat "$W/srvpid")" 2>/dev/null; fi
 if [ -f "$W/port" ]; then
   P=$(cat "$W/port")
-  for pid in $(pgrep -f "uulan-server --bind 0.0.0.0:$P" 2>/dev/null); do kill "$pid" 2>/dev/null; done
+  for pid in $(pgrep -f "lanlink-server --bind 0.0.0.0:$P" 2>/dev/null); do kill "$pid" 2>/dev/null; done
 fi
-for pid in $(pgrep -f "uulan-client.*$RID" 2>/dev/null); do kill "$pid" 2>/dev/null; done
+for pid in $(pgrep -f "lanlink-client.*$RID" 2>/dev/null); do kill "$pid" 2>/dev/null; done
 # 口令落盘纪律：台架目录里的 pw / host.json 收尾就删，别在 /tmp 留现网口令副本
 python3 - "$W" <<'PY'
 import os, sys
@@ -155,9 +155,9 @@ cat > "$WORKW/term_twice.sh" <<'TTS'
 #   3 秒看门狗会把还在 sleep 的 shell 杀掉（退出码 129），sleep 期间的命令就白等 ——
 #   所以外面套一层 `{ printf …; sleep 12; }` 让 stdin 活到命令跑完。
 set -u
-BIN="$HOME/.local/uulan/src/target/release"
+BIN="$HOME/.local/lanlink/src/target/release"
 WORK="$1"; RID="$2"
-CLI="$BIN/uulan-client"
+CLI="$BIN/lanlink-client"
 DEV=$(cat "$WORK/dev")
 PW="$WORK/pw"
 PORT=$(cat "$WORK/port")
@@ -408,8 +408,8 @@ for i in 1 2; do
 done
 grep -aq "SK-MARK-2" "$WORKW/term1.out" && bad "终端 1 的输出里出现了终端 2 的哨兵（会话串了）" || ok "终端 1 没有混进终端 2 的输出"
 grep -aq "SK-MARK-1" "$WORKW/term2.out" && bad "终端 2 的输出里出现了终端 1 的哨兵（会话串了）" || ok "终端 2 没有混进终端 1 的输出"
-NFF=$(ssh "$KY" "pgrep -c -x uulan-client || true" 2>/dev/null | tail -1)
-[ "${NFF:-0}" = "0" ] && ok "收尾后真机上没有残留的 uulan-client" || skip "真机上还有 ${NFF} 个 uulan-client（可能是别的会话）"
+NFF=$(ssh "$KY" "pgrep -c -x lanlink-client || true" 2>/dev/null | tail -1)
+[ "${NFF:-0}" = "0" ] && ok "收尾后真机上没有残留的 lanlink-client" || skip "真机上还有 ${NFF} 个 lanlink-client（可能是别的会话）"
 
 echo "== 4. 收尾统计（等 --seconds 22 到点收工）=="
 wait "$CPID"; FRC=$?

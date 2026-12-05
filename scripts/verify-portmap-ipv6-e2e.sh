@@ -12,13 +12,13 @@
 # 退出码：0 = 通过；1 = 断言失败；2 = 环境问题（端口占着 / 进程没起来）。
 set -u
 
-PORT="${UULAN_PORT:-21996}"
-TARGET_PORT="${UULAN_TARGET_PORT:-21995}"
-LPORT_A="${UULAN_LOCAL_PORT:-21994}"
-LPORT_B="${UULAN_LOCAL_PORT_B:-21993}"
-BYTES="${UULAN_BYTES:-131072}"
+PORT="${LANLINK_PORT:-21996}"
+TARGET_PORT="${LANLINK_TARGET_PORT:-21995}"
+LPORT_A="${LANLINK_LOCAL_PORT:-21994}"
+LPORT_B="${LANLINK_LOCAL_PORT_B:-21993}"
+BYTES="${LANLINK_BYTES:-131072}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-WORK="${UULAN_STAGE:-D:/uulan-bin/pm6-$(date +%Y%m%d-%H%M%S)}"
+WORK="${LANLINK_STAGE:-D:/lanlink-bin/pm6-$(date +%Y%m%d-%H%M%S)}"
 NO_COLOR=1
 export NO_COLOR
 
@@ -27,21 +27,21 @@ export NO_COLOR
 case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) EXE=".exe" ;; *) EXE="" ;; esac
 PY=$(command -v python3 2>/dev/null || command -v python)
 [ -n "$PY" ] || { echo "没有 python（探针要用它）"; exit 2; }
-SRV="$WORK/uulan-server$EXE"; HST="$WORK/uulan-host$EXE"; CLI="$WORK/uulan-client$EXE"
+SRV="$WORK/lanlink-server$EXE"; HST="$WORK/lanlink-host$EXE"; CLI="$WORK/lanlink-client$EXE"
 
 mkdir -p "$WORK" || { echo "建不了 $WORK"; exit 2; }
 # cargo 刚写完时 hardlink 还没落定，`cp` 会瞬时 stat 不到（2026-11-18 撞过两次）——
 # 重试几次，别把构建竞态报成「上一轮还在跑」。
 for _ in 1 2 3 4 5; do
-  cp -f "$ROOT"/target/release/uulan-server$EXE \
-        "$ROOT"/target/release/uulan-host$EXE \
-        "$ROOT"/target/release/uulan-client$EXE "$WORK"/ 2>/dev/null && break
+  cp -f "$ROOT"/target/release/lanlink-server$EXE \
+        "$ROOT"/target/release/lanlink-host$EXE \
+        "$ROOT"/target/release/lanlink-client$EXE "$WORK"/ 2>/dev/null && break
   sleep 1
 done
 [ -f "$CLI" ] && [ -f "$HST" ] && [ -f "$SRV" ] || {
   echo "拷二进制失败。target/release 现状："
   ls -l "$ROOT"/target/release/*"$EXE" 2>&1 | sed 's/^/  /'
-  echo "  （若是「没有那个文件」，先 cargo build --release -p uulan-server -p uulan-host -p uulan-client）"
+  echo "  （若是「没有那个文件」，先 cargo build --release -p lanlink-server -p lanlink-host -p lanlink-client）"
   exit 2; }
 echo "工作目录：$WORK  中继 127.0.0.1:$PORT  目标 [::1]:$TARGET_PORT  本机监听 A=[::1]:$LPORT_A B=127.0.0.1:$LPORT_B"
 

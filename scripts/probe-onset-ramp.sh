@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # 那个「起声后约 2.2 s 的启动爬坡」到底是谁的？三条独立假设，逐个排除：
 #   ① 信宿从 SUSPENDED 醒过来 —— 排除条件：本探针全程挂着静音保活流（信宿一直 RUNNING）
-#   ② paplay（Pulse 原生客户端）也有爬坡 → 那是 Pulse/信宿层面的事，与 uulan 无关
+#   ② paplay（Pulse 原生客户端）也有爬坡 → 那是 Pulse/信宿层面的事，与 lanlink 无关
 #   ③ 只有 aplay（ALSA→pulse 插件）这条路有爬坡 → 与播放后端的起流方式有关
 # 用法：bash ~/probe-ramp.sh
 set -u
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
-WORK=$(mktemp -d /tmp/uulan-ramp.XXXXXX)
+WORK=$(mktemp -d /tmp/lanlink-ramp.XXXXXX)
 cleanup() { pkill -f "$WORK" 2>/dev/null; return 0; }
 trap cleanup EXIT
 SINK=$(pactl list sinks short | awk 'NR==1{print $2}')
@@ -124,4 +124,4 @@ run_case alsa-aplay-stdin-re sh -c "ffmpeg -hide_banner -loglevel error -re -f l
 run_case alsa-aplay-stdin-re-tight sh -c "ffmpeg -hide_banner -loglevel error -re -f lavfi -i 'sine=frequency=440:sample_rate=48000' -t 1.5 -f s16le -ac 2 - 2>/dev/null | aplay -q -B 50000 -F 12500 -t raw -f S16_LE -c 2 -r 48000 -"
 kill $KEEP 2>/dev/null
 echo "读法：如果四条的「第一次站住 90%」时刻都接近，爬坡就是这台机器/Pulse 的性质；"
-echo "如果只有 uulan 那条路（stdin + 网络）有爬坡，才回头看我们自己的起流。"
+echo "如果只有 lanlink 那条路（stdin + 网络）有爬坡，才回头看我们自己的起流。"

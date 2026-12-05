@@ -11,21 +11,21 @@
 # 11-18 麒麟 monitor 台架量到 1.2 s 量级，两条合起来才是完整的延迟图。
 #
 # 用法（开发机 git-bash，开发机需与真机同二层）：
-#   UULAN_CLIENT=D:/uulan-bin/uulan-client.exe bash scripts/verify-audio-cross-e2e.sh
-# 可覆盖：KYLIN_TARGET=kylin KYLIN_IP=192.168.223.15 UULAN_CROSS_PORT=21995 UULAN_CROSS_SECS=18
+#   LANLINK_CLIENT=D:/lanlink-bin/lanlink-client.exe bash scripts/verify-audio-cross-e2e.sh
+# 可覆盖：KYLIN_TARGET=kylin KYLIN_IP=192.168.223.15 LANLINK_CROSS_PORT=21995 LANLINK_CROSS_SECS=18
 # 退出码：0 = 全过；1 = 断言失败（产品问题）；2 = 台架/环境给不出时间基或物料（别记成产品缺陷）。
 set -u
 
 KY="${KYLIN_TARGET:-kylin}"
 KY_IP="${KYLIN_IP:-192.168.223.15}"
-PORT="${UULAN_CROSS_PORT:-21995}"
-RUN_SECS="${UULAN_CROSS_SECS:-18}"
-CLI="${UULAN_CLIENT:?要 UULAN_CLIENT=<工作区外的 Windows 控制端 exe，D:/ 形式>}"
+PORT="${LANLINK_CROSS_PORT:-21995}"
+RUN_SECS="${LANLINK_CROSS_SECS:-18}"
+CLI="${LANLINK_CLIENT:?要 LANLINK_CLIENT=<工作区外的 Windows 控制端 exe，D:/ 形式>}"
 # 原生 python 只认 D:/ 形式（坑 4 第 N+1 次复发）：一律 cygpath -m 换算。
 REPO="$(cygpath -m "$(cd "$(dirname "$0")/.." && pwd)")"
 TS=$(date +%Y%m%d-%H%M%S)
-WORKW="D:/uulan-bin/cross.$TS"     # 本地物料一律 D:/ 原生形式（原生 exe/python 都只认它）
-WORKK="/tmp/uulan-cross.$TS"       # 远端工作目录
+WORKW="D:/lanlink-bin/cross.$TS"     # 本地物料一律 D:/ 原生形式（原生 exe/python 都只认它）
+WORKK="/tmp/lanlink-cross.$TS"       # 远端工作目录
 NO_COLOR=1
 export NO_COLOR
 
@@ -51,16 +51,16 @@ log_epoch() { # $1=文件 $2=字样
 cat > "$WORKW/remote.sh" <<'RSH'
 #!/usr/bin/env bash
 set -u
-BIN="$HOME/.local/uulan/src/target/release"
+BIN="$HOME/.local/lanlink/src/target/release"
 WORK="$1"; PORT="$2"
 mkdir -p "$WORK"
-"$BIN/uulan-server" --bind "0.0.0.0:$PORT" --state "$WORK/devices.json" >"$WORK/server.log" 2>&1 &
+"$BIN/lanlink-server" --bind "0.0.0.0:$PORT" --state "$WORK/devices.json" >"$WORK/server.log" 2>&1 &
 echo $! > "$WORK/pids"
 for _ in $(seq 1 100); do
   (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null && { exec 3>&-; break; }
   sleep 0.1
 done
-RUST_LOG=info NO_COLOR=1 "$BIN/uulan-host" --server "127.0.0.1:$PORT" --config "$WORK/host.json" \
+RUST_LOG=info NO_COLOR=1 "$BIN/lanlink-host" --server "127.0.0.1:$PORT" --config "$WORK/host.json" \
   --capture "lavfi:testsrc2=size=640x480:rate=15" \
   --audio-source "lavfi:sine=frequency=440:sample_rate=48000" \
   --name crossbench >"$WORK/host.log" 2>&1 &

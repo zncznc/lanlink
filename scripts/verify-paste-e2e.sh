@@ -1,21 +1,21 @@
 #!/usr/bin/env bash
-# 真机粘贴验收：Windows 剪贴板 →（uulan 同步）→ 麒麟 X11 剪贴板 → pluma 里 Ctrl+V → Ctrl+S → 读文件
+# 真机粘贴验收：Windows 剪贴板 →（lanlink 同步）→ 麒麟 X11 剪贴板 → pluma 里 Ctrl+V → Ctrl+S → 读文件
 #
 # 覆盖 DESIGN 里长期挂着的一条「未验」：粘贴（Ctrl+V）没在真机应用里打过。
 # 这条同时吃两端：剪贴板同步 + 修饰键组合注入。
 #
 # 用法：
-#   bash scripts/verify-paste-e2e.sh --device 805747189 --password-file D:/uulan-bin/host.pw \
+#   bash scripts/verify-paste-e2e.sh --device 805747189 --password-file D:/lanlink-bin/host.pw \
 #        [--ssh mis@192.168.223.15] [--server 192.168.223.15:21116]
 #
 # 前提：屏幕**解锁**且 pluma 能拿到前台焦点（锁屏时键鼠被门禁挡下，那是策略不是故障，
 # 所以这条在锁屏态必须拒绝开跑，而不是硬跑出一个假失败）。
 set -u
 
-DEVICE="" PWFILE="" SERVER=${UULAN_SERVER:-192.168.223.15:21116}
-SSH_TARGET=${UULAN_SSH_TARGET:-mis@192.168.223.15}
-CLIENT=${UULAN_CLIENT:-target/release/uulan-client.exe}
-HOSTBIN=${UULAN_HOSTBIN:-\$HOME/.local/uulan/src/target/release}   # 留给远端 shell 展开
+DEVICE="" PWFILE="" SERVER=${LANLINK_SERVER:-192.168.223.15:21116}
+SSH_TARGET=${LANLINK_SSH_TARGET:-mis@192.168.223.15}
+CLIENT=${LANLINK_CLIENT:-target/release/lanlink-client.exe}
+HOSTBIN=${LANLINK_HOSTBIN:-\$HOME/.local/lanlink/src/target/release}   # 留给远端 shell 展开
 while [ $# -gt 0 ]; do
   case $1 in
     --device) DEVICE=$2; shift 2 ;;
@@ -34,9 +34,9 @@ bad() { echo "  FAIL $1"; fail=$((fail+1)); }
 rs()  { $SSH "export DISPLAY=:0 XAUTHORITY=\$HOME/.Xauthority; $1" 2>/dev/null | tr -d '\r'; }
 
 TS=$(date +%H%M%S)
-MARK1="uulan-sync-$TS-同步中文标记"
-MARK2="uulan-paste-$TS-粘贴中文标记"
-F="/tmp/uulan-paste-$TS.txt"
+MARK1="lanlink-sync-$TS-同步中文标记"
+MARK2="lanlink-paste-$TS-粘贴中文标记"
+F="/tmp/lanlink-paste-$TS.txt"
 LOG1="target/logs/paste-sync-$TS.log"
 LOG2="target/logs/paste-paste-$TS.log"
 mkdir -p target/logs
@@ -49,7 +49,7 @@ if [ -z "$CL" ]; then
 fi
 ok "Windows 剪贴板可用（读回 ${#CL} 字符）"
 
-DIAG=$(rs "$HOSTBIN/uulan-host --diagnose --config /tmp/uulan-paste-q.json --capture x11 2>/dev/null")
+DIAG=$(rs "$HOSTBIN/lanlink-host --diagnose --config /tmp/lanlink-paste-q.json --capture x11 2>/dev/null")
 DLINE=$(printf '%s' "$DIAG" | grep -a '显示 ' | head -1)
 printf '%s' "$DLINE" | grep -q '锁屏 否' || { echo "  屏幕还锁着：[$DLINE] —— 键鼠会被门禁挡下，退出 2（不硬跑）。"; exit 2; }
 ok "真机是解锁态（被控端自己说的）：[$DLINE]"
@@ -58,13 +58,13 @@ echo
 echo "== 1) 起点：文件里只有 BEFORE，pluma 打开它并拿到前台 =="
 rs "printf 'BEFORE-$TS\n' > $F"
 rs "setsid nohup pluma $F >/dev/null 2>&1 </dev/null & sleep 5; echo OPENED" | grep -q OPENED || bad "pluma 没起来"
-WID=$(rs "xdotool search --name 'uulan-paste-$TS' | tail -1")
+WID=$(rs "xdotool search --name 'lanlink-paste-$TS' | tail -1")
 [ -n "$WID" ] || WID=$(rs "xdotool search --class pluma | tail -1")
 if [ -n "$WID" ]; then
   rs "xdotool windowactivate --sync $WID 2>/dev/null; xdotool windowfocus $WID 2>/dev/null; sleep 1.5" >/dev/null
 fi
 FOCUS=$(rs "xdotool getwindowfocus getwindowname")
-printf '%s' "$FOCUS" | grep -q "uulan-paste-$TS" || { bad "pluma 不在前台，焦点是 [$FOCUS]"; echo; echo "结果：$pass 通过 / $fail 失败"; exit 1; }
+printf '%s' "$FOCUS" | grep -q "lanlink-paste-$TS" || { bad "pluma 不在前台，焦点是 [$FOCUS]"; echo; echo "结果：$pass 通过 / $fail 失败"; exit 1; }
 ok "pluma 在前台（[$FOCUS]）"
 rs "cat $F" | grep -q "BEFORE-$TS" || bad "起点文件内容不对"
 
@@ -87,7 +87,7 @@ echo "  （会话第 6 秒把同步标记写进 Windows 剪贴板）"
 sleep 4
 PROBE="$HOSTBIN/examples/x11_clip_probe"
 if ! rs "test -x $PROBE && echo HAVE" | grep -q HAVE; then
-  rs "export PATH=\$HOME/.cargo/bin:\$PATH; cd ~/.local/uulan/src && cargo build --release --example x11_clip_probe -p uulan-clip >/dev/null 2>&1" \
+  rs "export PATH=\$HOME/.cargo/bin:\$PATH; cd ~/.local/lanlink/src && cargo build --release --example x11_clip_probe -p lanlink-clip >/dev/null 2>&1" \
     && ok "真机上补编了剪贴板探针" || echo "  （探针编不出来，只能靠落盘内容判）"
 fi
 # 探针先打一行 INFO 再打 GET-BEFORE，所以必须按内容挑行，不能 head -2 —— 上一版就是

@@ -29,21 +29,21 @@
 #
 # 用法：
 #   bash scripts/verify-resize-input-e2e.sh --device <ID> --password-file <文件> [--alt 1280x720]
-# 环境变量：UULAN_CLIENT / UULAN_SSH / UULAN_SERVER / UULAN_DISPLAY / UULAN_ALT / UULAN_WORK
-#           UULAN_SECONDS（会话时长，默认 50）/ UULAN_TOL（落点容差 px，默认 3）
+# 环境变量：LANLINK_CLIENT / LANLINK_SSH / LANLINK_SERVER / LANLINK_DISPLAY / LANLINK_ALT / LANLINK_WORK
+#           LANLINK_SECONDS（会话时长，默认 50）/ LANLINK_TOL（落点容差 px，默认 3）
 # 退出码：0 = 全部断言通过；1 = 不达标；2 = 环境做不了（改不了分辨率 / 解不开锁屏 / 缺参数）
 set -uo pipefail
 
-CLIENT=${UULAN_CLIENT:-/d/uulan-bin/uulan-client.exe}
-SSH=${UULAN_SSH:-ssh -o ConnectTimeout=12 kylin}
-SCP=${UULAN_SCP:-scp -q}
-SERVER=${UULAN_SERVER:-192.168.223.15:21116}
-DISP=${UULAN_DISPLAY:-:0}
-WORK=${UULAN_WORK:-/d/uulan-bin}
-ALT=${UULAN_ALT:-1280x720}
+CLIENT=${LANLINK_CLIENT:-/d/lanlink-bin/lanlink-client.exe}
+SSH=${LANLINK_SSH:-ssh -o ConnectTimeout=12 kylin}
+SCP=${LANLINK_SCP:-scp -q}
+SERVER=${LANLINK_SERVER:-192.168.223.15:21116}
+DISP=${LANLINK_DISPLAY:-:0}
+WORK=${LANLINK_WORK:-/d/lanlink-bin}
+ALT=${LANLINK_ALT:-1280x720}
 HERE=$(cd "$(dirname "$0")" && pwd)
-SECS=${UULAN_SECONDS:-50}
-TOL=${UULAN_TOL:-3}
+SECS=${LANLINK_SECONDS:-50}
+TOL=${LANLINK_TOL:-3}
 # 时间线（毫秒）：P1 在 4s、P2 在 14s、P3 在 17.5s、点击在 19s。
 # P1→P2 之间那 10 秒是给「编排方改帧缓冲 + 被控端 1 秒探针 + 编码器重启 + VideoCfg 回来」用的。
 SCRIPT_TMPL='wait:4000; move:PA; wait:10000; move:PB; wait:3500; movn:0.9,0.9; wait:1500; click:left; wait:1000'
@@ -57,8 +57,8 @@ while [ $# -gt 0 ]; do
     *) echo "未知参数：$1"; exit 2 ;;
   esac
 done
-DEV=${DEV:-${UULAN_DEVICE:-}}
-PWF=${PWF:-${UULAN_PASSWORD_FILE:-}}
+DEV=${DEV:-${LANLINK_DEVICE:-}}
+PWF=${PWF:-${LANLINK_PASSWORD_FILE:-}}
 [ -n "$DEV" ] || { echo "FAIL 需要 --device <设备 ID>"; exit 2; }
 [ -n "$PWF" ] && [ -s "$PWF" ] || { echo "FAIL 需要 --password-file <文件>（首行口令）"; exit 2; }
 [ -x "$CLIENT" ] || { echo "FAIL 找不到控制端 $CLIENT（先 cargo build --release，再拷出工作区）"; exit 2; }
@@ -171,7 +171,7 @@ echo "== 1) 起会话（画面 + 现场注入同时跑）=="
 : > "$LOG"
 ( NO_COLOR=1 RUST_LOG=info "$CLIENT" --server "$SERVER" --device "$DEV" --password-file "$PWN" \
     --headless --seconds "$SECS" --no-clipboard --inject-live "$SCRIPT" \
-    --save-frame "$WORKN/uulan-ri-frame.ppm" > "$LOG" 2>&1
+    --save-frame "$WORKN/lanlink-ri-frame.ppm" > "$LOG" 2>&1
   echo $? > "$LOG.rc" ) &
 CLI_PID=$!
 for _ in $(seq 1 60); do grep -qa '^第 [0-9]* 帧' "$LOG" 2>/dev/null && break; sleep 0.5; done
@@ -238,7 +238,7 @@ chk "退出码 0" "$([ "$RC" = "0" ] && echo 1)" "rc=$RC"
 
 echo "== 3) 断言：被控端那一侧 =="
 sleep 3
-J=$($SSH "journalctl --user -u uulan-host --since '-5 min' --no-pager -o cat 2>/dev/null" 2>/dev/null | tr -d '\r' | sed -E 's/\x1b\[[0-9;]*m//g')
+J=$($SSH "journalctl --user -u lanlink-host --since '-5 min' --no-pager -o cat 2>/dev/null" 2>/dev/null | tr -d '\r' | sed -E 's/\x1b\[[0-9;]*m//g')
 EV=$(printf '%s\n' "$J" | grep -a '键鼠事件统计' | tail -1)
 EVN=$(printf '%s' "$EV" | sed -E 's/.*events=([0-9]+).*/\1/')
 SENT=$(tr -d '\r' < "$LOG" | grep -a '已发送' | head -1 | sed -E 's/.*已发送 ([0-9]+) 条.*/\1/')
@@ -251,16 +251,16 @@ chk "锁屏没丢键鼠（dropped_locked=0）" "$(printf '%s' "$EV" | grep -aq '
 chk "被控端记录到「换成 $ALT」" "$(printf '%s\n' "$J" | grep -aq "to_w=${ALT%x*}" && echo 1)" "journal 没命中"
 
 echo "== 4) 换代后的画面与真机截图逐像素比对 =="
-SHOT=$($SSH "DISPLAY=$DISP ffmpeg -loglevel error -f x11grab -video_size $ALT -i $DISP -frames:v 1 -y /tmp/uulan-ri-shot.ppm && echo SHOT_OK" 2>&1 | tr -d '\r' | tail -1)
+SHOT=$($SSH "DISPLAY=$DISP ffmpeg -loglevel error -f x11grab -video_size $ALT -i $DISP -frames:v 1 -y /tmp/lanlink-ri-shot.ppm && echo SHOT_OK" 2>&1 | tr -d '\r' | tail -1)
 echo "  截图（$ALT）：$SHOT"
-$SCP "kylin:/tmp/uulan-ri-shot.ppm" "$WORK/uulan-ri-shot.ppm" >/dev/null 2>&1
-FS=$(ppm_size "$WORKN/uulan-ri-frame.ppm")
+$SCP "kylin:/tmp/lanlink-ri-shot.ppm" "$WORK/lanlink-ri-shot.ppm" >/dev/null 2>&1
+FS=$(ppm_size "$WORKN/lanlink-ri-frame.ppm")
 chk "存帧尺寸 = $ALT" "$([ "$FS" = "$ALT" ] && echo 1)" "$FS"
-CORR=$(python "$HEREN/compare-ppm.py" "$WORKN/uulan-ri-frame.ppm" "$WORKN/uulan-ri-shot.ppm" 2>/dev/null | tr -d '\r')
+CORR=$(python "$HEREN/compare-ppm.py" "$WORKN/lanlink-ri-frame.ppm" "$WORKN/lanlink-ri-shot.ppm" 2>/dev/null | tr -d '\r')
 C1=$(printf '%s' "$CORR" | awk '/相关系数/{print $3}')
 chk "相关系数 ≥ 0.99（$C1）" "$(awk -v c="${C1:-0}" 'BEGIN{print (c+0>=0.99)?1:0}')" "${C1:-无}"
 printf '  比对原文：%s\n' "$(printf '%s' "$CORR" | tr '\n' ' ')"
-$SSH "rm -f /tmp/uulan-ri-shot.ppm" >/dev/null 2>&1
+$SSH "rm -f /tmp/lanlink-ri-shot.ppm" >/dev/null 2>&1
 
 echo "== 5) 收尾：分辨率与屏保策略恢复 =="
 # 先真恢复，再断言恢复了什么（第一版把恢复留在 EXIT trap 里，于是这一条必然读到旧值）。

@@ -9,22 +9,22 @@
 # 这个台架把三格一次性钉住。
 #
 # 用法（开发机 git-bash，需与真机同二层；先 cargo build --release 并把客户端拷出工作区）：
-#   UULAN_CLIENT=D:/uulan-bin/uulan-client.exe bash scripts/verify-concurrent-bulk-e2e.sh
-# 可覆盖：KYLIN_TARGET=kylin KYLIN_IP=192.168.223.15 UULAN_CONC_PORT=21994 UULAN_MIB=16
+#   LANLINK_CLIENT=D:/lanlink-bin/lanlink-client.exe bash scripts/verify-concurrent-bulk-e2e.sh
+# 可覆盖：KYLIN_TARGET=kylin KYLIN_IP=192.168.223.15 LANLINK_CONC_PORT=21994 LANLINK_MIB=16
 # 退出码：0 = 全过；1 = 断言失败（产品问题）；2 = 台架/环境给不出判据（别记成产品缺陷）。
 set -u
 
 KY="${KYLIN_TARGET:-kylin}"
 KY_IP="${KYLIN_IP:-192.168.223.15}"
-PORT="${UULAN_CONC_PORT:-21994}"
+PORT="${LANLINK_CONC_PORT:-21994}"
 ECHO_PORT=$((PORT + 1))
-LPORT="${UULAN_CONC_LPORT:-23322}"
-MIB="${UULAN_MIB:-16}"
-CLI="${UULAN_CLIENT:?要 UULAN_CLIENT=<工作区外的 Windows 控制端 exe，D:/ 形式>}"
+LPORT="${LANLINK_CONC_LPORT:-23322}"
+MIB="${LANLINK_MIB:-16}"
+CLI="${LANLINK_CLIENT:?要 LANLINK_CLIENT=<工作区外的 Windows 控制端 exe，D:/ 形式>}"
 TS=$(date +%Y%m%d-%H%M%S)
 RID="$TS"                                 # 本轮专用前缀：清理只删自己这批文件（跨轮互不误删）
-WORKW="D:/uulan-bin/conc.$TS"
-WORKK="/tmp/uulan-conc.$TS"
+WORKW="D:/lanlink-bin/conc.$TS"
+WORKK="/tmp/lanlink-conc.$TS"
 NO_COLOR=1
 export NO_COLOR
 
@@ -42,7 +42,7 @@ cat > "$WORKW/remote.sh" <<'RSH'
 #!/usr/bin/env bash
 # 真机侧台架：中继（监督循环，方便本轮 KILL 抖动）+ 回环 echo 靶子 + 被控端（lavfi 画面 + 440Hz）
 set -u
-BIN="$HOME/.local/uulan/src/target/release"
+BIN="$HOME/.local/lanlink/src/target/release"
 WORK="$1"; PORT="$2"; ECHO="$3"
 mkdir -p "$WORK" || exit 1
 cat > "$WORK/echo.py" <<'PY'
@@ -72,7 +72,7 @@ echo $! >> "$WORK/supid"
 # 中继监督循环：子进程被 KILL 后 0.3 s 自己起来（第 4 段靠它造「中继重启」）
 (
   while true; do
-    "$BIN/uulan-server" --bind "0.0.0.0:$PORT" --state "$WORK/devices.json" >>"$WORK/server.log" 2>&1 &
+    "$BIN/lanlink-server" --bind "0.0.0.0:$PORT" --state "$WORK/devices.json" >>"$WORK/server.log" 2>&1 &
     sp=$!
     echo "$sp" > "$WORK/srvpid"
     wait "$sp"
@@ -84,7 +84,7 @@ for _ in $(seq 1 100); do
   (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null && { exec 3>&-; break; }
   sleep 0.1
 done
-RUST_LOG=info NO_COLOR=1 "$BIN/uulan-host" --server "127.0.0.1:$PORT" --config "$WORK/host.json" \
+RUST_LOG=info NO_COLOR=1 "$BIN/lanlink-host" --server "127.0.0.1:$PORT" --config "$WORK/host.json" \
   --capture "lavfi:testsrc2=size=1280x720:rate=20" \
   --audio-source "lavfi:sine=frequency=440:sample_rate=48000" \
   --name conc-bench >"$WORK/host.log" 2>&1 &
@@ -113,7 +113,7 @@ if [ -f "$W/srvpid" ]; then kill "$(cat "$W/srvpid")" 2>/dev/null; fi
 # 监督循环的子进程可能换了 PID（循环重启过）——按「绑定端口」再扫一遍，否则下一轮端口预检会拦下自己。
 if [ -f "$W/port" ]; then
   P=$(cat "$W/port")
-  pgrep -f "uulan-server --bind 0.0.0.0:$P" 2>/dev/null | while read -r pid; do kill "$pid" 2>/dev/null; done
+  pgrep -f "lanlink-server --bind 0.0.0.0:$P" 2>/dev/null | while read -r pid; do kill "$pid" 2>/dev/null; done
 fi
 # 只删本轮自己的文件：固定名字的删除会让「上一轮迟到的清理」把下一轮的证据抹掉（本轮真踩到）。
 python3 - "$RID" <<'PY'
@@ -130,9 +130,9 @@ CLS
 cat > "$WORKW/kylin_phase.sh" <<'KPH'
 #!/usr/bin/env bash
 set -u
-BIN="$HOME/.local/uulan/src/target/release"
+BIN="$HOME/.local/lanlink/src/target/release"
 WORK="$1"; PHASE="$2"; RID="$3"
-CLI="$BIN/uulan-client"
+CLI="$BIN/lanlink-client"
 DEV=$(cat "$WORK/dev")
 PW="$WORK/pw"
 PORT=$(cat "$WORK/port")

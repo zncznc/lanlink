@@ -11,7 +11,7 @@
 # （同音频状态「Ended 不算 Failed」那条纪律）。
 #
 # 用法：bash scripts/verify-video-end-e2e.sh
-# 环境变量：UULAN_STAGE=<msys 目录>  UULAN_PORT=<中继端口>
+# 环境变量：LANLINK_STAGE=<msys 目录>  LANLINK_PORT=<中继端口>
 # 退出码：0 = 全部断言通过；非 0 = 有失败（并列出哪几条）。
 #
 # ⚠ 二进制必须在**工作区之外**跑：这台开发机上 exe 位于 D:\default-workspace 之下就
@@ -20,8 +20,8 @@
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-STAGE="${UULAN_STAGE:-/d/uulan-bin/video-end}"
-BASE_PORT="${UULAN_PORT:-21993}"
+STAGE="${LANLINK_STAGE:-/d/lanlink-bin/video-end}"
+BASE_PORT="${LANLINK_PORT:-21993}"
 TS="$(date +%Y%m%d_%H%M%S)"
 FAILURES=0
 PASSES=0
@@ -44,7 +44,7 @@ ck() {
   fi
 }
 
-for b in uulan-server uulan-host uulan-client; do
+for b in lanlink-server lanlink-host lanlink-client; do
   [ -x "$ROOT/target/release/$b.exe" ] || die "找不到 target/release/$b.exe —— 先 cargo build --release"
 done
 command -v ffmpeg >/dev/null 2>&1 || die "本机找不到 ffmpeg"
@@ -52,7 +52,7 @@ command -v ffmpeg >/dev/null 2>&1 || die "本机找不到 ffmpeg"
 say "0/3 把二进制拷到工作区之外"
 mkdir -p "$STAGE"
 STAGE_N="$(cd "$STAGE" && pwd -W)" || die "建不出 $STAGE"
-for b in uulan-server uulan-host uulan-client; do
+for b in lanlink-server lanlink-host lanlink-client; do
   cp -f "$ROOT/target/release/$b.exe" "$STAGE/" || die "拷贝 $b 失败（上一轮的进程还占着？）"
 done
 echo "  就位：$STAGE_N"
@@ -65,13 +65,13 @@ run_case() {
   local SRV="" HOST=""
 
   say "$name：起中继 + 被控端（capture=$cap）"
-  "$STAGE/uulan-server.exe" --bind "127.0.0.1:$port" --state "$dir_n/devices.json" \
+  "$STAGE/lanlink-server.exe" --bind "127.0.0.1:$port" --state "$dir_n/devices.json" \
     >"$dir/server.log" 2>&1 &
   SRV=$!
   for _ in $(seq 1 50); do grep -q "已就绪" "$dir/server.log" 2>/dev/null && break; sleep 0.2; done
   grep -q "已就绪" "$dir/server.log" || { cat "$dir/server.log"; die "$name 中继没起来"; }
 
-  UULAN_CONFIG="$dir_n/host.json" "$STAGE/uulan-host.exe" \
+  LANLINK_CONFIG="$dir_n/host.json" "$STAGE/lanlink-host.exe" \
     --server "127.0.0.1:$port" --capture "$cap" --name "验证被控端" \
     >"$dir/host.log" 2>&1 &
   HOST=$!
@@ -94,7 +94,7 @@ run_case() {
   echo "  设备 ID=$DEVICE（口令已落到 0600 文件，不打印）"
 
   say "$name：控制端 headless（--reconnect 0，画面一停就退，好看清那一句）"
-  "$STAGE/uulan-client.exe" --server "127.0.0.1:$port" --device "$DEVICE" \
+  "$STAGE/lanlink-client.exe" --server "127.0.0.1:$port" --device "$DEVICE" \
     --password-file "$dir_n/pw" --name "验证控制端" --headless --seconds 15 --reconnect 0 \
     >"$dir/client.log" 2>"$dir/client.err"
   local CRC=$?
