@@ -232,9 +232,10 @@ impl App {
     fn new(relaunch: Arc<AtomicBool>, tray_quit: Arc<AtomicBool>) -> Self {
         let cfg_path = config_path();
         let cfg = load_cfg(&cfg_path);
-        let (relay, relay_key) =
+        let (relay, mut relay_key) =
             resolve_initial_relay(&cfg.relay, &cfg.relay_key, builtin_relay_preset());
         let relay_nodes = relay_probe::merge_relay_nodes(builtin_relay_nodes(), &cfg.relay_nodes);
+        relay_key = relay_probe::resolve_key_for_addr(&relay, &relay_key, &relay_nodes);
         let probe_rx = if !relay_nodes.is_empty() {
             Some(relay_probe::spawn_probe(relay_nodes.clone()))
         } else {
@@ -281,6 +282,11 @@ impl App {
             new_node_addr: String::new(),
             new_node_key: String::new(),
         }
+    }
+
+    /// 统一获取当前中继的有效密钥（自动从内置/已存节点补全）。
+    fn effective_relay_key(&self) -> String {
+        relay_probe::resolve_key_for_addr(&self.relay, &self.relay_key, &self.relay_nodes)
     }
 
     /// 配置目录：Windows 下若存在 D:\ 则优先使用 D:\lanlink（避免写入 C 盘），否则用 %LOCALAPPDATA%\lanlink；其它平台用 ~/.config/lanlink。
@@ -466,7 +472,7 @@ impl App {
             return;
         };
         let relay = self.relay.trim().to_string();
-        let relay_key = self.relay_key.trim().to_string();
+        let relay_key = self.effective_relay_key();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut cmd = Command::new(&client);
@@ -629,8 +635,9 @@ impl App {
             },
         };
         let mut cmd = spawn_command(&client, &args, &host);
-        if !self.relay_key.trim().is_empty() {
-            cmd.env("LANLINK_RELAY_KEY", self.relay_key.trim());
+        let effective_key = self.effective_relay_key();
+        if !effective_key.is_empty() {
+            cmd.env("LANLINK_RELAY_KEY", &effective_key);
         }
         let ctrl_file = Self::cfg_dir().join("live-video.json");
         let _ = std::fs::remove_file(&ctrl_file);
@@ -1230,7 +1237,7 @@ impl eframe::App for App {
                     }
                     // 先 clone 再传：&self.relay 与 self.local.ui(..) 会同时借 self，直接传过不了借用检查。
                     let relay = self.relay.clone();
-                    let relay_key = self.relay_key.clone();
+                    let relay_key = self.effective_relay_key();
                     self.local.ui(ui, &relay, &relay_key);
                     return;
                 }
@@ -1302,19 +1309,12 @@ impl eframe::App for App {
                         ui.label("中继地址");
                         ui.add(
                             egui::TextEdit::singleline(&mut self.relay)
-                                .desired_width(210.0)
+                                .desired_width(240.0)
                                 .hint_text("例 relay.example.com:21116（可省端口）"),
-                        );
-                        ui.label("中继密钥(可选)");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.relay_key)
-                                .password(true)
-                                .desired_width(130.0)
-                                .hint_text("公网服务端设了 --relay-key 时填"),
                         );
                         // 刷新在后台线程里跑：这里只负责「按下」和「显示在跑」。
                         let busy = self.refresh.is_some();
-                        let label = if busy { "刷新中…" } else { "刷新设备" };
+                        let label = if busy { "刷新中…" } else { "🔄 刷新设备" };
                         if ui.add_enabled(!busy, egui::Button::new(label)).clicked() {
                             self.start_refresh();
                         }
@@ -1721,7 +1721,7 @@ fn main() {
         ..Default::default()
     };
     if let Err(e) = eframe::run_native(
-        "lanlink 远程控制 v0.8.1",
+        "lanlink 远程控制 v0.8.2",
         opts,
         Box::new(move |cc| {
             if let Ok(mut guard) = ui_ctx.lock() {

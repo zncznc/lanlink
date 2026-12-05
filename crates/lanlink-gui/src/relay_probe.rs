@@ -64,6 +64,20 @@ pub fn merge_relay_nodes(
     out
 }
 
+/// 按中继地址匹配已内置/已保存节点的非空密钥（解决旧配置中继密钥为空的问题）。
+pub fn resolve_key_for_addr(addr: &str, current_key: &str, nodes: &[RelayNode]) -> String {
+    let k = current_key.trim();
+    if !k.is_empty() {
+        return k.to_string();
+    }
+    let norm = normalize_relay_addr(addr);
+    nodes
+        .iter()
+        .find(|n| normalize_relay_addr(&n.addr) == norm && !n.key.trim().is_empty())
+        .map(|n| n.key.trim().to_string())
+        .unwrap_or_default()
+}
+
 /// 对单个中继地址做 TCP 建连往返测速（毫秒）。
 pub fn probe_tcp_rtt_ms(raw_addr: &str, timeout: Duration) -> Option<u32> {
     let addr = normalize_relay_addr(raw_addr);
@@ -150,5 +164,16 @@ mod tests {
             },
         ];
         assert_eq!(pick_best_index(&res), Some(2));
+    }
+
+    #[test]
+    fn resolves_builtin_key_when_saved_key_is_empty() {
+        let nodes = vec![RelayNode {
+            name: "主力".into(),
+            addr: "1.2.3.4:21116".into(),
+            key: "builtin-secret".into(),
+        }];
+        assert_eq!(resolve_key_for_addr("1.2.3.4", "", &nodes), "builtin-secret");
+        assert_eq!(resolve_key_for_addr("1.2.3.4:21116", "user-key", &nodes), "user-key");
     }
 }
