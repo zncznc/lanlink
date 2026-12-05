@@ -157,6 +157,8 @@ struct App {
     /// 当前热切换帧率与缩放比例。
     cur_fps: u32,
     cur_scale: f32,
+    /// 高延迟链路（RTT > 150ms）是否已自动下调清晰度以消除 TCP 缓冲堆积。
+    auto_adapted_rtt: bool,
     /// GUI 写入的热切换控制文件（`LANLINK_LIVE_CTRL_FILE`）。
     hot_ctrl_path: Option<PathBuf>,
     last_hot_check: std::time::Instant,
@@ -194,6 +196,7 @@ impl App {
             hud_enabled: true,
             cur_fps: 30,
             cur_scale: 1.0,
+            auto_adapted_rtt: false,
             hot_ctrl_path: std::env::var_os("LANLINK_LIVE_CTRL_FILE").map(PathBuf::from),
             last_hot_check: std::time::Instant::now(),
             input_sent: 0,
@@ -482,6 +485,19 @@ impl App {
         self.overlay.jitter_warn = if !self.overlay.phase.label().is_empty() {
             Some("RECONNECTING".to_string())
         } else if self.overlay.rtt_samples > 0 && self.overlay.rtt_local_us > 150_000 {
+            if !self.auto_adapted_rtt && self.overlay.rtt_samples >= 2 {
+                self.auto_adapted_rtt = true;
+                self.cur_fps = 24;
+                self.cur_scale = 0.55;
+                self.send_input(C2H::VideoSet(VideoSet {
+                    quality: Quality::Fast,
+                    max_bitrate_kbps: 1500,
+                    fps: 24,
+                    scale: 0.55,
+                    chroma: "420".into(),
+                    encoder: "auto".into(),
+                }));
+            }
             Some("HIGH RTT".to_string())
         } else if self.overlay.loss_pct > 3.0 {
             Some("PACKET LOSS".to_string())

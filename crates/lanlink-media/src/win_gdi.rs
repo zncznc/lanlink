@@ -31,7 +31,7 @@ const BI_RGB: u32 = 0;
 const DIB_RGB_COLORS: u32 = 0;
 const SRCCOPY: u32 = 0x00CC_0020;
 const CAPTUREBLT: u32 = 0x4000_0000;
-const HALFTONE: i32 = 4;
+const COLORONCOLOR: i32 = 3;
 
 #[repr(C)]
 struct BitmapInfoHeader {
@@ -189,7 +189,7 @@ impl GdiCapturer {
             }
             let old_obj = SelectObject(hdc_mem, hbmp);
             if src_w != dst_w || src_h != dst_h {
-                SetStretchBltMode(hdc_mem, HALFTONE);
+                SetStretchBltMode(hdc_mem, COLORONCOLOR);
             }
             Ok(Self {
                 hdc_screen,
@@ -294,7 +294,7 @@ pub fn spawn_windows_source(
         .max_frame_rate(FrameRate::from_hz(fps as f32))
         .usage_type(UsageType::ScreenContentRealTime)
         .rate_control_mode(RateControlMode::Bitrate)
-        .skip_frames(false)
+        .skip_frames(true)
         .sps_pps_strategy(SpsPpsStrategy::ConstantId)
         .intra_frame_period(IntraFramePeriod::from_num_frames(gop))
         .profile(Profile::Baseline)
@@ -304,7 +304,7 @@ pub fn spawn_windows_source(
     let mut encoder = Encoder::with_api_config(OpenH264API::from_source(), cfg)
         .map_err(|e| MediaError::Decoder(format!("初始化 OpenH264 编码器失败: {e}")))?;
 
-    let (tx, rx) = mpsc::channel::<Au>(4);
+    let (tx, rx) = mpsc::channel::<Au>(2);
     let stop = Arc::new(AtomicBool::new(false));
     let stop_bg = stop.clone();
 
@@ -334,6 +334,11 @@ pub fn spawn_windows_source(
                 next_tick += frame_interval;
                 if next_tick + frame_interval < now {
                     next_tick = now;
+                }
+                // 网络发送拥塞时跳过本帧采集与编码，避免陈旧帧堆积产生数秒操作延迟。
+                if tx.capacity() == 0 {
+                    std::thread::sleep(Duration::from_millis(8));
+                    continue;
                 }
 
                 let bgra = match cap.capture() {
