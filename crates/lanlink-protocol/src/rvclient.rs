@@ -11,11 +11,13 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::time::Duration;
 
+use tokio::io::{ReadHalf, WriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 
 use crate::frame::{read_frame, write_frame, FrameKind};
 use crate::rv::{normalize_addr, relay_key_hash, Channel, DeviceEntry, ErrCode, Role, ToEndpoint, ToServer};
-use crate::{DEFAULT_PORT, DIRECT_DEFAULT_PORT, PROTO_VERSION};
+use crate::tls::{dial_relay, NetStream};
+use crate::{DIRECT_DEFAULT_PORT, PROTO_VERSION};
 
 #[derive(Debug, thiserror::Error)]
 pub enum RvError {
@@ -35,7 +37,8 @@ pub enum RvError {
 
 /// 一条到中继服务器的连接。
 pub struct RvConn {
-    stream: TcpStream,
+    stream: NetStream,
+    raw_addr: String,
     addr: String,
     peer: Option<SocketAddr>,
     timeout: Duration,
@@ -43,25 +46,26 @@ pub struct RvConn {
 }
 
 impl RvConn {
-    /// 连上中继服务器。
+    /// 连上中继服务器（支持 `tls://` 与 8443/443 自动走 TLS 1.3）。
     pub async fn connect(addr: &str) -> Result<Self, RvError> {
         Self::connect_with_timeout(addr, Duration::from_secs(10)).await
     }
 
     pub async fn connect_with_timeout(addr: &str, timeout: Duration) -> Result<Self, RvError> {
-        let norm = normalize_addr(addr, DEFAULT_PORT);
-        let stream = match tokio::time::timeout(timeout, TcpStream::connect(&norm)).await {
-            Err(_) => return Err(RvError::Timeout(timeout)),
-            Ok(r) => r?,
-        };
-        // 控制消息都是小包且延迟敏感，必须关掉 Nagle。
-        stream.set_nodelay(true).ok();
-        let peer = stream.peer_addr().ok();
+        let (stream, norm) = dial_relay(addr, timeout).await?;
+        let peer = norm.parse::<SocketAddr>().ok();
         let env_key = std::env::var("LANLINK_RELAY_KEY")
             .ok()
             .map(|k| k.trim().to_string())
             .filter(|k| !k.is_empty());
-        Ok(Self { stream, addr: norm, peer, timeout, relay_key: env_key })
+        Ok(Self {
+            stream,
+            raw_addr: addr.trim().to_string(),
+            addr: norm,
+            peer,
+            timeout,
+            relay_key: env_key,
+        })
     }
 
     /// 配置中继访问密钥（为空或 `None` 时不发送鉴权帧，兼容无密钥内网中继）。
@@ -230,12 +234,8 @@ impl RvConn {
         session: &str,
         channel: Channel,
         role: Role,
-    ) -> Result<TcpStream, RvError> {
-        let mut s = match tokio::time::timeout(self.timeout, TcpStream::connect(&self.addr)).await {
-            Err(_) => return Err(RvError::Timeout(self.timeout)),
-            Ok(r) => r?,
-        };
-        s.set_nodelay(true).ok();
+    ) -> Result<NetStream, RvError> {
+        let (mut s, _) = dial_relay(&self.raw_addr, self.timeout).await?;
         write_frame(
             &mut s,
             FrameKind::Json,
@@ -251,14 +251,14 @@ impl RvConn {
 
     /// 拨出一条 relay 通道并等 `RelayReady`（即等对端也到齐）。
     ///
-    /// 返回的是**裸 TCP 流**：从这一刻起这条连接上跑的就是 lanlink 帧了，
+    /// 返回的是统一传输流（裸 TCP 或 TLS 1.3）：从这一刻起这条连接上跑的就是 lanlink 帧了，
     /// 服务端在中间只做字节转发。
     pub async fn relay_open(
         &self,
         session: &str,
         channel: Channel,
         role: Role,
-    ) -> Result<TcpStream, RvError> {
+    ) -> Result<NetStream, RvError> {
         let mut s = self.relay_dial(session, channel, role).await?;
         await_relay_ready(&mut s).await?;
         Ok(s)
@@ -296,11 +296,11 @@ impl RvConn {
     }
 
     /// 拆出底层流（需要自己读循环时用）。
-    pub fn into_stream(self) -> TcpStream {
+    pub fn into_stream(self) -> NetStream {
         self.stream
     }
 
-    pub fn stream_mut(&mut self) -> &mut TcpStream {
+    pub fn stream_mut(&mut self) -> &mut NetStream {
         &mut self.stream
     }
 }
@@ -309,7 +309,10 @@ impl RvConn {
 ///
 /// 服务器只在**两条**（host + client）都到齐后才下发它，所以这一步等价于
 /// 「确认对端也已经拨号」。
-pub async fn await_relay_ready(stream: &mut TcpStream) -> Result<Channel, RvError> {
+pub async fn await_relay_ready<S>(stream: &mut S) -> Result<Channel, RvError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     let f = read_frame(stream).await?;
     match serde_json::from_slice::<ToEndpoint>(&f.payload)? {
         ToEndpoint::RelayReady { channel } => Ok(channel),
@@ -320,11 +323,11 @@ pub async fn await_relay_ready(stream: &mut TcpStream) -> Result<Channel, RvErro
 
 /// 一次会话的四条通道。
 pub struct RelaySet {
-    pub control: TcpStream,
-    pub video: TcpStream,
-    pub bulk: TcpStream,
+    pub control: NetStream,
+    pub video: NetStream,
+    pub bulk: NetStream,
     /// 音频（M7）。控制端不开 `--audio` 时它只是一条空闲连接。
-    pub audio: TcpStream,
+    pub audio: NetStream,
 }
 
 // ───────────────────────── 会合连接的读写两半 ─────────────────────────
@@ -337,14 +340,14 @@ pub struct RelaySet {
 /// 一个连接只能有一个 `RvReader`，而且必须由**一个循环独占**它 ——
 /// 任何 `select!` 或超时包装都会在取消时丢弃读到一半的字节。
 pub struct RvReader {
-    stream: tokio::net::tcp::OwnedReadHalf,
+    stream: ReadHalf<NetStream>,
 }
 
 /// 会合连接的**只写半边**。
 ///
 /// 只写不读，因此可以安全地放在心跳任务里周期性地调用，不会和读端抢数据。
 pub struct RvWriter {
-    stream: tokio::net::tcp::OwnedWriteHalf,
+    stream: WriteHalf<NetStream>,
 }
 
 impl RvReader {
@@ -426,7 +429,12 @@ pub async fn direct_dial_all(addr: &str) -> Result<RelaySet, RvError> {
         direct_dial_one(addr, Channel::Bulk, Role::Client),
         direct_dial_one(addr, Channel::Audio, Role::Client),
     )?;
-    Ok(RelaySet { control, video, bulk, audio })
+    Ok(RelaySet {
+        control: control.into(),
+        video: video.into(),
+        bulk: bulk.into(),
+        audio: audio.into(),
+    })
 }
 
 /// 被控端：收满四条通道（任何顺序都行，靠各自的声明归位）。
@@ -542,11 +550,13 @@ async fn gather_channels(
         )
         .await?;
     }
-    let mut take = |c: Channel| -> Result<TcpStream, RvError> {
-        got.remove(&c).ok_or(RvError::Unexpected {
-            expected: "四条通道齐了",
-            got: format!("{c:?} 缺"),
-        })
+    let mut take = |c: Channel| -> Result<NetStream, RvError> {
+        got.remove(&c)
+            .map(NetStream::from)
+            .ok_or(RvError::Unexpected {
+                expected: "四条通道齐了",
+                got: format!("{c:?} 缺"),
+            })
     };
     Ok((
         RelaySet {

@@ -1,0 +1,79 @@
+!include "MUI2.nsh"
+
+!ifndef VERSION
+  !define VERSION "0.9.0"
+!endif
+!ifndef SRC_DIR
+  !define SRC_DIR "D:\lanlink\release\_pkg_tmp"
+!endif
+!ifndef OUT_FILE
+  !define OUT_FILE "D:\lanlink\release\lanlink-${VERSION}-setup.exe"
+!endif
+
+Name "lanlink 远程控制 v${VERSION}"
+OutFile "${OUT_FILE}"
+InstallDir "D:\lanlink\app"
+InstallDirRegKey HKCU "Software\Lanlink" "InstallDir"
+RequestExecutionLevel user
+SetCompressor /SOLID lzma
+Unicode true
+
+!define MUI_ABORTWARNING
+!define MUI_FINISHPAGE_RUN "$INSTDIR\lanlink-gui.exe"
+!define MUI_FINISHPAGE_RUN_TEXT "立即启动 lanlink 远程控制"
+
+!insertmacro MUI_PAGE_WELCOME
+!insertmacro MUI_PAGE_DIRECTORY
+!insertmacro MUI_PAGE_INSTFILES
+!insertmacro MUI_PAGE_FINISH
+
+!insertmacro MUI_UNPAGE_CONFIRM
+!insertmacro MUI_UNPAGE_INSTFILES
+
+!insertmacro MUI_LANGUAGE "SimpChinese"
+
+Section "lanlink 主程序" SecMain
+  SetOutPath "$INSTDIR"
+
+  ; 如果旧进程正在后台运行，先温和结束避免覆盖失败
+  nsExec::ExecToStack 'taskkill /IM lanlink-gui.exe /F'
+  Pop $0
+  nsExec::ExecToStack 'taskkill /IM lanlink-client.exe /F'
+  Pop $0
+  nsExec::ExecToStack 'taskkill /IM lanlink-host.exe /F'
+  Pop $0
+
+  File "${SRC_DIR}\lanlink-gui.exe"
+  File "${SRC_DIR}\lanlink-client.exe"
+  File "${SRC_DIR}\lanlink-host.exe"
+  File "${SRC_DIR}\lanlink-server.exe"
+
+  WriteRegStr HKCU "Software\Lanlink" "InstallDir" "$INSTDIR"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Lanlink" "DisplayName" "lanlink 远程控制"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Lanlink" "DisplayVersion" "${VERSION}"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Lanlink" "UninstallString" '"$INSTDIR\Uninstall.exe"'
+  WriteUninstaller "$INSTDIR\Uninstall.exe"
+
+  CreateDirectory "$SMPROGRAMS\lanlink"
+  CreateShortcut "$SMPROGRAMS\lanlink\lanlink 远程控制.lnk" "$INSTDIR\lanlink-gui.exe"
+  CreateShortcut "$SMPROGRAMS\lanlink\卸载 lanlink.lnk" "$INSTDIR\Uninstall.exe"
+  CreateShortcut "$DESKTOP\lanlink 远程控制.lnk" "$INSTDIR\lanlink-gui.exe"
+SectionEnd
+
+Section "Uninstall"
+  nsExec::ExecToStack 'taskkill /IM lanlink-gui.exe /F'
+  Pop $0
+  Delete "$DESKTOP\lanlink 远程控制.lnk"
+  Delete "$SMPROGRAMS\lanlink\lanlink 远程控制.lnk"
+  Delete "$SMPROGRAMS\lanlink\卸载 lanlink.lnk"
+  RMDir "$SMPROGRAMS\lanlink"
+  Delete "$INSTDIR\lanlink-gui.exe"
+  Delete "$INSTDIR\lanlink-client.exe"
+  Delete "$INSTDIR\lanlink-host.exe"
+  Delete "$INSTDIR\lanlink-server.exe"
+  Delete "$INSTDIR\Uninstall.exe"
+  RMDir "$INSTDIR"
+  DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Lanlink"
+  DeleteRegKey HKCU "Software\Lanlink"
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Lanlink"
+SectionEnd

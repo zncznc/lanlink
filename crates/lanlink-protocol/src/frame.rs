@@ -152,13 +152,23 @@ pub async fn read_frame<R>(r: &mut R) -> Result<Frame, FrameError>
 where
     R: AsyncRead + Unpin,
 {
-    let mut hdr = [0u8; 5];
-    r.read_exact(&mut hdr).await?;
-    let len = u32::from_be_bytes(hdr[..4].try_into().unwrap()) as usize;
+    let mut len_buf = [0u8; 4];
+    r.read_exact(&mut len_buf).await?;
+    read_frame_after_len(r, len_buf).await
+}
+
+/// 已知前 4 字节长度前缀时继续读取帧剩余部分（供服务端首包探测复用）。
+pub async fn read_frame_after_len<R>(r: &mut R, len_buf: [u8; 4]) -> Result<Frame, FrameError>
+where
+    R: AsyncRead + Unpin,
+{
+    let len = u32::from_be_bytes(len_buf) as usize;
     if len > MAX_FRAME {
         return Err(FrameError::TooLarge(len));
     }
-    let kind = FrameKind::from_u8(hdr[4]).ok_or(FrameError::UnknownKind(hdr[4]))?;
+    let mut k = [0u8; 1];
+    r.read_exact(&mut k).await?;
+    let kind = FrameKind::from_u8(k[0]).ok_or(FrameError::UnknownKind(k[0]))?;
     let mut buf = vec![0u8; len];
     if len > 0 {
         r.read_exact(&mut buf).await?;

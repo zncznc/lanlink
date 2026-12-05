@@ -16,11 +16,13 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use tokio::io::copy_bidirectional;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
-use lanlink_protocol::frame::{read_frame, write_frame, Frame, FrameKind};
+use lanlink_protocol::frame::{read_frame, read_frame_after_len, write_frame, Frame, FrameKind};
 use lanlink_protocol::redact;
+use lanlink_protocol::tls::{sniff_http_or_read_prefix, NetStream};
+use tokio_rustls::TlsAcceptor;
 use lanlink_protocol::rv::{
     gen_device_id, gen_session, is_valid_device_id, Channel, DeviceEntry, ErrCode, Role, ToEndpoint,
     ToServer,
@@ -74,8 +76,8 @@ struct Device {
 /// 一条已配对或等待配对的 relay 通道。
 #[derive(Default)]
 struct PendingChannel {
-    host: Option<TcpStream>,
-    client: Option<TcpStream>,
+    host: Option<NetStream>,
+    client: Option<NetStream>,
     /// 一侧已经到位的时间，用于 RELAY_WAIT_TTL 回收。
     since: Option<Instant>,
 }
@@ -163,8 +165,23 @@ impl Server {
 
     /// 跑清理任务 + accept 循环。一直不返回。
     pub async fn serve(self, listener: TcpListener) -> Result<()> {
-        let addr = listener.local_addr()?;
-        info!(%addr, proto = PROTO_VERSION, "lanlink-server 已就绪");
+        self.serve_dual(Some(listener), None).await
+    }
+
+    /// 同时支持明文 TCP 与 TLS 1.3（带主动探测 HTTP 伪装回落）的服务端循环。
+    pub async fn serve_dual(
+        self,
+        tcp_listener: Option<TcpListener>,
+        tls_listener: Option<(TcpListener, TlsAcceptor)>,
+    ) -> Result<()> {
+        if let Some(ref l) = tcp_listener {
+            let addr = l.local_addr()?;
+            info!(%addr, proto = PROTO_VERSION, "lanlink-server 已就绪 (TCP)");
+        }
+        if let Some((ref l, _)) = tls_listener {
+            let addr = l.local_addr()?;
+            info!(%addr, proto = PROTO_VERSION, "lanlink-server 已就绪 (TLS 1.3 + HTTPS 伪装)");
+        }
 
         // 后台清理：过期票据、超时等待的 relay 连接、掉线的设备。
         {
@@ -178,23 +195,63 @@ impl Server {
             });
         }
 
-        loop {
-            let (stream, peer) = match listener.accept().await {
-                Ok(v) => v,
-                Err(e) => {
-                    // accept 出错（比如 fd 用尽）不应该拖垮整个服务。
-                    warn!(error = %e, "accept 失败");
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                    continue;
-                }
-            };
+        let mut tasks = Vec::new();
+        if let Some(listener) = tcp_listener {
             let me = self.clone();
-            tokio::spawn(async move {
-                if let Err(e) = me.handle_conn(stream, peer).await {
-                    debug!(%peer, error = %e, "连接结束");
+            tasks.push(tokio::spawn(async move {
+                loop {
+                    let (stream, peer) = match listener.accept().await {
+                        Ok(v) => v,
+                        Err(e) => {
+                            warn!(error = %e, "TCP accept 失败");
+                            tokio::time::sleep(Duration::from_millis(200)).await;
+                            continue;
+                        }
+                    };
+                    stream.set_nodelay(true).ok();
+                    let me2 = me.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) = me2.handle_conn(NetStream::Tcp(stream), peer).await {
+                            debug!(%peer, error = %e, "连接结束");
+                        }
+                    });
                 }
-            });
+            }));
         }
+        if let Some((listener, acceptor)) = tls_listener {
+            let me = self.clone();
+            tasks.push(tokio::spawn(async move {
+                loop {
+                    let (stream, peer) = match listener.accept().await {
+                        Ok(v) => v,
+                        Err(e) => {
+                            warn!(error = %e, "TLS accept 失败");
+                            tokio::time::sleep(Duration::from_millis(200)).await;
+                            continue;
+                        }
+                    };
+                    stream.set_nodelay(true).ok();
+                    let acc = acceptor.clone();
+                    let me2 = me.clone();
+                    tokio::spawn(async move {
+                        match acc.accept(stream).await {
+                            Ok(tls) => {
+                                if let Err(e) = me2.handle_conn(NetStream::TlsServer(Box::new(tls)), peer).await {
+                                    debug!(%peer, error = %e, "TLS 连接结束");
+                                }
+                            }
+                            Err(e) => {
+                                debug!(%peer, error = %e, "TLS 握手未完成（可能是主动探测）");
+                            }
+                        }
+                    });
+                }
+            }));
+        }
+        for t in tasks {
+            let _ = t.await;
+        }
+        Ok(())
     }
 
     /// 这台设备是不是已经「沉默太久」了。
@@ -257,10 +314,12 @@ impl Server {
         });
     }
 
-    async fn handle_conn(&self, mut stream: TcpStream, peer: SocketAddr) -> Result<()> {
-        stream.set_nodelay(true).ok();
-
-        let first = read_frame(&mut stream).await.context("读取首帧失败")?;
+    async fn handle_conn(&self, mut stream: NetStream, peer: SocketAddr) -> Result<()> {
+        let Some(prefix) = sniff_http_or_read_prefix(&mut stream).await.context("读取首帧前缀失败")? else {
+            debug!(%peer, "收到 HTTP 探测，已返回伪装网页");
+            return Ok(());
+        };
+        let first = read_frame_after_len(&mut stream, prefix).await.context("读取首帧失败")?;
         if first.kind != FrameKind::Json {
             send_error(&mut stream, ErrCode::Internal, "首帧必须是 json").await;
             return Ok(());
@@ -340,7 +399,7 @@ impl Server {
 
     async fn handle_host_register(
         &self,
-        mut stream: TcpStream,
+        mut stream: NetStream,
         peer: SocketAddr,
         device_id: Option<String>,
         name: String,
@@ -442,20 +501,27 @@ impl Server {
         )
         .await?;
 
-        // 推送任务：把 Incoming 等消息写给这台被控端。
+        // 推送任务：把 Incoming 等消息写给这台被控端；被替换时显式 shutdown 并通知读循环退出。
         let (rd, mut wr) = stream.into_split();
+        let (closed_tx, mut closed_rx) = tokio::sync::oneshot::channel::<()>();
         let push = tokio::spawn(async move {
             while let Some(m) = rx.recv().await {
                 if write_frame(&mut wr, FrameKind::Json, &json_bytes(&m)).await.is_err() {
                     break;
                 }
             }
+            let _ = tokio::io::AsyncWriteExt::shutdown(&mut wr).await;
+            let _ = closed_tx.send(());
         });
 
         // 读循环：被控端只发 Ping / HostUpdate。
         let mut rd = rd;
         loop {
-            match read_frame(&mut rd).await {
+            let res = tokio::select! {
+                _ = &mut closed_rx => break,
+                r = read_frame(&mut rd) => r,
+            };
+            match res {
                 Ok(f) if f.kind == FrameKind::Json => match f.decode_json::<ToServer>() {
                     Ok(ToServer::Ping) => {
                         let mut devices = self.inner.devices.lock().unwrap();
@@ -495,7 +561,7 @@ impl Server {
 
     async fn handle_client_connect(
         &self,
-        mut stream: TcpStream,
+        mut stream: NetStream,
         peer: SocketAddr,
         device_id: String,
         client_name: String,
@@ -598,7 +664,7 @@ impl Server {
         Self::inventory_at(&devices, &book, now)
     }
 
-    async fn handle_list_devices(&self, mut stream: TcpStream) -> Result<()> {
+    async fn handle_list_devices(&self, mut stream: NetStream) -> Result<()> {
         if !self.inner.allow_list {
             send_error(
                 &mut stream,
@@ -620,7 +686,7 @@ impl Server {
         Ok(())
     }
 
-    async fn handle_query(&self, mut stream: TcpStream, device_id: &str) -> Result<()> {
+    async fn handle_query(&self, mut stream: NetStream, device_id: &str) -> Result<()> {
         if !is_valid_device_id(device_id) {
             send_error(&mut stream, ErrCode::BadDeviceId, "设备 ID 必须是 9 位数字且首位非 0").await;
             return Ok(());
@@ -646,12 +712,11 @@ impl Server {
 
     async fn handle_relay_open(
         &self,
-        stream: TcpStream,
+        stream: NetStream,
         session_id: &str,
         channel: Channel,
         role: Role,
     ) -> Result<()> {
-        stream.set_nodelay(true).ok();
         // 同上：票据原值一律不进日志，只留不可逆标签。
         let session_tag = redact::tag(session_id);
         /// 锁内只做簿记，锁外才做 IO。
@@ -660,7 +725,7 @@ impl Server {
             Missing,
             Duplicate,
             Waiting,
-            Paired(TcpStream, TcpStream),
+            Paired(NetStream, NetStream),
         }
 
         // 用 Option 持有这条流：簿记时可能把它存进 map（或被配对取走），
@@ -750,7 +815,7 @@ impl Server {
     }
 }
 
-async fn send_error(stream: &mut TcpStream, code: ErrCode, message: &str) {
+async fn send_error(stream: &mut NetStream, code: ErrCode, message: &str) {
     let msg = ToEndpoint::Error { code, message: message.to_string() };
     let _ = write_frame(stream, FrameKind::Json, &json_bytes(&msg)).await;
 }
@@ -780,7 +845,10 @@ fn now_ms() -> u64 {
 }
 
 /// 便捷函数：读到 RelayReady 为止（两端建立 relay 连接后调用）。
-pub async fn read_relay_ready(stream: &mut TcpStream) -> Result<Channel> {
+pub async fn read_relay_ready<S>(stream: &mut S) -> Result<Channel>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     let f = read_frame(stream).await?;
     let m: ToEndpoint = f.decode_json()?;
     match m {
@@ -790,7 +858,10 @@ pub async fn read_relay_ready(stream: &mut TcpStream) -> Result<Channel> {
 }
 
 /// 把任意 [`Frame`] 写进流里（两端工具函数共用）。
-pub async fn send_frame(stream: &mut TcpStream, frame: &Frame) -> Result<()> {
+pub async fn send_frame<S>(stream: &mut S, frame: &Frame) -> Result<()>
+where
+    S: tokio::io::AsyncWrite + Unpin,
+{
     write_frame(stream, frame.kind, &frame.payload).await?;
     Ok(())
 }

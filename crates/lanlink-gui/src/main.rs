@@ -50,7 +50,7 @@ fn builtin_relay_preset() -> Option<(&'static str, &'static str, &'static str)> 
     let name = option_env!("LANLINK_BUILTIN_RELAY_NAME")
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("内置公网中继");
+        .unwrap_or("主节点");
     Some((name, addr, key))
 }
 
@@ -69,7 +69,7 @@ fn builtin_relay_nodes() -> Vec<relay_probe::RelayNode> {
         let name2 = option_env!("LANLINK_BUILTIN_RELAY_2_NAME")
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or("备用公网中继");
+            .unwrap_or("备用节点");
         nodes.push(relay_probe::RelayNode {
             name: name2.to_string(),
             addr: addr2.to_string(),
@@ -232,9 +232,14 @@ impl App {
     fn new(relaunch: Arc<AtomicBool>, tray_quit: Arc<AtomicBool>) -> Self {
         let cfg_path = config_path();
         let cfg = load_cfg(&cfg_path);
-        let (relay, mut relay_key) =
+        let (mut relay, mut relay_key) =
             resolve_initial_relay(&cfg.relay, &cfg.relay_key, builtin_relay_preset());
         let relay_nodes = relay_probe::merge_relay_nodes(builtin_relay_nodes(), &cfg.relay_nodes);
+        // 若旧配置保存了同一台服务器的明文端口，自动升级到内置的 TLS 8443 安全通道。
+        let cur_host = relay_probe::relay_host_only(&relay);
+        if let Some(matched) = relay_nodes.iter().find(|n| !cur_host.is_empty() && relay_probe::relay_host_only(&n.addr) == cur_host) {
+            relay = matched.addr.clone();
+        }
         relay_key = relay_probe::resolve_key_for_addr(&relay, &relay_key, &relay_nodes);
         let probe_rx = if !relay_nodes.is_empty() {
             Some(relay_probe::spawn_probe(relay_nodes.clone()))
@@ -1306,12 +1311,20 @@ impl eframe::App for App {
 
                 ui.group(|ui| {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label("中继地址");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.relay)
-                                .desired_width(240.0)
-                                .hint_text("例 relay.example.com:21116（可省端口）"),
-                        );
+                        let active_builtin_name = builtin_relay_nodes()
+                            .into_iter()
+                            .find(|n| relay_probe::relay_host_only(&n.addr) == relay_probe::relay_host_only(&self.relay))
+                            .map(|n| n.name);
+                        if let Some(name) = active_builtin_name {
+                            ui.label(format!("中继线路：🔒 已加密（{name}）"));
+                        } else {
+                            ui.label("中继地址");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.relay)
+                                    .desired_width(240.0)
+                                    .hint_text("例 relay.example.com:8443（留空=仅直连）"),
+                            );
+                        }
                         // 刷新在后台线程里跑：这里只负责「按下」和「显示在跑」。
                         let busy = self.refresh.is_some();
                         let label = if busy { "刷新中…" } else { "🔄 刷新设备" };
@@ -1359,7 +1372,7 @@ impl eframe::App for App {
                             {
                                 self.probe_rx = Some(relay_probe::spawn_probe(self.relay_nodes.clone()));
                             }
-                            if ui.button(if self.show_add_node { "收起添加" } else { "+ 添加VPS" }).clicked() {
+                            if ui.button(if self.show_add_node { "收起添加" } else { "+ 添加中继" }).clicked() {
                                 self.show_add_node = !self.show_add_node;
                             }
                             if ui.button("清空（仅内网直连）").clicked() {
@@ -1373,9 +1386,9 @@ impl eframe::App for App {
                         if self.show_add_node {
                             ui.horizontal_wrapped(|ui| {
                                 ui.label("名称");
-                                ui.add(egui::TextEdit::singleline(&mut self.new_node_name).desired_width(90.0).hint_text("如 备用VPS"));
+                                ui.add(egui::TextEdit::singleline(&mut self.new_node_name).desired_width(90.0).hint_text("如 区域节点"));
                                 ui.label("地址");
-                                ui.add(egui::TextEdit::singleline(&mut self.new_node_addr).desired_width(150.0).hint_text("IP 或 IP:21116"));
+                                ui.add(egui::TextEdit::singleline(&mut self.new_node_addr).desired_width(150.0).hint_text("域名或地址:端口"));
                                 ui.label("密钥");
                                 ui.add(egui::TextEdit::singleline(&mut self.new_node_key).password(true).desired_width(110.0));
                                 if ui.button("保存并测速").clicked() {
@@ -1397,7 +1410,7 @@ impl eframe::App for App {
                                 }
                             });
                         }
-                    } else if ui.button("+ 添加VPS节点").clicked() {
+                    } else if ui.button("+ 添加中继节点").clicked() {
                         self.show_add_node = true;
                     }
                     // 直连：填了就绕开中继。放这一行而不是新开一页，是因为它只是"换地址写法"，
@@ -1721,7 +1734,7 @@ fn main() {
         ..Default::default()
     };
     if let Err(e) = eframe::run_native(
-        "lanlink 远程控制 v0.8.2",
+        "lanlink 远程控制 v0.9.0",
         opts,
         Box::new(move |cc| {
             if let Ok(mut guard) = ui_ctx.lock() {

@@ -68,9 +68,8 @@ use hmac::{Hmac, Mac};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::net::TcpStream;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf, ReadHalf, WriteHalf};
+use crate::tls::NetStream;
 use x25519_dalek::{PublicKey, StaticSecret};
 
 use crate::frame::{read_frame, write_frame, FrameError, FrameKind, MAX_FRAME};
@@ -798,10 +797,10 @@ impl<R: AsyncRead + Unpin> AsyncRead for SecReader<R> {
     }
 }
 
-/// 加密连接的读半端（`TcpStream::into_split()` 的读半 + 解密）。
-pub type SecReadHalf = SecReader<OwnedReadHalf>;
-/// 加密连接的写半端（`TcpStream::into_split()` 的写半 + 加密）。
-pub type SecWriteHalf = SecWriter<OwnedWriteHalf>;
+/// 加密连接的读半端（`NetStream::into_split()` 的读半 + 解密）。
+pub type SecReadHalf = SecReader<ReadHalf<NetStream>>;
+/// 加密连接的写半端（`NetStream::into_split()` 的写半 + 加密）。
+pub type SecWriteHalf = SecWriter<WriteHalf<NetStream>>;
 
 /// 已经握过手（且计数器已经前进过）的控制通道。
 ///
@@ -820,8 +819,8 @@ impl std::fmt::Debug for SecControl {
 }
 
 impl SecControl {
-    pub fn new(stream: TcpStream, keys: &ChannelKeys, role: Role) -> Self {
-        let (rd, wr) = stream.into_split();
+    pub fn new(stream: impl Into<NetStream>, keys: &ChannelKeys, role: Role) -> Self {
+        let (rd, wr) = stream.into().into_split();
         Self {
             rd: SecReader::new(rd, keys, role, Channel::Control),
             wr: SecWriter::new(wr, keys, role, Channel::Control),
@@ -839,7 +838,7 @@ impl SecControl {
 /// `into_split()` 的签名刻意跟 `TcpStream::into_split()` 一样，
 /// 业务代码那边的改法就是「类型换了，调用一个字没变」。
 pub struct SecConn {
-    stream: TcpStream,
+    stream: NetStream,
     keys: ChannelKeys,
     role: Role,
     ch: Channel,
@@ -852,19 +851,19 @@ impl std::fmt::Debug for SecConn {
 }
 
 impl SecConn {
-    pub fn new(stream: TcpStream, keys: &ChannelKeys, role: Role, ch: Channel) -> Self {
-        Self { stream, keys: keys.clone(), role, ch }
+    pub fn new(stream: impl Into<NetStream>, keys: &ChannelKeys, role: Role, ch: Channel) -> Self {
+        Self { stream: stream.into(), keys: keys.clone(), role, ch }
     }
 
     /// 只要写半端（视频通道在被控端是单向的：只推流，不读）。
     ///
     /// 丢掉读半端不会关掉连接 —— 写半端还持有底层 socket。
-    pub fn into_write_half(self) -> SecWriter<OwnedWriteHalf> {
+    pub fn into_write_half(self) -> SecWriter<WriteHalf<NetStream>> {
         self.into_split().1
     }
 
     /// 拆成加密的两半（读、写各自一个方向密钥，互不干扰）。
-    pub fn into_split(self) -> (SecReader<OwnedReadHalf>, SecWriter<OwnedWriteHalf>) {
+    pub fn into_split(self) -> (SecReader<ReadHalf<NetStream>>, SecWriter<WriteHalf<NetStream>>) {
         let (rd, wr) = self.stream.into_split();
         (
             SecReader::new(rd, &self.keys, self.role, self.ch),

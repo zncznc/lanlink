@@ -16,6 +16,9 @@ use lanlink_server::{DeviceBook, Server};
 
 struct Args {
     bind: String,
+    tls_bind: Option<String>,
+    tls_cert: Option<PathBuf>,
+    tls_key: Option<PathBuf>,
     state: PathBuf,
     list: bool,
     forget: Option<String>,
@@ -27,6 +30,9 @@ struct Args {
 
 fn parse_args() -> Result<Args> {
     let mut bind = format!("0.0.0.0:{DEFAULT_PORT}");
+    let mut tls_bind = None;
+    let mut tls_cert = None;
+    let mut tls_key = None;
     let mut state = PathBuf::from("lanlink-devices.json");
     let mut list = false;
     let mut forget = None;
@@ -40,6 +46,9 @@ fn parse_args() -> Result<Args> {
     while let Some(a) = it.next() {
         match a.as_str() {
             "--bind" => bind = it.next().unwrap_or_default(),
+            "--tls-bind" => tls_bind = Some(it.next().unwrap_or_default()),
+            "--tls-cert" => tls_cert = Some(PathBuf::from(it.next().unwrap_or_default())),
+            "--tls-key" => tls_key = Some(PathBuf::from(it.next().unwrap_or_default())),
             "--state" => state = PathBuf::from(it.next().unwrap_or_default()),
             "--list" => list = true,
             "--forget" => forget = it.next(),
@@ -54,10 +63,10 @@ fn parse_args() -> Result<Args> {
             other => bail!("未知参数 {other}（用 --help 查看用法）"),
         }
     }
-    if bind.is_empty() {
+    if bind.is_empty() && tls_bind.is_none() {
         bail!("--bind 需要一个地址，例如 --bind 0.0.0.0:{DEFAULT_PORT}");
     }
-    Ok(Args { bind, state, list, forget, no_list, relay_key })
+    Ok(Args { bind, tls_bind, tls_cert, tls_key, state, list, forget, no_list, relay_key })
 }
 
 const HELP: &str = "\
@@ -116,6 +125,19 @@ async fn main() -> Result<()> {
         tracing::warn!("未设置 --relay-key：若此中继暴露在公网，任何人都可注册或枚举设备，建议加 --relay-key 与 --no-list");
     }
     let server = Server::new_with_options(Some(args.state), !args.no_list, args.relay_key.as_deref())?;
-    let listener = server.bind(&args.bind).await?;
-    server.serve(listener).await
+    let tcp_l = if args.bind.trim().is_empty() || args.bind.trim() == "none" {
+        None
+    } else {
+        Some(server.bind(&args.bind).await?)
+    };
+    let tls_l = if let Some(ref addr) = args.tls_bind {
+        let cert = args.tls_cert.as_deref().ok_or_else(|| anyhow::anyhow!("启用 --tls-bind 时必须指定 --tls-cert"))?;
+        let key = args.tls_key.as_deref().ok_or_else(|| anyhow::anyhow!("启用 --tls-bind 时必须指定 --tls-key"))?;
+        let acc = lanlink_protocol::tls::load_tls_acceptor(cert, key)?;
+        let l = server.bind(addr).await?;
+        Some((l, acc))
+    } else {
+        None
+    };
+    server.serve_dual(tcp_l, tls_l).await
 }
