@@ -457,7 +457,7 @@ pub async fn open(
         Some(l) => VideoWatcher::start_into(c.video, plan.ffmpeg.clone(), l.frames_tx()).await,
         None => VideoWatcher::start(c.video, plan.ffmpeg.clone()).await,
     };
-    let watcher = started.map_err(|e| match e {
+    let mut watcher = started.map_err(|e| match e {
         // 被控端说「我不推流了」/压根没报画面参数：那是它的表态，重连没用。
         WatchError::HostRefused(_) | WatchError::NoVideoCfg => {
             OpenError::Refused(format!("开视频通道失败：{e}"))
@@ -489,6 +489,96 @@ pub async fn open(
             plan.mic_watch.clone(),
         ),
     };
+    if let (Some(p2p_keys), Some(stun_addr)) = (c.p2p_keys, c.stun_addr) {
+        let ctl_tx = link.input();
+        let mut offer_rx = link.subscribe_p2p_offer();
+        let au_sink_rx = watcher.subscribe_au_sink();
+        let w_stats = watcher.stats();
+        let p2p_task = tokio::spawn(async move {
+            let Ok(sock) = tokio::net::UdpSocket::bind("0.0.0.0:0").await else {
+                return;
+            };
+            let Ok(pub_addr) = lanlink_protocol::p2p::query_public_addr(
+                &sock,
+                stun_addr,
+                Duration::from_secs(2),
+            )
+            .await
+            else {
+                tracing::debug!(%stun_addr, "控制端 STUN 查询未响应，继续走中继");
+                return;
+            };
+            let _ = ctl_tx.send(C2H::P2pOffer {
+                addr: pub_addr.to_string(),
+            });
+            let peer_addr = loop {
+                if let Some(sa) = *offer_rx.borrow() {
+                    break sa;
+                }
+                if tokio::time::timeout(Duration::from_secs(6), offer_rx.changed())
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            };
+            match lanlink_protocol::p2p::punch_udp(&sock, peer_addr, Duration::from_secs(5)).await {
+                Ok(punched) => {
+                    info!(%punched, "控制端 P2P UDP 打洞成功，接收直连视频流");
+                    let transport = Arc::new(lanlink_protocol::p2p::P2pUdpTransport::new(
+                        sock,
+                        punched,
+                        &p2p_keys,
+                        lanlink_protocol::rv::Role::Client,
+                    ));
+                    let ping_t = transport.clone();
+                    let ping_task = tokio::spawn(async move {
+                        let mut tick = tokio::time::interval(Duration::from_secs(2));
+                        loop {
+                            tick.tick().await;
+                            if ping_t.send_ping().await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                    while let Ok(ev) = transport.recv_event().await {
+                        if let lanlink_protocol::p2p::P2pEvent::Video(au) = ev {
+                            w_stats
+                                .frames
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            w_stats
+                                .aus
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            w_stats.bytes.fetch_add(
+                                au.data.len() as u64,
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
+                            if lanlink_media::annexb::is_keyframe_au(&au.data) {
+                                w_stats
+                                    .keyframes
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            w_stats
+                                .last_ts_us
+                                .store(au.ts_us, std::sync::atomic::Ordering::Relaxed);
+                            if let Some(tx) = au_sink_rx.borrow().as_ref() {
+                                if tx.try_send((au.ts_us, au.data)).is_err() {
+                                    w_stats
+                                        .dropped
+                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                }
+                            }
+                        }
+                    }
+                    ping_task.abort();
+                }
+                Err(e) => {
+                    tracing::debug!(error = %e, %peer_addr, "控制端 P2P UDP 打洞未成功，保持中继");
+                }
+            }
+        });
+        watcher.add_task(p2p_task);
+    }
     let input = if c.host.has_desktop && !plan.no_input {
         Some(link.input())
     } else {
@@ -880,6 +970,7 @@ mod tests {
             bulk_window: false,
             bulk_window_frames: 0,
             has_desktop: true,
+            p2p_udp: false,
         };
         let stats = Arc::new(WatchStats::default());
         let status = Arc::new(HostStatus::default());

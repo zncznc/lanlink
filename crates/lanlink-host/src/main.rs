@@ -141,12 +141,10 @@ fn parse_args() -> Result<Args> {
             "--name" => a.name = Some(it.next().unwrap_or_default()),
             "--encoder" => {
                 let v = it.next().unwrap_or_default();
-                a.encoder = Some(match v.as_str() {
-                    "x264" | "cpu" | "libx264" => Encoder::X264,
-                    "nvenc" | "h264_nvenc" => Encoder::Nvenc,
-                    "vaapi" | "h264_vaapi" => Encoder::Vaapi,
-                    other => bail!("未知编码器 {other}（可用 x264 / nvenc / vaapi）"),
-                });
+                a.encoder = Some(
+                    Encoder::parse(&v)
+                        .ok_or_else(|| anyhow::anyhow!("未知编码器 {v}（可用 x264 / nvenc / vaapi / qsv）"))?,
+                );
             }
             "--show" => a.show = true,
             "--diagnose" => a.diagnose = true,

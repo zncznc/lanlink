@@ -51,6 +51,9 @@ pub struct ClientHello {
     /// `lanlink_bulk::negotiate_window`（两端各算一次，取较小值，结果必然相同）。
     #[serde(default)]
     pub bulk_window_frames: u16,
+    /// 是否支持经中继信令协商后建立 P2P UDP 视频直连通道。
+    #[serde(default)]
+    pub p2p_udp: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -78,6 +81,9 @@ pub struct HostHelloOk {
     /// **这是故意的**：认不出第二因素的客户端不该被当成"通过了"。
     #[serde(default)]
     pub pam_required: bool,
+    /// 是否支持经中继信令协商后建立 P2P UDP 视频直连通道。
+    #[serde(default)]
+    pub p2p_udp: bool,
 }
 
 // ───────────────────────────── 控制端 → 被控端 ─────────────────────────────
@@ -190,6 +196,9 @@ pub enum C2H {
     // 裁决证据见 docs/milestones/死消息裁决-2026-11-16.txt。
     /// 会话保持 / RTT 探测。`seq` 原样带回。
     Ping { seq: u32, sent_ms: u64 },
+
+    /// 经 STUN 探测得到的本端公网 UDP 端点，邀请被控端双向打洞直连。
+    P2pOffer { addr: String },
 
     /// 控制端主动道别。
     Bye { reason: String },
@@ -506,6 +515,9 @@ pub enum H2C {
 
     /// 被控端主动道别（比如用户点了「断开」）。
     Bye { reason: String },
+
+    /// 经 STUN 探测得到的被控端公网 UDP 端点，邀请控制端双向打洞直连。
+    P2pOffer { addr: String },
 }
 
 fn is_zero(v: &u64) -> bool {
@@ -790,6 +802,7 @@ let f = H2C::AuthFail { reason: AuthFailReason::BadPassword, retry_after_ms: 100
             caps: vec![Cap::Clipboard, Cap::Files, Cap::Terminal],
             bulk_window: true,
             bulk_window_frames: 64,
+            p2p_udp: true,
         }));
         rt_c2h(C2H::Auth { proofs: vec!["ab12".into(), "cd34".into()] });
         rt_c2h(C2H::MouseMoveAbs { x: 1.0, y: 0.0 });
@@ -824,6 +837,7 @@ let f = H2C::AuthFail { reason: AuthFailReason::BadPassword, retry_after_ms: 100
             bulk_window_frames: 0,
             has_desktop: true,
             pam_required: false,
+            p2p_udp: true,
         }));
         rt_h2c(H2C::AuthOk { idx: 1, proof: "cd34".into() });
         rt_h2c(H2C::AuthFail { reason: AuthFailReason::Busy, retry_after_ms: 60000 });

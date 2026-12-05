@@ -56,6 +56,7 @@ impl Shape for H2C {
             Self::MicState { .. } => "MicState",
             Self::PowerState { .. } => "PowerState",
             Self::Bye { .. } => "Bye",
+            Self::P2pOffer { .. } => "P2pOffer",
         }
     }
 }

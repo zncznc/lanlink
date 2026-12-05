@@ -61,6 +61,9 @@ pub struct Connected {
     ///
     /// 口径在 `lanlink_bulk::negotiate_window`（两端取 min），**不要**在调用点自己再算一遍。
     pub bulk_window: Option<usize>,
+    /// 若双方协商支持 P2P UDP 视频直连且走中继接入，则附带 P2P 通道密钥与 STUN 地址。
+    pub p2p_keys: Option<lanlink_protocol::crypto::ChannelKeys>,
+    pub stun_addr: Option<std::net::SocketAddr>,
 }
 
 impl Connected {
@@ -169,6 +172,7 @@ pub async fn connect(
                 bulk_window: true,
                 // 帧数协商（M8 第二轮）：两端取 min，局域网不写就是 16。
                 bulk_window_frames: my_frames,
+                p2p_udp: true,
             }),
         )
         .await?;
@@ -286,6 +290,14 @@ pub async fn connect(
         (true, my_frames),
         (host.bulk_window, host.bulk_window_frames),
     );
+    let (p2p_keys, stun_addr) = if direct.is_none() && host.p2p_udp {
+        (
+            Some(keys.p2p_udp()),
+            lanlink_protocol::p2p::resolve_stun_addr(server, 8443),
+        )
+    } else {
+        (None, None)
+    };
     Ok(Connected {
         host,
         control: ctl,
@@ -294,6 +306,8 @@ pub async fn connect(
         audio: SecConn::new(audio, &keys.channel(Channel::Audio), Role::Client, Channel::Audio),
         session,
         bulk_window,
+        p2p_keys,
+        stun_addr,
     })
 }
 

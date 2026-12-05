@@ -717,6 +717,8 @@ pub async fn run_with_sink(
     // 两条链路必须同步换：画面按新尺寸出，坐标却还按旧尺寸换算的话，
     // 用户点哪儿都不对（而且这种偏差很难在真机上定位）。
     let (size_tx, size_rx) = watch::channel(params.screen);
+    let (p2p_tx, p2p_rx) =
+        watch::channel::<Option<Arc<lanlink_protocol::p2p::P2pUdpTransport>>>(None);
     let probe = params
         .screen_probe
         .take()
@@ -731,6 +733,7 @@ pub async fn run_with_sink(
         probe,
         size_tx,
         video,
+        p2p_rx,
     ));
 
     // 键鼠注入：Mapper 是纯状态机，sink 才是真后端。
@@ -875,6 +878,64 @@ pub async fn run_with_sink(
         }
     }
 
+    let (p2p_offer_tx, mut p2p_offer_rx) = mpsc::channel::<std::net::SocketAddr>(2);
+    let p2p_keys = keys.p2p_udp();
+    let p2p_stun = if client.p2p_udp && !cfg.server.is_empty() {
+        lanlink_protocol::p2p::resolve_stun_addr(&cfg.server, 8443)
+    } else {
+        None
+    };
+    let p2p_out_tx = out_tx.clone();
+    let p2p_task = tokio::spawn(async move {
+        let Some(stun_addr) = p2p_stun else {
+            return;
+        };
+        let Ok(sock) = tokio::net::UdpSocket::bind("0.0.0.0:0").await else {
+            return;
+        };
+        let Ok(pub_addr) =
+            lanlink_protocol::p2p::query_public_addr(&sock, stun_addr, Duration::from_secs(2)).await
+        else {
+            debug!(%stun_addr, "被控端 STUN 查询未响应，继续走中继");
+            return;
+        };
+        let _ = p2p_out_tx.send(Out::Json(H2C::P2pOffer {
+            addr: pub_addr.to_string(),
+        }));
+        let Some(peer_addr) =
+            tokio::time::timeout(Duration::from_secs(6), p2p_offer_rx.recv())
+                .await
+                .ok()
+                .flatten()
+        else {
+            return;
+        };
+        match lanlink_protocol::p2p::punch_udp(&sock, peer_addr, Duration::from_secs(5)).await {
+            Ok(punched) => {
+                info!(%punched, "被控端 P2P UDP 打洞成功，视频切换为点对点直发");
+                let transport = Arc::new(lanlink_protocol::p2p::P2pUdpTransport::new(
+                    sock,
+                    punched,
+                    &p2p_keys,
+                    Role::Host,
+                ));
+                let _ = p2p_tx.send(Some(transport.clone()));
+                loop {
+                    match transport.recv_event().await {
+                        Ok(lanlink_protocol::p2p::P2pEvent::Ping) => {
+                            let _ = transport.send_pong().await;
+                        }
+                        Ok(_) => {}
+                        Err(_) => break,
+                    }
+                }
+            }
+            Err(e) => {
+                debug!(error = %e, %peer_addr, "被控端 P2P UDP 打洞未成功，保持中继");
+            }
+        }
+    });
+
     // 音频控制：只在控制端发 AudioStart 时才拉起 ffmpeg。
     let mut audio_ctl = AudioCtl::new(audio_wr, params.ffmpeg.clone(), audio_cfg, out_tx.clone());
     // 麦克风转接（上行）：只在控制端发 MicStart 时才起「解码 + 本机播放」管道。
@@ -897,6 +958,7 @@ pub async fn run_with_sink(
         &mut audio_ctl,
         &mut mic_ctl,
         &params.state,
+        &p2p_offer_tx,
     )
     .await;
 
@@ -922,6 +984,7 @@ pub async fn run_with_sink(
         "剪贴板同步统计"
     );
 
+    p2p_task.abort();
     video_task.abort();
     fs_task.abort();
     pm_task.abort();
@@ -1098,6 +1161,7 @@ where
             // 提前告知：这台机器还要第二因素。控制端据此决定**要不要读那一帧**，
             // 不抢先读，免得把后面正常的推送当 PAM 消息吃掉。
             pam_required: cfg.pam.enabled && !cfg.auth_os,
+            p2p_udp: true,
         }),
     )
     .await?;
@@ -1677,6 +1741,7 @@ async fn control_loop(
     audio: &mut AudioCtl,
     mic: &mut MicCtl,
     state: &Arc<HostState>,
+    p2p_offer_tx: &mpsc::Sender<std::net::SocketAddr>,
 ) -> Result<Closed, String> {
     let mut tick = tokio::time::interval(POLL_INTERVAL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1852,6 +1917,11 @@ async fn control_loop(
                                             warn!(error = %e, "写本地剪贴板失败（对面内容不丢，只是这台机器粘不了）");
                                         }
                                     }
+                                }
+                            }
+                            C2H::P2pOffer { addr } => {
+                                if let Ok(sa) = addr.parse::<std::net::SocketAddr>() {
+                                    let _ = p2p_offer_tx.try_send(sa);
                                 }
                             }
                             // C2H::ClipOffer 已于 2026-11-16 从协议删除（拉取消息从未定义）；
@@ -2156,6 +2226,7 @@ async fn video_loop(
     probe: Option<ScreenProbe>,
     size_tx: watch::Sender<Region>,
     video: SecConn,
+    p2p_rx: watch::Receiver<Option<Arc<lanlink_protocol::p2p::P2pUdpTransport>>>,
 ) {
     // 视频通道在被控端是单向的（只写）：拿写半端就够，读半端直接丢掉。
     // 丢掉读半端不会关掉 socket —— 写半端还持有底层句柄。
@@ -2212,11 +2283,19 @@ async fn video_loop(
             tokio::select! {
                 au = src.next_au() => match au {
                     Ok(Some(au)) => {
-                        let packed = video::pack_au(au.ts_us, &au.data);
-                        if write_frame(&mut video, FrameKind::VideoAu, &packed).await.is_err() {
-                            debug!("视频通道写入失败，退出");
-                            let _ = src.stop().await;
-                            return;
+                        let p2p = p2p_rx.borrow().clone();
+                        let sent_via_p2p = if let Some(ref t) = p2p {
+                            t.send_video_au(au.ts_us, au.keyframe, &au.data).await.is_ok()
+                        } else {
+                            false
+                        };
+                        if !sent_via_p2p {
+                            let packed = video::pack_au(au.ts_us, &au.data);
+                            if write_frame(&mut video, FrameKind::VideoAu, &packed).await.is_err() {
+                                debug!("视频通道写入失败，退出");
+                                let _ = src.stop().await;
+                                return;
+                            }
                         }
                         if fps.tick() {
                             debug!(fps = fps.fps(), "实测帧率（1 秒窗口）");

@@ -166,6 +166,9 @@ struct App {
     last_hot_check: std::time::Instant,
     /// 上报了多少条键鼠消息（收工时的证据数字）。
     input_sent: u64,
+    /// 最近邻缩放 X 坐标源字节偏移查表缓存（键为 `(dw, fw)`）。
+    x_lut: Vec<usize>,
+    x_lut_key: (u32, u32),
 }
 
 impl App {
@@ -203,6 +206,8 @@ impl App {
             hot_ctrl_path: std::env::var_os("LANLINK_LIVE_CTRL_FILE").map(PathBuf::from),
             last_hot_check: std::time::Instant::now(),
             input_sent: 0,
+            x_lut: Vec::new(),
+            x_lut_key: (0, 0),
         }
     }
 
@@ -321,15 +326,14 @@ impl App {
     ///
     /// 最近邻而不是双线性：远程桌面上要看清的是**文字**，糊了的字比重采样的锯齿更难受。
     fn blit(&mut self, frame: &Frame, ww: u32, wh: u32) {
+        const BG: u32 = 0x0010_1010;
         let need = (ww as usize) * (wh as usize);
         if self.buf.len() != need {
-            self.buf = vec![0u32; need];
+            self.buf = vec![BG; need];
         }
 
-        // 清成近黑（不是纯黑：纯黑在有些面板上分不清「没画面」和「画面就是黑的」）
-        self.buf.iter_mut().for_each(|p| *p = 0x0010_1010);
-
         if frame.width == 0 || frame.height == 0 {
+            self.buf.fill(BG);
             return;
         }
         let expect = (frame.width as usize) * (frame.height as usize) * 4;
@@ -338,6 +342,7 @@ impl App {
                 got = frame.pixels.len(),
                 expect, "帧数据长度与宽高不符，跳过这一帧"
             );
+            self.buf.fill(BG);
             return;
         }
 
@@ -346,23 +351,71 @@ impl App {
         let r = fit_rect(frame.width, frame.height, ww, wh);
         let (dw, dh, ox, oy) = (r.w, r.h, r.ox, r.oy);
         if dw == 0 || dh == 0 {
+            self.buf.fill(BG);
             return;
         }
+        let ww_usize = ww as usize;
+        let wh_usize = wh as usize;
+        let ox_usize = ox as usize;
+        let oy_usize = oy as usize;
+        let dw_usize = dw as usize;
+        let dh_usize = dh as usize;
+
+        // 仅清零上下左右留白边框，避免每帧对中间数百万有效像素重复写两遍。
+        if oy_usize > 0 {
+            self.buf[..oy_usize * ww_usize].fill(BG);
+        }
+        if oy_usize + dh_usize < wh_usize {
+            self.buf[(oy_usize + dh_usize) * ww_usize..].fill(BG);
+        }
+        if ox_usize > 0 || ox_usize + dw_usize < ww_usize {
+            for y in oy_usize..oy_usize + dh_usize {
+                let row = y * ww_usize;
+                if ox_usize > 0 {
+                    self.buf[row..row + ox_usize].fill(BG);
+                }
+                if ox_usize + dw_usize < ww_usize {
+                    self.buf[row + ox_usize + dw_usize..row + ww_usize].fill(BG);
+                }
+            }
+        }
+
         let (fw, fh) = (frame.width as usize, frame.height as usize);
-        let (dw_u64, dh_u64) = (dw as u64, dh as u64);
-        let (fw_u64, fh_u64) = (fw as u64, fh as u64);
-        for y in 0..dh {
-            let sy = ((y as u64 * fh_u64) / dh_u64).min(fh_u64 - 1) as usize;
-            let srow = sy * fw * 4;
-            let drow = ((oy + y) as usize) * (ww as usize);
-            for x in 0..dw {
-                let sx = ((x as u64 * fw_u64) / dw_u64).min(fw_u64 - 1) as usize;
-                let o = srow + sx * 4;
-                // FFmpeg 解出来是 BGRA（小端序），softbuffer 要 0RGB
-                let b = frame.pixels[o] as u32;
-                let g = frame.pixels[o + 1] as u32;
-                let r = frame.pixels[o + 2] as u32;
-                self.buf[drow + (ox + x) as usize] = (r << 16) | (g << 8) | b;
+        if dw_usize == fw && dh_usize == fh {
+            // 1:1 尺寸快速路径：无缩放除法，小端 BGRA 直接转 0RGB
+            let row_bytes = fw * 4;
+            for y in 0..dh_usize {
+                let srow = y * row_bytes;
+                let drow = (oy_usize + y) * ww_usize + ox_usize;
+                let src = &frame.pixels[srow..srow + row_bytes];
+                let dst = &mut self.buf[drow..drow + dw_usize];
+                for (px, out) in src.chunks_exact(4).zip(dst.iter_mut()) {
+                    *out = u32::from_le_bytes([px[0], px[1], px[2], 0]);
+                }
+            }
+        } else {
+            if self.x_lut_key != (dw, frame.width) {
+                self.x_lut.clear();
+                self.x_lut.reserve(dw_usize);
+                let dw_u64 = dw as u64;
+                let fw_u64 = fw as u64;
+                for x in 0..dw {
+                    let sx = ((x as u64 * fw_u64) / dw_u64).min(fw_u64 - 1) as usize;
+                    self.x_lut.push(sx * 4);
+                }
+                self.x_lut_key = (dw, frame.width);
+            }
+            let dh_u64 = dh as u64;
+            let fh_u64 = fh as u64;
+            for y in 0..dh {
+                let sy = ((y as u64 * fh_u64) / dh_u64).min(fh_u64 - 1) as usize;
+                let srow = sy * fw * 4;
+                let drow = (oy_usize + y as usize) * ww_usize + ox_usize;
+                let src = &frame.pixels[srow..srow + fw * 4];
+                let dst = &mut self.buf[drow..drow + dw_usize];
+                for (&sx_off, out) in self.x_lut.iter().zip(dst.iter_mut()) {
+                    *out = u32::from_le_bytes([src[sx_off], src[sx_off + 1], src[sx_off + 2], 0]);
+                }
             }
         }
         if self.hud_enabled {
@@ -857,6 +910,47 @@ mod tests {
         // 左右是黑边，中间 x=50 的第 95 行（对应 190/200）必须是蓝色
         assert_eq!(app.buf[95 * 100 + 0], 0x0010_1010, "左侧应为黑边");
         assert_eq!(app.buf[95 * 100 + 50], 0x0000_00FF, "底部蓝线应完整缩进窗口且位置对齐");
+    }
+
+    #[test]
+    fn blit_fast_paths_match_reference_nearest_neighbor() {
+        fn ref_blit(f: &Frame, ww: u32, wh: u32) -> Vec<u32> {
+            let mut out = vec![0x0010_1010; (ww * wh) as usize];
+            let r = fit_rect(f.width, f.height, ww, wh);
+            let (fw, fh) = (f.width as usize, f.height as usize);
+            for y in 0..r.h {
+                let sy = ((y as u64 * fh as u64) / r.h as u64).min(fh as u64 - 1) as usize;
+                for x in 0..r.w {
+                    let sx = ((x as u64 * fw as u64) / r.w as u64).min(fw as u64 - 1) as usize;
+                    let o = (sy * fw + sx) * 4;
+                    let b = f.pixels[o] as u32;
+                    let g = f.pixels[o + 1] as u32;
+                    let rd = f.pixels[o + 2] as u32;
+                    out[((r.oy + y) * ww + r.ox + x) as usize] = (rd << 16) | (g << 8) | b;
+                }
+            }
+            out
+        }
+
+        let mut app = app_with(None);
+        let mut f = frame(10, 6, (0, 0, 0));
+        for y in 0..6u32 {
+            for x in 0..10u32 {
+                let o = ((y * 10 + x) * 4) as usize;
+                f.pixels[o] = (x * 20) as u8;
+                f.pixels[o + 1] = (y * 35) as u8;
+                f.pixels[o + 2] = ((x + y) * 12) as u8;
+            }
+        }
+        // 1:1 快速路径
+        app.blit(&f, 10, 6);
+        assert_eq!(app.buf, ref_blit(&f, 10, 6));
+        // 缩小 + 留边
+        app.blit(&f, 5, 5);
+        assert_eq!(app.buf, ref_blit(&f, 5, 5));
+        // 放大 + 留边（同时覆盖 x_lut 重建）
+        app.blit(&f, 14, 10);
+        assert_eq!(app.buf, ref_blit(&f, 14, 10));
     }
 
     #[test]

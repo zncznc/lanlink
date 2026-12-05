@@ -41,6 +41,8 @@ pub enum Encoder {
     Nvenc,
     /// Intel / AMD 集显硬件编码（VAAPI）。
     Vaapi,
+    /// Intel Quick Sync Video 硬件编码（Windows / Linux）。
+    Qsv,
 }
 
 impl Encoder {
@@ -49,6 +51,7 @@ impl Encoder {
             Encoder::X264 => "libx264 (软件)",
             Encoder::Nvenc => "h264_nvenc (NVIDIA)",
             Encoder::Vaapi => "h264_vaapi (VAAPI)",
+            Encoder::Qsv => "h264_qsv (Intel QSV)",
         }
     }
 
@@ -57,6 +60,7 @@ impl Encoder {
             Encoder::X264 => "libx264",
             Encoder::Nvenc => "h264_nvenc",
             Encoder::Vaapi => "h264_vaapi",
+            Encoder::Qsv => "h264_qsv",
         }
     }
 
@@ -65,6 +69,7 @@ impl Encoder {
             "x264" | "cpu" | "libx264" | "auto" => Some(Encoder::X264),
             "nvenc" | "h264_nvenc" => Some(Encoder::Nvenc),
             "vaapi" | "h264_vaapi" => Some(Encoder::Vaapi),
+            "qsv" | "h264_qsv" => Some(Encoder::Qsv),
             _ => None,
         }
     }
@@ -228,6 +233,15 @@ pub fn encode_args_with_input(o: &CaptureOptions, input: &[String]) -> Vec<Strin
             push(&mut a, "-tune");
             push(&mut a, "ll");
         }
+        Encoder::Qsv => {
+            // veryfast + 关前瞻 + 异步深度 1，确保零帧缓冲延迟
+            push(&mut a, "-preset");
+            push(&mut a, "veryfast");
+            push(&mut a, "-look_ahead");
+            push(&mut a, "0");
+            push(&mut a, "-async_depth");
+            push(&mut a, "1");
+        }
         Encoder::Vaapi => {}
     }
 
@@ -244,7 +258,11 @@ pub fn encode_args_with_input(o: &CaptureOptions, input: &[String]) -> Vec<Strin
     if o.max_bitrate_kbps == 0 {
         // 恒定质量：让编码器按画面复杂度自己决定花多少码率。
         // 桌面静止时几乎不花码率，动起来才花 —— 比固定码率清楚得多。
-        push(&mut a, "-crf");
+        match o.encoder {
+            Encoder::Nvenc => push(&mut a, "-cq"),
+            Encoder::Qsv => push(&mut a, "-global_quality"),
+            Encoder::X264 | Encoder::Vaapi => push(&mut a, "-crf"),
+        }
         a.push(o.cq.to_string());
     } else {
         // 有上限：capped VBR。bufsize 取上限的一半，让码率能随内容起伏但不长时间越线。
@@ -581,12 +599,26 @@ mod tests {
     }
 
     #[test]
+    fn qsv_args_are_valid() {
+        let mut o = opts();
+        o.encoder = Encoder::Qsv;
+        let s = joined(&o);
+        assert!(s.contains("-c:v h264_qsv"), "{s}");
+        assert!(s.contains("-look_ahead 0"), "{s}");
+        assert!(s.contains("-async_depth 1"), "{s}");
+        assert!(s.contains("-global_quality"), "{s}");
+        assert!(s.contains("-aud 1"), "{s}");
+    }
+
+    #[test]
     fn encoder_parse_accepts_expected_spellings() {
         assert_eq!(Encoder::parse("x264"), Some(Encoder::X264));
         assert_eq!(Encoder::parse("cpu"), Some(Encoder::X264));
         assert_eq!(Encoder::parse("nvenc"), Some(Encoder::Nvenc));
         assert_eq!(Encoder::parse("vaapi"), Some(Encoder::Vaapi));
-        assert_eq!(Encoder::parse("qsv"), None);
+        assert_eq!(Encoder::parse("qsv"), Some(Encoder::Qsv));
+        assert_eq!(Encoder::parse("h264_qsv"), Some(Encoder::Qsv));
+        assert_eq!(Encoder::parse("unknown"), None);
     }
 
     #[test]

@@ -261,6 +261,7 @@ pub struct VideoWatcher {
     rx: watch::Receiver<Option<Frame>>,
     /// 「这条会话还活着吗」通道，见 [`VideoWatcher::wait_end`]。
     alive: watch::Receiver<u8>,
+    au_sink: watch::Receiver<Option<mpsc::Sender<(u64, Vec<u8>)>>>,
     stats: Arc<WatchStats>,
     started: Instant,
     /// 收帧/喂流/重建解码器的总管任务句柄。
@@ -372,6 +373,7 @@ impl VideoWatcher {
         // 它永远不会「全掉」，`next_frame()` 于是永远等下去。这里的发送端只活在
         // 总管任务里 —— 任务一返回（正常收尾、解码器起不来、被 abort），它就被丢掉。
         let (alive_tx, alive_rx) = watch::channel(0u8);
+        let (au_sink_tx, au_sink_rx) = watch::channel::<Option<mpsc::Sender<(u64, Vec<u8>)>>>(None);
 
         let sup = tokio::spawn(supervise(
             read_half,
@@ -384,12 +386,14 @@ impl VideoWatcher {
             latest_tx,
             started,
             alive_tx,
+            au_sink_tx,
         ));
 
         Ok(Self {
             info,
             rx: latest_rx,
             alive: alive_rx,
+            au_sink: au_sink_rx,
             stats,
             started,
             tasks: vec![sup],
@@ -403,6 +407,14 @@ impl VideoWatcher {
 
     pub fn stats(&self) -> Arc<WatchStats> {
         self.stats.clone()
+    }
+
+    pub fn subscribe_au_sink(&self) -> watch::Receiver<Option<mpsc::Sender<(u64, Vec<u8>)>>> {
+        self.au_sink.clone()
+    }
+
+    pub fn add_task(&mut self, task: tokio::task::JoinHandle<()>) {
+        self.tasks.push(task);
     }
 
     pub fn snapshot(&self) -> WatchStatsSnapshot {
@@ -554,6 +566,7 @@ async fn supervise(
     started: Instant,
     // 只为了「活到本任务返回」而存在，见 VideoWatcher::wait_end。
     _alive: watch::Sender<u8>,
+    au_sink_tx: watch::Sender<Option<mpsc::Sender<(u64, Vec<u8>)>>>,
 ) {
     let mut reuse = Some(first);
     // socket 的两个半端在换代之间交接：pump 任务结束后把所有权带回来。
@@ -587,6 +600,7 @@ async fn supervise(
 
         // 网络 → 有界队列
         let (q_tx, mut q_rx) = mpsc::channel::<(u64, Vec<u8>)>(8);
+        let _ = au_sink_tx.send(Some(q_tx.clone()));
 
         // 参数帧之前攒下的 AU 先喂进去
         for (ts, au) in pending.drain(..) {

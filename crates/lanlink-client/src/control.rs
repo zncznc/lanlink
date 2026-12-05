@@ -304,6 +304,7 @@ pub struct ControlLink {
     input: InputSender,
     stats: Arc<InputStats>,
     status: Arc<HostStatus>,
+    p2p_offer: tokio::sync::watch::Sender<Option<std::net::SocketAddr>>,
     handle: tokio::task::JoinHandle<()>,
 }
 
@@ -355,6 +356,8 @@ impl ControlLink {
     ) -> Self {
         let (tx, mut rx) = mpsc::unbounded_channel::<C2H>();
         let status = Arc::new(HostStatus::default());
+        let (p2p_offer_tx, _) = tokio::sync::watch::channel::<Option<std::net::SocketAddr>>(None);
+        let p2p_offer_wr = p2p_offer_tx.clone();
         let st = stats.clone();
         let status_rx = status.clone();
 
@@ -497,6 +500,11 @@ impl ControlLink {
                                         None => debug!(running, "被控端重复上报同一个麦克风状态"),
                                     }
                                 }
+                                Ok(H2C::P2pOffer { addr }) => {
+                                    if let Ok(sa) = addr.parse::<std::net::SocketAddr>() {
+                                        let _ = p2p_offer_wr.send(Some(sa));
+                                    }
+                                }
                                 Ok(other) => {
                                     // 兜底也要留一行痕迹：这里以前是空的 `{}`，于是
                                     // 「协议里有、两端没接」的消息会在这儿静默消失
@@ -569,8 +577,13 @@ impl ControlLink {
             input: InputSender { tx, stats: stats.clone(), status: status.clone() },
             stats,
             status,
+            p2p_offer: p2p_offer_tx,
             handle,
         }
+    }
+
+    pub fn subscribe_p2p_offer(&self) -> tokio::sync::watch::Receiver<Option<std::net::SocketAddr>> {
+        self.p2p_offer.subscribe()
     }
 
     /// 被控端运行状态（CPU / 内存 / 锁屏）。窗口标题与收工统计都用它。

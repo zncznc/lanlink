@@ -167,6 +167,18 @@ impl SessionKeys {
         }
     }
 
+    /// 派生 P2P UDP 视频直连通道的收发密钥（与 TCP 通道严格隔离）。
+    pub fn p2p_udp(&self) -> ChannelKeys {
+        let hk = Hkdf::<Sha256>::from_prk(&self.master).expect("master 已是 32 字节，长度合法");
+        let expand = |dir: u8| -> [u8; 32] {
+            let mut okm = [0u8; 32];
+            hk.expand(&[b'p', b'2', b'p', dir], &mut okm)
+                .expect("32 字节在 HKDF-SHA256 上限内");
+            okm
+        };
+        ChannelKeys { c2h: expand(0x01), h2c: expand(0x02) }
+    }
+
     fn derive_channel(&self, ch: Channel, dir: u8) -> [u8; 32] {
         let hk = Hkdf::<Sha256>::from_prk(&self.master).expect("master 已是 32 字节，长度合法");
         let mut info = Vec::with_capacity(16);

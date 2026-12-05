@@ -234,6 +234,7 @@ async fn two_endpoints_pair_all_channels_and_exchange_application_frames() -> Re
             caps: vec![],
             bulk_window: false,
             bulk_window_frames: 0,
+            p2p_udp: false,
         }))?,
     )
     .await?;
@@ -256,6 +257,7 @@ async fn two_endpoints_pair_all_channels_and_exchange_application_frames() -> Re
         bulk_window: false,
         bulk_window_frames: 0,
         has_desktop: true,
+        p2p_udp: false,
     });
     write_frame(&mut hc, FrameKind::Json, &serde_json::to_vec(&hello)?).await?;
 
