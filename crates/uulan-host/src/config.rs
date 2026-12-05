@@ -42,9 +42,13 @@ pub struct Candidate {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HostConfig {
-    /// 中继服务器地址（`ip:port`）。
+    /// 中继服务器地址（`ip:port` 或 `域名[:port]`）。
     #[serde(default = "default_server")]
     pub server: String,
+
+    /// 可选的中继访问密钥（当连接公网带 `--relay-key` 的中继服务器时填写）。
+    #[serde(default)]
+    pub relay_key: Option<String>,
 
     /// 本机显示名，会出现在控制端的设备列表里。
     #[serde(default = "default_name")]
@@ -230,6 +234,7 @@ impl Default for HostConfig {
     fn default() -> Self {
         Self {
             server: default_server(),
+            relay_key: None,
             name: default_name(),
             device_id: None,
             password: gen_password(),

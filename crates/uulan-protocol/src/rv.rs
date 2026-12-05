@@ -45,6 +45,41 @@ pub fn reg_token_hash(token: &str) -> String {
     hex::encode(h.finalize())
 }
 
+/// 中继访问密钥的哈希证明。服务端开启 `--relay-key` 时用它校验，不在线上裸传明文密钥。
+pub fn relay_key_hash(key: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"lanlink-relay-key-v1");
+    h.update(key.as_bytes());
+    hex::encode(h.finalize())
+}
+
+/// 规范化网络地址：若未显式带端口，自动补全 `default_port`。
+///
+/// 支持域名（`relay.example.com`）、IPv4（`1.2.3.4`）、带括号 IPv6（`[::1]`）以及已带端口的地址。
+pub fn normalize_addr(addr: &str, default_port: u16) -> String {
+    let s = addr.trim();
+    if s.is_empty() {
+        return String::new();
+    }
+    if s.starts_with('[') {
+        // [IPv6] 或 [IPv6]:port
+        if s.contains("]:") {
+            return s.to_string();
+        }
+        return format!("{s}:{default_port}");
+    }
+    // 裸 IPv6（多个冒号且无括号）
+    if s.matches(':').count() > 1 {
+        return format!("[{s}]:{default_port}");
+    }
+    // host:port（已有单个冒号且后面是端口）
+    if s.contains(':') {
+        return s.to_string();
+    }
+    format!("{s}:{default_port}")
+}
+
 /// 设备目录里的一条。
 ///
 /// 服务端把「在线注册表」和「台账里登记过的设备」并起来给出去：
@@ -114,6 +149,8 @@ pub enum ToServer {
         #[serde(skip_serializing_if = "Option::is_none")]
         name: Option<String>,
     },
+    /// 中继访问密钥鉴权帧（仅当服务端启用 `--relay-key` 时在控制连接首帧发送）。
+    RelayAuth { proof: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -350,5 +387,13 @@ mod tests {
             let back: ToEndpoint = serde_json::from_str(&s).unwrap();
             assert_eq!(s, serde_json::to_string(&back).unwrap());
         }
+        assert_eq!(reg_token_hash("abc").len(), 64);
+        assert_ne!(reg_token_hash("abc"), relay_key_hash("abc"));
+        assert_eq!(normalize_addr("relay.example.com", 21116), "relay.example.com:21116");
+        assert_eq!(normalize_addr("relay.example.com:31116", 21116), "relay.example.com:31116");
+        assert_eq!(normalize_addr("1.2.3.4", 21117), "1.2.3.4:21117");
+        assert_eq!(normalize_addr("[::1]", 21116), "[::1]:21116");
+        assert_eq!(normalize_addr("[::1]:29999", 21116), "[::1]:29999");
+        assert_eq!(normalize_addr("::1", 21116), "[::1]:21116");
     }
 }

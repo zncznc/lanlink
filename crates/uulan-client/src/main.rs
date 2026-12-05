@@ -122,9 +122,10 @@ lanlink-client —— lanlink 内网远控的控制端
 
 默认打开窗口显示被控端画面；加 --headless 退回命令行模式。
 
-  --server <addr>     中继地址（默认 127.0.0.1:21116）
+  --server <addr>     中继地址（默认 127.0.0.1:21116，支持公网域名与省略端口）
+  --relay-key <key>   公网中继访问密钥（推荐改用环境变量 LANLINK_RELAY_KEY）
   --device <id>       被控端设备 ID（9 位数字）
-  --direct <IP:端口>  不经中继，直接连被控端的监听端口（默认 21117）；此时可省 --device
+  --direct <IP:端口>  不经中继，直接连被控端的监听端口（默认 21117，可省端口）；此时可省 --device
   --os-user <名字>    第二因素：被控端要求的系统账户名
   --os-password-file <f> 第二因素：从文件首行读该账户的登录密码（不进命令行）
                       也可以设 UULAN_OS_USER / UULAN_OS_PASSWORD 两个环境变量
@@ -270,6 +271,12 @@ fn parse_args() -> Result<Args> {
             "--server" => {
                 a.server = it.next().unwrap_or_default();
                 a.server_explicit = true;
+            }
+            "--relay-key" => {
+                let k = it.next().unwrap_or_default();
+                if !k.trim().is_empty() {
+                    std::env::set_var("LANLINK_RELAY_KEY", k.trim());
+                }
             }
             "--device" => a.device = it.next().unwrap_or_default(),
             "--direct" => a.direct = Some(it.next().unwrap_or_default()),

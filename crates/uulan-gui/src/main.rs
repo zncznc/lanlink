@@ -46,6 +46,9 @@ const DEFAULT_RELAY: &str = "";
 struct GuiConfig {
     #[serde(default)]
     relay: String,
+    /// 可选的公网中继访问密钥（服务端启用 `--relay-key` 时填写）。
+    #[serde(default)]
+    relay_key: String,
     #[serde(default)]
     device: String,
     /// 非空 = 这台控制端**不经中继**，直接连被控端的监听端口。
@@ -69,6 +72,7 @@ struct DeviceRow {
 pub struct App {
     cfg_path: PathBuf,
     relay: String,
+    relay_key: String,
     device: String,
     /// 直连地址（`IP:端口`）。填了就绕过中继 —— 与命令行的 `--direct` 等价。
     direct: String,
@@ -126,6 +130,7 @@ impl App {
         Self {
             cfg_path,
             relay,
+            relay_key: cfg.relay_key,
             device: cfg.device,
             direct: cfg.direct,
             password: if cfg.remember_pw { cfg.password.clone() } else { String::new() },
@@ -184,6 +189,7 @@ impl App {
     fn save_cfg(&mut self) {
         let cfg = GuiConfig {
             relay: self.relay.trim().to_string(),
+            relay_key: self.relay_key.trim().to_string(),
             device: self.device.trim().to_string(),
             direct: self.direct.trim().to_string(),
             // 只有勾了才落盘；不勾就主动抹掉，不留历史副本。
@@ -324,10 +330,14 @@ impl App {
             return;
         };
         let relay = self.relay.trim().to_string();
+        let relay_key = self.relay_key.trim().to_string();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut cmd = Command::new(&client);
             cmd.args(["--server", &relay, "--devices"]);
+            if !relay_key.is_empty() {
+                cmd.env("LANLINK_RELAY_KEY", &relay_key);
+            }
             // 设备清单是纯后台查询：不要控制台壳（与桌面会话同一套标志）。
             apply_creation_flags(&mut cmd, &Mode::Desktop);
             let done = match cmd.output() {
@@ -463,6 +473,9 @@ impl App {
             },
         };
         let mut cmd = spawn_command(&client, &args, &host);
+        if !self.relay_key.trim().is_empty() {
+            cmd.env("LANLINK_RELAY_KEY", self.relay_key.trim());
+        }
         apply_creation_flags(&mut cmd, &mode);
         if redirects_stdout(&mode) {
             // 先清空再以 append(true) 打开：Windows 下 stdout/stderr 共用非 append 句柄
@@ -972,17 +985,25 @@ impl eframe::App for App {
                     }
                     // 先 clone 再传：&self.relay 与 self.local.ui(..) 会同时借 self，直接传过不了借用检查。
                     let relay = self.relay.clone();
-                    self.local.ui(ui, &relay);
+                    let relay_key = self.relay_key.clone();
+                    self.local.ui(ui, &relay, &relay_key);
                     return;
                 }
 
                 ui.group(|ui| {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label("中继地址");
                         ui.add(
                             egui::TextEdit::singleline(&mut self.relay)
-                                .desired_width(240.0)
-                                .hint_text("例 192.168.1.10:21116"),
+                                .desired_width(210.0)
+                                .hint_text("例 relay.example.com:21116（可省端口）"),
+                        );
+                        ui.label("中继密钥(可选)");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.relay_key)
+                                .password(true)
+                                .desired_width(130.0)
+                                .hint_text("公网服务端设了 --relay-key 时填"),
                         );
                         // 刷新在后台线程里跑：这里只负责「按下」和「显示在跑」。
                         let busy = self.refresh.is_some();
@@ -1269,7 +1290,7 @@ fn main() {
         ..Default::default()
     };
     if let Err(e) = eframe::run_native(
-        "lanlink 内网远控 v0.3.0",
+        "lanlink 内网/互联网远控 v0.4.0",
         opts,
         Box::new(move |_cc| Ok(Box::new(App::new(relaunch.clone())))),
     ) {

@@ -64,6 +64,7 @@ struct Args {
     no_pam: bool,
     pam_allow: Option<String>,
     auth: Option<String>,
+    relay_key: Option<String>,
 }
 
 const HELP: &str = "\
@@ -78,7 +79,8 @@ lanlink-host —— lanlink 内网远控的被控端
   --user-add <名字>   加一个人并现场生成一份独立口令（只打印一次）
   --user-del <名字>   吊销一个人的口令（常驻服务当场生效）
   --config <path>     配置文件路径（默认 ~/.config/lanlink/host.json）
-  --server <addr>     中继地址，覆盖配置里的值（ip:port）
+  --server <addr>     中继地址，覆盖配置里的值（ip[:port] 或 域名[:port]，默认端口 21116）
+  --relay-key <key>   公网中继访问密钥（也可设环境变量 LANLINK_RELAY_KEY）
   --capture <spec>    采集源：x11 / x11::0.0 / x11::0.0@<显示器号(0基)> / lavfi:<合成源>[@帧数]
   --ffmpeg <path>     ffmpeg 可执行文件（默认走 PATH）
   --encoder <name>    x264（默认）/ nvenc / vaapi
@@ -124,6 +126,7 @@ fn parse_args() -> Result<Args> {
         no_pam: false,
         pam_allow: None,
         auth: None,
+        relay_key: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(x) = it.next() {
@@ -158,6 +161,7 @@ fn parse_args() -> Result<Args> {
             "--pam-allow" => a.pam_allow = Some(it.next().unwrap_or_default()),
             // 认证模式：pake（默认，临时码/口令）| os（用户 + 系统登录密码）
             "--auth" => a.auth = Some(it.next().unwrap_or_default()),
+            "--relay-key" => a.relay_key = Some(it.next().unwrap_or_default()),
             "--once" => a.once = true,
             "-h" | "--help" => {
                 println!("{HELP}");
@@ -192,6 +196,13 @@ async fn main() -> Result<()> {
     if let Some(s) = &args.server {
         if cfg.server != *s {
             cfg.server = s.clone();
+            dirty = true;
+        }
+    }
+    if let Some(k) = &args.relay_key {
+        let v = if k.trim().is_empty() { None } else { Some(k.trim().to_string()) };
+        if cfg.relay_key != v {
+            cfg.relay_key = v;
             dirty = true;
         }
     }
@@ -519,9 +530,14 @@ async fn serve_relay(
 ) -> Result<()> {
     // 上一代注册成功过（计数被清零）就说明这是重连，别再把凭据块打一遍。
     let first = *attempt == 0;
-    let mut conn = RvConn::connect(&cfg.server).await.with_context(|| {
-        format!("连不上中继 {}（确认 uulan-server 在跑、地址和防火墙都对）", cfg.server)
-    })?;
+    let mut conn = RvConn::connect(&cfg.server)
+        .await
+        .with_context(|| {
+            format!("连不上中继 {}（确认 lanlink-server 在跑、地址和防火墙都对）", cfg.server)
+        })?;
+    if let Some(k) = &cfg.relay_key {
+        conn = conn.with_relay_key(Some(k));
+    }
 
     let stored = state.device_id();
     // 带上注册令牌：重连时中继凭它把**同一个** device_id 还给这台机器

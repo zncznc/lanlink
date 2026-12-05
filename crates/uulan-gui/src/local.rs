@@ -366,7 +366,7 @@ impl LocalPanel {
     /// 让本机现在就能被连接：直接跑被控端，**不需要 root、不需要 install.sh**。
     /// 设备 ID 由中继首次注册时下发（config.rs 里写明），口令由被控端自己生成并落盘，
     /// 所以这里只是把它拉起来，不替它造任何身份。
-    pub fn start_host(&mut self, relay: &str) {
+    pub fn start_host(&mut self, relay: &str, relay_key: &str) {
         let Some(host) = Self::host_exe() else {
             self.status = "找不到 lanlink-host 二进制 —— 装了客户端还得带上被控端可执行文件才行。".into();
             return;
@@ -403,6 +403,9 @@ impl LocalPanel {
         let mut cmd = Command::new(&host);
         if !relay.trim().is_empty() {
             cmd.args(["--server", relay.trim()]);
+        }
+        if !relay_key.trim().is_empty() {
+            cmd.env("LANLINK_RELAY_KEY", relay_key.trim());
         }
         // 输出必须接住：没有控制台的时候，它是唯一能看到被控端为什么起不来的地方。
         match std::fs::File::create(&log) {
@@ -699,7 +702,7 @@ impl LocalPanel {
         });
     }
 
-    pub fn ui(&mut self, root: &mut egui::Ui, relay: &str) {
+    pub fn ui(&mut self, root: &mut egui::Ui, relay: &str, relay_key: &str) {
         // Context 是 Arc 型的，克隆出来用；直接 root.ctx() 会把 root 借成只读，
         // 后面再 root.group(..) 就撞借用检查。
         let ctx = root.ctx().clone();
@@ -718,7 +721,7 @@ impl LocalPanel {
                 if !online {
                     let label = if relay.trim().is_empty() { "让本机成为被控端" } else { "让本机成为被控端（上线）" };
                     if ui.button(label).clicked() {
-                        self.start_host(relay);
+                        self.start_host(relay, relay_key);
                     }
                 } else if ui.button("下线").clicked() {
                     self.stop_host();
@@ -772,7 +775,7 @@ impl LocalPanel {
                             let _ = self.run_host_cli(&["--pam", "--pam-allow", &u, "--auth", "os"]);
                             if self.host_child.is_some() {
                                 self.stop_host();
-                                self.start_host(relay);
+                                self.start_host(relay, relay_key);
                             }
                             self.status = format!("已开启系统账户登录（允许 {u} 使用本机登录密码连入）。");
                         }

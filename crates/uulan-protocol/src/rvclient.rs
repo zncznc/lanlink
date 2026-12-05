@@ -14,8 +14,8 @@ use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 
 use crate::frame::{read_frame, write_frame, FrameKind};
-use crate::rv::{Channel, DeviceEntry, ErrCode, Role, ToEndpoint, ToServer};
-use crate::PROTO_VERSION;
+use crate::rv::{normalize_addr, relay_key_hash, Channel, DeviceEntry, ErrCode, Role, ToEndpoint, ToServer};
+use crate::{DEFAULT_PORT, DIRECT_DEFAULT_PORT, PROTO_VERSION};
 
 #[derive(Debug, thiserror::Error)]
 pub enum RvError {
@@ -39,6 +39,7 @@ pub struct RvConn {
     addr: String,
     peer: Option<SocketAddr>,
     timeout: Duration,
+    relay_key: Option<String>,
 }
 
 impl RvConn {
@@ -48,14 +49,44 @@ impl RvConn {
     }
 
     pub async fn connect_with_timeout(addr: &str, timeout: Duration) -> Result<Self, RvError> {
-        let stream = match tokio::time::timeout(timeout, TcpStream::connect(addr)).await {
+        let norm = normalize_addr(addr, DEFAULT_PORT);
+        let stream = match tokio::time::timeout(timeout, TcpStream::connect(&norm)).await {
             Err(_) => return Err(RvError::Timeout(timeout)),
             Ok(r) => r?,
         };
         // 控制消息都是小包且延迟敏感，必须关掉 Nagle。
         stream.set_nodelay(true).ok();
         let peer = stream.peer_addr().ok();
-        Ok(Self { stream, addr: addr.to_string(), peer, timeout })
+        let env_key = std::env::var("LANLINK_RELAY_KEY")
+            .ok()
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty());
+        Ok(Self { stream, addr: norm, peer, timeout, relay_key: env_key })
+    }
+
+    /// 配置中继访问密钥（为空或 `None` 时不发送鉴权帧，兼容无密钥内网中继）。
+    pub fn with_relay_key(mut self, key: Option<&str>) -> Self {
+        self.relay_key = key.map(|k| k.trim().to_string()).filter(|k| !k.is_empty());
+        self
+    }
+
+    async fn send_with_auth_err(&mut self, m: &ToServer) -> Result<(), RvError> {
+        if let Some(k) = &self.relay_key {
+            let proof = relay_key_hash(k);
+            write_frame(
+                &mut self.stream,
+                FrameKind::Json,
+                &serde_json::to_vec(&ToServer::RelayAuth { proof })?,
+            )
+            .await?;
+        }
+        if let Err(e) = self.send(m).await {
+            if let Err(srv @ RvError::Server { .. }) = self.recv_ok().await {
+                return Err(srv);
+            }
+            return Err(e);
+        }
+        Ok(())
     }
 
     pub fn peer_addr(&self) -> Option<SocketAddr> {
@@ -110,8 +141,13 @@ impl RvConn {
         reg_token: Option<String>,
     ) -> Result<(String, bool), RvError> {
         let asked = device_id.clone();
-        self.send(&ToServer::HostRegister { device_id, name, proto: PROTO_VERSION, reg_token })
-            .await?;
+        self.send_with_auth_err(&ToServer::HostRegister {
+            device_id,
+            name,
+            proto: PROTO_VERSION,
+            reg_token,
+        })
+        .await?;
         match self.recv_ok().await? {
             ToEndpoint::HostWelcome { device_id, .. } => {
                 // 服务端在「给的 ID 不合法或已被占用」时会换一个新的。
@@ -128,7 +164,7 @@ impl RvConn {
         device_id: &str,
         client_name: &str,
     ) -> Result<(String, String, String), RvError> {
-        self.send(&ToServer::ClientConnect {
+        self.send_with_auth_err(&ToServer::ClientConnect {
             device_id: device_id.to_string(),
             client_name: client_name.to_string(),
             proto: PROTO_VERSION,
@@ -144,7 +180,7 @@ impl RvConn {
 
     /// 查询设备是否在线。
     pub async fn query(&mut self, device_id: &str) -> Result<(bool, Option<String>), RvError> {
-        self.send(&ToServer::Query { device_id: device_id.to_string() }).await?;
+        self.send_with_auth_err(&ToServer::Query { device_id: device_id.to_string() }).await?;
         match self.recv_ok().await? {
             ToEndpoint::QueryResult { online, name, .. } => Ok((online, name)),
             other => Err(RvError::Unexpected { expected: "QueryResult", got: format!("{other:?}") }),
@@ -157,7 +193,7 @@ impl RvConn {
     /// 服务端用 `--no-list` 关掉时返回 [`RvError::Server`]（`ErrCode::Denied`），
     /// 调用方应当把它当成「这台中继没开目录」而不是错误日志里的 bug。
     pub async fn list_devices(&mut self) -> Result<Vec<DeviceEntry>, RvError> {
-        self.send(&ToServer::ListDevices).await?;
+        self.send_with_auth_err(&ToServer::ListDevices).await?;
         match self.recv_ok().await? {
             ToEndpoint::DeviceList { devices } => Ok(devices),
             other => Err(RvError::Unexpected { expected: "DeviceList", got: format!("{other:?}") }),
@@ -363,7 +399,10 @@ impl RvWriter {
 
 /// 拨一条直连通道并等被控端回执。
 async fn direct_dial_one(addr: &str, channel: Channel, role: Role) -> Result<TcpStream, RvError> {
-    let mut s = TcpStream::connect(addr).await?;
+    let norm = normalize_addr(addr, DIRECT_DEFAULT_PORT);
+    let mut s = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(&norm))
+        .await
+        .map_err(|_| RvError::Timeout(Duration::from_secs(10)))??;
     s.set_nodelay(true).ok();
     write_frame(
         &mut s,

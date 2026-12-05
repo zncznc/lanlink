@@ -39,5 +39,8 @@ pub const PROTO_VERSION: u32 = 4;
 /// 默认中继端口。
 pub const DEFAULT_PORT: u16 = 21116;
 
+/// 默认直连监听端口。
+pub const DIRECT_DEFAULT_PORT: u16 = 21117;
+
 /// 设备 ID 长度（纯数字，与 UU/TeamViewer 的观感一致）。
 pub const DEVICE_ID_LEN: usize = 9;

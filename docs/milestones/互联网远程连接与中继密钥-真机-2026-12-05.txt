@@ -1,0 +1,30 @@
+里程碑：lanlink v0.4.0 互联网远程连接与中继访问密钥（2026-12-05）
+========================================================================
+
+一、新增能力
+------------
+1. 公网域名与默认端口自动补全（crates/uulan-protocol/src/rv.rs, rvclient.rs）：
+   - 新增 normalize_addr()：支持公网域名、IPv4、带方括号/裸 IPv6；未写端口时自动补全默认中继端口 :21116 或直连端口 :21117。
+2. 公网中继访问密钥（--relay-key / LANLINK_RELAY_KEY）：
+   - 协议层新增 ToServer::RelayAuth { proof }，以域分隔 SHA-256 哈希 proof 鉴权（不传明文密钥、恒定时间比对），未设置密钥时 100% 兼容旧版客户端/服务端。
+   - 服务端（lanlink-server）支持 --relay-key <密钥> 与 --no-list（公网暴露 0.0.0.0 时未设密钥打印明确安全告警）。
+   - 被控端（lanlink-host）支持 --relay-key / HostConfig.relay_key / LANLINK_RELAY_KEY；控制端（lanlink-client）支持 --relay-key / LANLINK_RELAY_KEY。
+   - 图形面板（lanlink-gui）在中继行新增「中继密钥(可选)」密码框并持久化至 gui.json，通过环境变量 LANLINK_RELAY_KEY 传递给子进程（不进命令行/进程表）。
+3. 部署文档与版本：
+   - 更新 deploy/README.md 补充公网 VPS / 路由器端口映射部署与安全说明；版本号升至 0.4.0。
+
+二、验证结果
+------------
+1. Windows 本机：
+   - uulan-protocol：78/0 通过（含 normalize_addr 与 relay_key_hash 校验）
+   - uulan-server --test relay_key：2/2 通过（无密钥拒绝 Denied、错密钥拒绝 Denied、正确密钥注册/拉列表/建连全通、无密钥兼容旧端）
+   - uulan-gui：31/0 通过
+   - 四端 release 产物编译通过（lanlink-server.exe / lanlink-host.exe / lanlink-client.exe / lanlink-gui.exe）
+2. 麒麟真机（192.168.223.15）：
+   - cargo test --workspace --no-fail-fast -- --test-threads=1：616 通过 / 2 失败 / 0 忽略（仅存既有不稳定项 end_to_end_host_to_client_video、source_eof_on_screen_shrink_restarts_encoder，新增测试全部通过）
+   - 部署 lanlink-0.4.0-x86_64-linux.tar.gz：lanlink-host / lanlink-gui / lanlink-client sha256sum 源/目标一致
+
+三、未验的部分（必须明示）
+--------------------------
+1. 未在真实公网 VPS（跨运营商公网）上实际部署 lanlink-server，公网穿透流程基于内网中继 + relay_key 集成测试与真机 0.4.0 实测验证；实际公网可用性依赖服务器放行 TCP 21116 与上行带宽。
+2. 麒麟真机系统级中继仍由旧 uulan-server.service 承载（无免密 sudo 未替换系统单元），因此带 --relay-key 的真机跨机中继验证以 relay_key 集成测试替代，真机实测验证了省略端口的直连与无密钥中继链路。

@@ -99,6 +99,8 @@ struct Inner {
     /// 目录只是「有哪些机器、叫什么名字、在不在线」，没有任何凭据；
     /// 但它确实把内网的机器清单一次交出去，所以给一个能关的开关。
     allow_list: bool,
+    /// 可选的公网中继访问密钥（存 SHA-256 哈希）。非空时，控制连接必须先通过 `RelayAuth` 才能注册/发起会话/拉列表。
+    relay_key_hash: Option<String>,
 }
 
 /// 服务器句柄。`Clone` 之后共享同一份状态。
@@ -109,15 +111,20 @@ pub struct Server {
 
 impl Server {
     pub fn new(state_path: Option<PathBuf>) -> Result<Self> {
-        Self::new_with_list(state_path, true)
+        Self::new_with_options(state_path, true, None)
     }
 
-    /// 同 [`Server::new`]，但可以关掉设备目录（对应 `uulan-server --no-list`）。
-    ///
-    /// 为什么是构造参数而不是运行时开关：`allow_list` 在 `Arc<Inner>` 里，
-    /// 共享出去之后就改不动（`Arc::get_mut` 拿不到）。而且「一台中继开不开目录」
-    /// 本来就是部署决策，不是运行期状态。
+    /// 同 [`Server::new`]，但可以关掉设备目录（对应 `lanlink-server --no-list`）。
     pub fn new_with_list(state_path: Option<PathBuf>, allow_list: bool) -> Result<Self> {
+        Self::new_with_options(state_path, allow_list, None)
+    }
+
+    /// 完整构造选项：支持关掉设备目录与启用公网中继访问密钥（`--relay-key`）。
+    pub fn new_with_options(
+        state_path: Option<PathBuf>,
+        allow_list: bool,
+        relay_key: Option<&str>,
+    ) -> Result<Self> {
         let mut book = DeviceBook::default();
         if let Some(p) = &state_path {
             match DeviceBook::load(p) {
@@ -131,6 +138,10 @@ impl Server {
                 }
             }
         }
+        let relay_key_hash = relay_key
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+            .map(uulan_protocol::rv::relay_key_hash);
         Ok(Self {
             inner: Arc::new(Inner {
                 devices: Mutex::new(HashMap::new()),
@@ -139,6 +150,7 @@ impl Server {
                 book: Mutex::new(book),
                 state_path,
                 allow_list,
+                relay_key_hash,
             }),
         })
     }
@@ -253,7 +265,45 @@ impl Server {
             send_error(&mut stream, ErrCode::Internal, "首帧必须是 json").await;
             return Ok(());
         }
-        let msg: ToServer = first.decode_json().context("首帧不是合法的会合消息")?;
+        let mut msg: ToServer = first.decode_json().context("首帧不是合法的会合消息")?;
+
+        // 若服务端启用了中继访问密钥（公网部署推荐）：
+        // - RelayOpen 使用高熵随机 session 票据配对，无需重复发密钥；
+        // - 其他任何请求（注册、发起会话、查状态、拉列表）首帧必须为 RelayAuth 且哈希恒定时间匹配。
+        if let Some(expected) = &self.inner.relay_key_hash {
+            if !matches!(msg, ToServer::RelayOpen { .. }) {
+                match msg {
+                    ToServer::RelayAuth { proof } if ct_eq_hex(&proof, expected) => {
+                        let next = read_frame(&mut stream).await.context("读取业务帧失败")?;
+                        if next.kind != FrameKind::Json {
+                            send_error(&mut stream, ErrCode::Internal, "业务帧必须是 json").await;
+                            return Ok(());
+                        }
+                        msg = next.decode_json().context("业务帧不是合法的会合消息")?;
+                    }
+                    _ => {
+                        warn!(%peer, "中继访问密钥校验失败或未提供");
+                        send_error(
+                            &mut stream,
+                            ErrCode::Denied,
+                            "中继服务器已启用访问密钥，请填写正确的「中继密钥」",
+                        )
+                        .await;
+                        use tokio::io::AsyncWriteExt;
+                        let _ = stream.shutdown().await;
+                        return Ok(());
+                    }
+                }
+            }
+        } else if let ToServer::RelayAuth { .. } = msg {
+            // 未开启密钥但客户端传了 RelayAuth：兼容放行，继续读下一条业务帧
+            let next = read_frame(&mut stream).await.context("读取业务帧失败")?;
+            if next.kind != FrameKind::Json {
+                send_error(&mut stream, ErrCode::Internal, "业务帧必须是 json").await;
+                return Ok(());
+            }
+            msg = next.decode_json().context("业务帧不是合法的会合消息")?;
+        }
 
         match msg {
             ToServer::HostRegister { device_id, name, proto, reg_token } => {
@@ -280,7 +330,7 @@ impl Server {
             ToServer::RelayOpen { session, channel, role } => {
                 self.handle_relay_open(stream, &session, channel, role).await
             }
-            ToServer::HostUpdate { .. } => {
+            ToServer::HostUpdate { .. } | ToServer::RelayAuth { .. } => {
                 // 更新必须发生在自己那条控制连接上，不能另开连接来改别人的名字。
                 send_error(&mut stream, ErrCode::Internal, "host_update 必须先 host_register").await;
                 Ok(())
@@ -709,7 +759,20 @@ fn json_bytes(v: &ToEndpoint) -> Vec<u8> {
     serde_json::to_vec(v).unwrap_or_else(|_| b"{}".to_vec())
 }
 
-pub fn now_ms() -> u64 {
+pub fn ct_eq_hex(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
