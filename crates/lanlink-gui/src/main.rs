@@ -347,8 +347,8 @@ impl App {
             .as_ref()
             .map(|i| i.id.clone())
             .unwrap_or_default();
-        let lan_scan_rx = if cfg.allow_lan_discovery {
-            Some(lan_probe::spawn_lan_scan(local_id_for_scan))
+        let lan_scan_rx = if cfg.allow_lan_discovery || cfg.direct_only {
+            Some(lan_probe::spawn_lan_scan(local_id_for_scan, cfg.saved_peers.clone()))
         } else {
             None
         };
@@ -371,7 +371,7 @@ impl App {
             scale: String::new(),
             devices: Vec::new(),
             status: if cfg.direct_only {
-                "原始直连模式（不使用任何中继节点），正在扫描局域网终端…".to_string()
+                "局域网直连模式（不使用任何中继节点），正在扫描局域网在线设备…".to_string()
             } else {
                 "就绪。正在对中继节点自动测速优选…".to_string()
             },
@@ -629,7 +629,7 @@ impl App {
     /// 于是「中继地址填错 → 点刷新 → 整个窗口冻 10 秒」，桌面甚至弹「应用程序无响应」；
     /// 而按这个按钮的时刻，恰恰是地址还没填对的时候 —— 反馈越该来的时候越不来。
     fn start_lan_scan(&mut self) {
-        if !self.allow_lan_discovery || self.lan_scan_rx.is_some() {
+        if (!self.allow_lan_discovery && !self.direct_only) || self.lan_scan_rx.is_some() {
             return;
         }
         let local_id = self
@@ -638,14 +638,14 @@ impl App {
             .as_ref()
             .map(|i| i.id.clone())
             .unwrap_or_default();
-        self.lan_scan_rx = Some(lan_probe::spawn_lan_scan(local_id));
+        self.lan_scan_rx = Some(lan_probe::spawn_lan_scan(local_id, self.saved_peers.clone()));
     }
 
     fn start_refresh(&mut self) {
         self.start_lan_scan();
         if self.direct_only {
             self.devices.clear();
-            self.status = "原始直连模式：正在扫描局域网终端（不使用任何中继节点）…".to_string();
+            self.status = "局域网直连模式：正在扫描局域网在线设备…".to_string();
             return;
         }
         if self.refresh.is_some() {
@@ -791,10 +791,10 @@ impl App {
                 }
             }
             if self.direct.trim().is_empty() {
-                self.alert = "当前为「原始直连模式」（不使用任何中继节点）：请在输入框填写对方 IP（如 192.168.223.7），或在下方「局域网终端」点选设备。".into();
+                self.alert = "当前为「局域网直连模式」：请在下方「局域网在线设备」直接点击在线设备，或输入对方设备 ID / IP。".into();
                 return;
             }
-            auto_lan_msg = Some(format!("原始直连模式：直连 {}（不使用任何中继节点）", self.direct.trim()));
+            auto_lan_msg = Some(format!("局域网直连：{}（不使用中继）", self.direct.trim()));
         } else if self.direct.trim().is_empty() && !self.device.trim().is_empty() && self.allow_lan_discovery {
             if let lan_probe::RouteDecision::LanDirect(lan) = lan_probe::choose_connection_route(
                 "",
@@ -1412,7 +1412,7 @@ impl eframe::App for App {
                         ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                     let node_name = if self.direct_only {
-                        "● 原始直连（无中继）".to_string()
+                        "● 局域网直连".to_string()
                     } else {
                         self.relay_nodes
                             .iter()
@@ -1440,16 +1440,16 @@ impl eframe::App for App {
                             ui.label(egui::RichText::new("选择连接方式 / 中继节点").weak().small());
                             ui.separator();
                             let direct_label = if self.direct_only {
-                                "✓ 🔌 原始直连（不使用中继）"
+                                "✓ 🔌 局域网直连（不使用中继）"
                             } else {
-                                "   🔌 原始直连（不使用中继）"
+                                "   🔌 局域网直连（不使用中继）"
                             };
                             if ui.button(direct_label).clicked() {
                                 self.direct_only = true;
                                 self.devices.clear();
                                 self.save_cfg();
                                 self.start_lan_scan();
-                                self.status = "已切换为「原始直连模式」，不使用任何中继节点".to_string();
+                                self.status = "已切换为「局域网直连模式」，不使用任何中继节点".to_string();
                                 ui.close();
                             }
                             ui.separator();
@@ -1736,12 +1736,12 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.heading("控制远程桌面");
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.selectable_label(self.direct_only, "🔌 原始直连（无中继）").clicked() {
+                            if ui.selectable_label(self.direct_only, "🔌 局域网直连").clicked() {
                                 self.direct_only = true;
                                 self.devices.clear();
                                 self.save_cfg();
                                 self.start_lan_scan();
-                                self.status = "已切换为「原始直连模式」，不使用任何中继节点".to_string();
+                                self.status = "已切换为「局域网直连模式」，不使用任何中继节点".to_string();
                             }
                             if ui.selectable_label(!self.direct_only, "中继/自动").clicked() {
                                 self.direct_only = false;
@@ -1752,7 +1752,7 @@ impl App {
                     });
                     ui.add_space(4.0);
                     let id_hint = if self.direct_only {
-                        "输入对方局域网 IP（如 192.168.223.7）或点选下方局域网设备"
+                        "点击下方「局域网在线设备」直接连接（无需手输 IP）"
                     } else {
                         "输入对方 ID（数字或英文）"
                     };
@@ -1823,31 +1823,52 @@ impl App {
                 });
                 ui.add_space(4.0);
 
-                if self.allow_lan_discovery && !self.lan_peers.is_empty() {
+                if (self.allow_lan_discovery || self.direct_only) && !self.lan_peers.is_empty() {
                     ui.group(|ui| {
-                        ui.label(egui::RichText::new("局域网终端（点击直连，不走中继）").small().weak());
+                        ui.label(egui::RichText::new("局域网在线设备（显示在线状态，直接点击连接）").small().weak());
                         let lan_snap = self.lan_peers.clone();
-                        ui.horizontal_wrapped(|ui| {
-                            for p in lan_snap {
-                                let title = if p.name.is_empty() {
-                                    format!("{} ({})", p.device_id, p.addr)
-                                } else if p.device_id.is_empty() {
-                                    format!("{} ({})", p.name, p.addr)
+                        let mut connect_now = false;
+                        for p in lan_snap {
+                            let title = if p.name.is_empty() {
+                                format!("{} ({})", p.device_id, p.addr)
+                            } else if p.device_id.is_empty() {
+                                format!("{} ({})", p.name, p.addr)
+                            } else {
+                                format!("{} [{}] ({})", p.name, p.device_id, p.addr)
+                            };
+                            let selected = self.direct.trim() == p.addr
+                                || (!p.device_id.is_empty() && self.device.trim() == p.device_id && self.direct.trim() == p.addr);
+                            ui.horizontal(|ui| {
+                                let (dot, color) = if p.online {
+                                    ("● 在线", egui::Color32::from_rgb(50, 185, 110))
                                 } else {
-                                    format!("{} [{}] ({})", p.name, p.device_id, p.addr)
+                                    ("○ 离线", egui::Color32::GRAY)
                                 };
-                                let selected = self.direct.trim() == p.addr
-                                    || (!p.device_id.is_empty() && self.device.trim() == p.device_id && self.direct.trim() == p.addr);
-                                if ui.selectable_label(selected, format!("● {title}")).clicked() {
+                                ui.colored_label(color, dot);
+                                if ui.selectable_label(selected, &title).clicked() {
                                     if !p.device_id.is_empty() {
                                         self.device = p.device_id.clone();
                                     }
                                     self.direct = p.addr.clone();
+                                    if let Some(sp) = self.saved_peers.iter().find(|s| s.device_id == p.device_id && !s.os_user.is_empty()) {
+                                        if self.os_user.trim().is_empty() {
+                                            self.os_user = sp.os_user.clone();
+                                        }
+                                    }
                                     self.save_cfg();
-                                    self.status = format!("已选中局域网终端：{title}");
+                                    if p.online && (!self.password.trim().is_empty() || (!self.os_user.trim().is_empty() && !self.os_password.trim().is_empty())) {
+                                        connect_now = true;
+                                    } else if p.online {
+                                        self.status = format!("已选中在线设备：{title}，请填写口令后点「连接」");
+                                    } else {
+                                        self.status = format!("设备当前离线：{title}");
+                                    }
                                 }
-                            }
-                        });
+                            });
+                        }
+                        if connect_now {
+                            self.launch(Mode::Desktop);
+                        }
                     });
                     ui.add_space(4.0);
                 }
@@ -1867,7 +1888,11 @@ impl App {
                                     if !p.os_user.is_empty() {
                                         self.os_user = p.os_user;
                                     }
-                                    self.direct.clear();
+                                    if self.direct_only && !p.lan_addr.is_empty() {
+                                        self.direct = p.lan_addr;
+                                    } else {
+                                        self.direct.clear();
+                                    }
                                 }
                             }
                         });
@@ -2102,7 +2127,7 @@ impl App {
                                     self.probe_rx = Some(relay_probe::spawn_probe(self.relay_nodes.clone()));
                                 }
                             });
-                            if ui.checkbox(&mut self.direct_only, "原始直连模式（选中后不使用任何中转节点，仅直连）").changed() {
+                            if ui.checkbox(&mut self.direct_only, "局域网直连模式（选中后不使用任何中转节点，仅直连）").changed() {
                                 if self.direct_only {
                                     self.devices.clear();
                                     self.start_lan_scan();
@@ -2350,7 +2375,7 @@ fn main() {
         ..Default::default()
     };
     if let Err(e) = eframe::run_native(
-        "lanlink 远程控制 v0.18.0",
+        "lanlink 远程控制 v0.19.0",
         opts,
         Box::new(move |cc| {
             if let Ok(mut guard) = ui_ctx.lock() {

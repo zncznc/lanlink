@@ -17,6 +17,7 @@ pub struct LanPeer {
     pub device_id: String,
     pub name: String,
     pub addr: String,
+    pub online: bool,
 }
 
 #[derive(Deserialize)]
@@ -43,7 +44,7 @@ pub fn parse_lan_reply(raw: &[u8], src_ip: IpAddr) -> Option<LanPeer> {
         IpAddr::V4(v4) => format!("{v4}:{}", r.port),
         IpAddr::V6(v6) => format!("[{v6}]:{}", r.port),
     };
-    Some(LanPeer { device_id: id, name, addr })
+    Some(LanPeer { device_id: id, name, addr, online: true })
 }
 
 fn candidate_broadcast_addrs() -> Vec<SocketAddr> {
@@ -103,14 +104,45 @@ pub fn discover_lan_peers(timeout: Duration, exclude_device_id: Option<&str>) ->
             Err(_) => {}
         }
     }
-    out.sort_by(|a, b| a.name.cmp(&b.name).then(a.device_id.cmp(&b.device_id)).then(a.addr.cmp(&b.addr)));
+    out.sort_by(|a, b| {
+        b.online
+            .cmp(&a.online)
+            .then(a.name.cmp(&b.name))
+            .then(a.device_id.cmp(&b.device_id))
+            .then(a.addr.cmp(&b.addr))
+    });
     out
 }
 
-pub fn spawn_lan_scan(exclude_device_id: String) -> Receiver<Vec<LanPeer>> {
+pub fn spawn_lan_scan(exclude_device_id: String, saved_peers: Vec<SavedPeer>) -> Receiver<Vec<LanPeer>> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let peers = discover_lan_peers(Duration::from_millis(450), Some(&exclude_device_id));
+        let mut peers = discover_lan_peers(Duration::from_millis(450), Some(&exclude_device_id));
+        let mut seen: HashSet<String> = peers.iter().map(|p| p.addr.clone()).collect();
+        for sp in saved_peers {
+            let norm = normalize_direct_addr(&sp.lan_addr);
+            if norm.is_empty() || seen.contains(&norm) {
+                continue;
+            }
+            if !exclude_device_id.trim().is_empty() && sp.device_id == exclude_device_id.trim() {
+                continue;
+            }
+            seen.insert(norm.clone());
+            let online = probe_lan_reachable(&norm).is_some();
+            peers.push(LanPeer {
+                device_id: sp.device_id,
+                name: sp.name,
+                addr: norm,
+                online,
+            });
+        }
+        peers.sort_by(|a, b| {
+            b.online
+                .cmp(&a.online)
+                .then(a.name.cmp(&b.name))
+                .then(a.device_id.cmp(&b.device_id))
+                .then(a.addr.cmp(&b.addr))
+        });
         let _ = tx.send(peers);
     });
     rx
