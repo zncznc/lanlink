@@ -184,6 +184,9 @@ struct GuiConfig {
     /// 会话结束后锁定远程电脑。
     #[serde(default)]
     lock_on_end: bool,
+    /// 原始直连模式（选中后不使用任何中转节点，仅直连）。
+    #[serde(default)]
+    direct_only: bool,
 }
 
 impl Default for GuiConfig {
@@ -214,6 +217,7 @@ impl Default for GuiConfig {
             reverse_scroll: false,
             swap_mouse: false,
             lock_on_end: false,
+            direct_only: false,
         }
     }
 }
@@ -310,6 +314,7 @@ pub struct App {
     reverse_scroll: bool,
     swap_mouse: bool,
     lock_on_end: bool,
+    direct_only: bool,
 }
 
 impl App {
@@ -326,7 +331,7 @@ impl App {
         }
         relay_key = relay_probe::resolve_key_for_addr(&relay, &relay_key, &relay_nodes);
         let had_saved_relay = !cfg.relay.trim().is_empty();
-        let probe_rx = if !relay_nodes.is_empty() {
+        let probe_rx = if !cfg.direct_only && !relay_nodes.is_empty() {
             Some(relay_probe::spawn_probe(relay_nodes.clone()))
         } else {
             None
@@ -360,7 +365,11 @@ impl App {
             fps: String::new(),
             scale: String::new(),
             devices: Vec::new(),
-            status: "就绪。正在对中继节点自动测速优选…".to_string(),
+            status: if cfg.direct_only {
+                "原始直连模式（不使用任何中继节点），正在扫描局域网终端…".to_string()
+            } else {
+                "就绪。正在对中继节点自动测速优选…".to_string()
+            },
             log: Vec::new(),
             alert: String::new(),
             tab: 0,
@@ -407,6 +416,7 @@ impl App {
             reverse_scroll: cfg.reverse_scroll,
             swap_mouse: cfg.swap_mouse,
             lock_on_end: cfg.lock_on_end,
+            direct_only: cfg.direct_only,
         }
     }
 
@@ -479,6 +489,7 @@ impl App {
             reverse_scroll: self.reverse_scroll,
             swap_mouse: self.swap_mouse,
             lock_on_end: self.lock_on_end,
+            direct_only: self.direct_only,
         };
         let _ = std::fs::create_dir_all(Self::cfg_dir());
         let _ = std::fs::write(&self.cfg_path, serde_json::to_string_pretty(&cfg).unwrap_or_default());
@@ -619,6 +630,11 @@ impl App {
 
     fn start_refresh(&mut self) {
         self.start_lan_scan();
+        if self.direct_only {
+            self.devices.clear();
+            self.status = "原始直连模式：正在扫描局域网终端（不使用任何中继节点）…".to_string();
+            return;
+        }
         if self.refresh.is_some() {
             // 已经在跑：重复点不排第二次（每次都要等满超时，排队只会更慢）。
             return;
@@ -741,7 +757,32 @@ impl App {
         };
         let saved_direct = self.direct.clone();
         let mut auto_lan_msg: Option<String> = None;
-        if self.direct.trim().is_empty() && !self.device.trim().is_empty() && self.allow_lan_discovery {
+        if self.direct_only {
+            if self.direct.trim().is_empty() {
+                let target = self.device.trim().to_string();
+                if let Some(lan_peer) = self
+                    .lan_peers
+                    .iter()
+                    .find(|p| (!p.device_id.is_empty() && p.device_id == target) || p.addr == target)
+                {
+                    self.direct = lan_peer.addr.clone();
+                } else if let lan_probe::RouteDecision::LanDirect(lan) = lan_probe::choose_connection_route(
+                    "",
+                    &target,
+                    &self.saved_peers,
+                    lan_probe::probe_lan_reachable,
+                ) {
+                    self.direct = lan;
+                } else if looks_like_direct_addr(&target) {
+                    self.direct = lan_probe::normalize_direct_addr(&target);
+                }
+            }
+            if self.direct.trim().is_empty() {
+                self.alert = "当前为「原始直连模式」（不使用任何中继节点）：请在输入框填写对方 IP（如 192.168.223.7），或在下方「局域网终端」点选设备。".into();
+                return;
+            }
+            auto_lan_msg = Some(format!("原始直连模式：直连 {}（不使用任何中继节点）", self.direct.trim()));
+        } else if self.direct.trim().is_empty() && !self.device.trim().is_empty() && self.allow_lan_discovery {
             if let lan_probe::RouteDecision::LanDirect(lan) = lan_probe::choose_connection_route(
                 "",
                 &self.device,
@@ -989,6 +1030,18 @@ fn parse_devices(text: &str) -> (Vec<DeviceRow>, usize) {
 ///
 /// 直连与经中继**互斥**：填了直连地址就只发 `--direct`，不再带 `--server/--device`。
 /// 同时带上等于把"走哪条路"交给控制端自己去猜，那种不确定性最难在现场复现。
+/// 判断输入框文本是否像直连地址（IPv4/IPv6 或带域名/端口的地址）。
+fn looks_like_direct_addr(raw: &str) -> bool {
+    let s = raw.trim();
+    if s.is_empty() {
+        return false;
+    }
+    if s.parse::<std::net::IpAddr>().is_ok() || s.parse::<std::net::SocketAddr>().is_ok() {
+        return true;
+    }
+    s.contains('.') || s.contains(':')
+}
+
 fn route_args(direct: &str, relay: &str, device: &str, pw_file: Option<&Path>) -> Vec<String> {
     let mut a = if !direct.trim().is_empty() {
         vec!["--direct".into(), direct.trim().to_string()]
@@ -1345,26 +1398,47 @@ impl eframe::App for App {
                         self.quit_requested = true;
                         ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                     }
-                    let node_name = self
-                        .relay_nodes
-                        .iter()
-                        .find(|n| relay_probe::relay_host_only(&n.addr) == relay_probe::relay_host_only(&self.relay))
-                        .map(|n| {
-                            let ms = self
-                                .probe_results
-                                .iter()
-                                .find(|r| r.node.addr == n.addr)
-                                .and_then(|r| r.rtt_ms)
-                                .map(|m| format!(" {m}ms"))
-                                .unwrap_or_default();
-                            format!("● {}{}", n.name, ms)
-                        })
-                        .unwrap_or_else(|| "● 局域网/直连".to_string());
+                    let node_name = if self.direct_only {
+                        "● 原始直连（无中继）".to_string()
+                    } else {
+                        self.relay_nodes
+                            .iter()
+                            .find(|n| relay_probe::relay_host_only(&n.addr) == relay_probe::relay_host_only(&self.relay))
+                            .map(|n| {
+                                let ms = self
+                                    .probe_results
+                                    .iter()
+                                    .find(|r| r.node.addr == n.addr)
+                                    .and_then(|r| r.rtt_ms)
+                                    .map(|m| format!(" {m}ms"))
+                                    .unwrap_or_default();
+                                format!("● {}{}", n.name, ms)
+                            })
+                            .unwrap_or_else(|| "● 局域网/直连".to_string())
+                    };
+                    let badge_color = if self.direct_only {
+                        egui::Color32::from_rgb(33, 150, 243)
+                    } else {
+                        egui::Color32::from_rgb(46, 170, 100)
+                    };
                     ui.menu_button(
-                        egui::RichText::new(format!("{node_name} ▾"))
-                            .color(egui::Color32::from_rgb(46, 170, 100)),
+                        egui::RichText::new(format!("{node_name} ▾")).color(badge_color),
                         |ui| {
-                            ui.label(egui::RichText::new("手动切换中继节点").weak().small());
+                            ui.label(egui::RichText::new("选择连接方式 / 中继节点").weak().small());
+                            ui.separator();
+                            let direct_label = if self.direct_only {
+                                "✓ 🔌 原始直连（不使用中继）"
+                            } else {
+                                "   🔌 原始直连（不使用中继）"
+                            };
+                            if ui.button(direct_label).clicked() {
+                                self.direct_only = true;
+                                self.devices.clear();
+                                self.save_cfg();
+                                self.start_lan_scan();
+                                self.status = "已切换为「原始直连模式」，不使用任何中继节点".to_string();
+                                ui.close();
+                            }
                             ui.separator();
                             let nodes = self.relay_nodes.clone();
                             let cur_host = relay_probe::relay_host_only(&self.relay);
@@ -1378,7 +1452,8 @@ impl eframe::App for App {
                                         None => " (超时)".to_string(),
                                     })
                                     .unwrap_or_default();
-                                let active = !cur_host.is_empty()
+                                let active = !self.direct_only
+                                    && !cur_host.is_empty()
                                     && relay_probe::relay_host_only(&node.addr) == cur_host;
                                 let label = if active {
                                     format!("✓ {}{}", node.name, rtt_tag)
@@ -1386,6 +1461,7 @@ impl eframe::App for App {
                                     format!("   {}{}", node.name, rtt_tag)
                                 };
                                 if ui.button(label).clicked() {
+                                    self.direct_only = false;
                                     self.switch_relay_node(&node.addr, &node.key, &node.name);
                                     ui.close();
                                 }
@@ -1399,6 +1475,7 @@ impl eframe::App for App {
                                 )
                                 .clicked()
                             {
+                                self.direct_only = false;
                                 self.auto_pick_on_probe = true;
                                 self.probe_rx = Some(relay_probe::spawn_probe(self.relay_nodes.clone()));
                                 ui.close();
@@ -1643,12 +1720,33 @@ impl App {
                 }
 
                 ui.group(|ui| {
-                    ui.heading("控制远程桌面");
+                    ui.horizontal(|ui| {
+                        ui.heading("控制远程桌面");
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.selectable_label(self.direct_only, "🔌 原始直连（无中继）").clicked() {
+                                self.direct_only = true;
+                                self.devices.clear();
+                                self.save_cfg();
+                                self.start_lan_scan();
+                                self.status = "已切换为「原始直连模式」，不使用任何中继节点".to_string();
+                            }
+                            if ui.selectable_label(!self.direct_only, "中继/自动").clicked() {
+                                self.direct_only = false;
+                                self.save_cfg();
+                                self.status = "已切换为「中继/自动」模式".to_string();
+                            }
+                        });
+                    });
                     ui.add_space(4.0);
+                    let id_hint = if self.direct_only {
+                        "输入对方局域网 IP（如 192.168.223.7）或点选下方局域网设备"
+                    } else {
+                        "输入对方 ID（数字或英文）"
+                    };
                     ui.add(
                         egui::TextEdit::singleline(&mut self.device)
                             .desired_width(f32::INFINITY)
-                            .hint_text("输入对方 ID（数字或英文）")
+                            .hint_text(id_hint)
                             .font(egui::TextStyle::Heading),
                     );
                     ui.add_space(4.0);
@@ -1988,6 +2086,13 @@ impl App {
                                     self.probe_rx = Some(relay_probe::spawn_probe(self.relay_nodes.clone()));
                                 }
                             });
+                            if ui.checkbox(&mut self.direct_only, "原始直连模式（选中后不使用任何中转节点，仅直连）").changed() {
+                                if self.direct_only {
+                                    self.devices.clear();
+                                    self.start_lan_scan();
+                                }
+                                self.save_cfg();
+                            }
                             if ui.checkbox(&mut self.allow_lan_discovery, "局域网内自动免中转加密直连").changed() {
                                 self.save_cfg();
                             }
@@ -2229,7 +2334,7 @@ fn main() {
         ..Default::default()
     };
     if let Err(e) = eframe::run_native(
-        "lanlink 远程控制 v0.13.0",
+        "lanlink 远程控制 v0.14.0",
         opts,
         Box::new(move |cc| {
             if let Ok(mut guard) = ui_ctx.lock() {
@@ -2527,6 +2632,15 @@ mod tests {
             resolve_initial_relay("", "", None),
             (String::new(), String::new())
         );
+    }
+
+    #[test]
+    fn direct_addr_detector_recognizes_ips_and_host_ports() {
+        assert!(looks_like_direct_addr("192.168.223.7"));
+        assert!(looks_like_direct_addr("192.168.223.7:21117"));
+        assert!(looks_like_direct_addr("kylin.local:21117"));
+        assert!(!looks_like_direct_addr("zhangnichao"));
+        assert!(!looks_like_direct_addr("857134618"));
     }
 
     #[test]
