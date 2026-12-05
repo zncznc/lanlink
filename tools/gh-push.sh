@@ -17,7 +17,7 @@
 #   bash tools/gh-push.sh --tags           # 额外推标签
 set -euo pipefail
 
-SLUG="${UULAN_GH_SLUG:-zncznc/uulan}"
+SLUG="${UULAN_GH_SLUG:-zncznc/lanlink}"
 USER_NAME="${SLUG%%/*}"
 BRANCH="${UULAN_GH_BRANCH:-main}"
 TOKEN_FILE="${UULAN_GH_TOKEN_FILE:-$HOME/.config/uulan/gh-token}"
