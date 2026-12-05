@@ -281,6 +281,7 @@ pub struct App {
     saved_peers: Vec<lan_probe::SavedPeer>,
     probe_rx: Option<Receiver<Vec<relay_probe::ProbeResult>>>,
     probe_results: Vec<relay_probe::ProbeResult>,
+    auto_pick_on_probe: bool,
     show_add_node: bool,
     new_node_name: String,
     new_node_addr: String,
@@ -322,6 +323,7 @@ impl App {
             relay = matched.addr.clone();
         }
         relay_key = relay_probe::resolve_key_for_addr(&relay, &relay_key, &relay_nodes);
+        let had_saved_relay = !cfg.relay.trim().is_empty();
         let probe_rx = if !relay_nodes.is_empty() {
             Some(relay_probe::spawn_probe(relay_nodes.clone()))
         } else {
@@ -363,6 +365,7 @@ impl App {
             saved_peers: cfg.saved_peers,
             probe_rx,
             probe_results: Vec::new(),
+            auto_pick_on_probe: !had_saved_relay,
             show_add_node: false,
             new_node_name: String::new(),
             new_node_addr: String::new(),
@@ -1176,27 +1179,21 @@ impl eframe::App for App {
             match rx.try_recv() {
                 Ok(results) => {
                     self.probe_results = results;
-                    if let Some(best_i) = relay_probe::pick_best_index(&self.probe_results) {
-                        let best = self.probe_results[best_i].clone();
-                        let ms = best.rtt_ms.unwrap_or(0);
-                        apply_relay_preset(
-                            &mut self.relay,
-                            &mut self.relay_key,
-                            &mut self.direct,
-                            &best.node.addr,
-                            &best.node.key,
-                        );
-                        self.save_cfg();
-                        if ms > 180 {
-                            self.status = format!("⚠ 测速完成：{} ({ms}ms，延迟偏高有波动)", best.node.name);
-                        } else {
-                            self.status = format!("已自动优选最佳中继：{} ({ms}ms)", best.node.name);
+                    let should_auto = self.auto_pick_on_probe;
+                    self.auto_pick_on_probe = false;
+                    if should_auto {
+                        if let Some(best_i) = relay_probe::pick_best_index(&self.probe_results) {
+                            let best = self.probe_results[best_i].clone();
+                            let ms = best.rtt_ms.unwrap_or(0);
+                            self.switch_relay_node(&best.node.addr, &best.node.key, &best.node.name);
+                            if ms > 180 {
+                                self.status = format!("⚠ 测速完成：{} ({ms}ms，延迟偏高有波动)", best.node.name);
+                            } else {
+                                self.status = format!("已自动优选最佳中继：{} ({ms}ms)", best.node.name);
+                            }
+                        } else if !self.probe_results.is_empty() {
+                            self.status = "⚠ 所有预设中继节点均超时不可达，请检查网络或切换节点。".to_string();
                         }
-                        if self.refresh.is_none() {
-                            self.start_refresh();
-                        }
-                    } else if !self.probe_results.is_empty() {
-                        self.status = "⚠ 所有预设中继节点均超时不可达，请检查网络或切换节点。".to_string();
                     }
                 }
                 Err(TryRecvError::Empty) => {
@@ -1323,7 +1320,51 @@ impl eframe::App for App {
                             format!("● {}{}", n.name, ms)
                         })
                         .unwrap_or_else(|| "● 局域网/直连".to_string());
-                    ui.colored_label(egui::Color32::from_rgb(46, 170, 100), node_name);
+                    ui.menu_button(
+                        egui::RichText::new(format!("{node_name} ▾"))
+                            .color(egui::Color32::from_rgb(46, 170, 100)),
+                        |ui| {
+                            ui.label(egui::RichText::new("手动切换中继节点").weak().small());
+                            ui.separator();
+                            let nodes = self.relay_nodes.clone();
+                            let cur_host = relay_probe::relay_host_only(&self.relay);
+                            for node in nodes {
+                                let rtt_tag = self
+                                    .probe_results
+                                    .iter()
+                                    .find(|r| r.node.addr == node.addr)
+                                    .map(|r| match r.rtt_ms {
+                                        Some(ms) => format!(" ({ms}ms)"),
+                                        None => " (超时)".to_string(),
+                                    })
+                                    .unwrap_or_default();
+                                let active = !cur_host.is_empty()
+                                    && relay_probe::relay_host_only(&node.addr) == cur_host;
+                                let label = if active {
+                                    format!("✓ {}{}", node.name, rtt_tag)
+                                } else {
+                                    format!("   {}{}", node.name, rtt_tag)
+                                };
+                                if ui.button(label).clicked() {
+                                    self.switch_relay_node(&node.addr, &node.key, &node.name);
+                                    ui.close();
+                                }
+                            }
+                            ui.separator();
+                            let probing = self.probe_rx.is_some();
+                            if ui
+                                .add_enabled(
+                                    !probing,
+                                    egui::Button::new(if probing { "测速中…" } else { "⚡ 重新测速优选" }),
+                                )
+                                .clicked()
+                            {
+                                self.auto_pick_on_probe = true;
+                                self.probe_rx = Some(relay_probe::spawn_probe(self.relay_nodes.clone()));
+                                ui.close();
+                            }
+                        },
+                    );
                 });
             });
             ui.separator();
@@ -1664,6 +1705,22 @@ impl App {
         });
     }
 
+    /// 手动或自动切换中继节点：更新配置、若本机被控端正在运行则同步重启到新节点，并刷新设备列表。
+    fn switch_relay_node(&mut self, addr: &str, key: &str, name: &str) {
+        apply_relay_preset(&mut self.relay, &mut self.relay_key, &mut self.direct, addr, key);
+        self.save_cfg();
+        if self.local.host_child.is_some() {
+            self.local.stop_host();
+            let r = self.relay.clone();
+            let k = self.effective_relay_key();
+            self.local.start_host(&r, &k);
+        }
+        if self.refresh.is_none() {
+            self.start_refresh();
+        }
+        self.status = format!("已切换到中继节点：{name}");
+    }
+
     fn render_settings(&mut self, ui: &mut egui::Ui) {
         let total_h = ui.available_height().max(200.0);
         ui.horizontal_top(|ui| {
@@ -1834,15 +1891,12 @@ impl App {
                                         .unwrap_or_default();
                                     let is_active = relay_probe::normalize_relay_addr(&self.relay) == node.addr;
                                     if ui.selectable_label(is_active, format!("{}{}", node.name, rtt_tag)).clicked() {
-                                        apply_relay_preset(&mut self.relay, &mut self.relay_key, &mut self.direct, &node.addr, &node.key);
-                                        self.save_cfg();
-                                        if self.refresh.is_none() {
-                                            self.start_refresh();
-                                        }
+                                        self.switch_relay_node(&node.addr, &node.key, &node.name);
                                     }
                                 }
                                 let probing = self.probe_rx.is_some();
                                 if ui.add_enabled(!probing, egui::Button::new(if probing { "测速中…" } else { "测速优选" })).clicked() {
+                                    self.auto_pick_on_probe = true;
                                     self.probe_rx = Some(relay_probe::spawn_probe(self.relay_nodes.clone()));
                                 }
                             });
@@ -2087,7 +2141,7 @@ fn main() {
         ..Default::default()
     };
     if let Err(e) = eframe::run_native(
-        "lanlink 远程控制 v0.11.0",
+        "lanlink 远程控制 v0.12.0",
         opts,
         Box::new(move |cc| {
             if let Ok(mut guard) = ui_ctx.lock() {
