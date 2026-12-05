@@ -15,6 +15,8 @@ pub mod decode;
 pub mod ffmpeg;
 pub mod source;
 #[cfg(all(windows, feature = "builtin-h264"))]
+pub mod win_dxgi;
+#[cfg(all(windows, feature = "builtin-h264"))]
 pub mod win_gdi;
 
 pub use annexb::{nal, AuSplitter, Nal};

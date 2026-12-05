@@ -311,19 +311,40 @@ pub fn spawn_windows_source(
     let worker = std::thread::Builder::new()
         .name("lanlink-win-enc".to_string())
         .spawn(move || {
-            let cap = match GdiCapturer::new(opts.grab_x, opts.grab_y, opts.width, opts.height, ew, eh) {
-                Ok(c) => c,
+            let mut dxgi = match crate::win_dxgi::DxgiCapturer::new(
+                opts.grab_x,
+                opts.grab_y,
+                opts.width,
+                opts.height,
+                ew,
+                eh,
+            ) {
+                Ok(c) => {
+                    tracing::info!(src_w = opts.width, src_h = opts.height, ew, eh, "Windows 已启用 DXGI Desktop Duplication GPU 采集");
+                    Some(c)
+                }
                 Err(e) => {
-                    tracing::warn!(error = %e, "Windows GDI 抓屏初始化失败");
-                    return;
+                    tracing::info!(error = %e, "DXGI 采集不可用，自动回退 GDI 采集");
+                    None
                 }
             };
+            let mut gdi: Option<GdiCapturer> = None;
+            if dxgi.is_none() {
+                gdi = match GdiCapturer::new(opts.grab_x, opts.grab_y, opts.width, opts.height, ew, eh) {
+                    Ok(c) => Some(c),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "Windows GDI 抓屏初始化失败");
+                        return;
+                    }
+                };
+            }
             let mut yuv = YUVBuffer::new(ew as usize, eh as usize);
             let started = Instant::now();
             let frame_interval = Duration::from_secs_f64(1.0 / fps as f64);
             let mut next_tick = Instant::now();
             let mut first = true;
             let mut fail_logged = false;
+            let mut last_encoded = Instant::now();
 
             while !stop_bg.load(Ordering::Relaxed) {
                 let now = Instant::now();
@@ -341,21 +362,64 @@ pub fn spawn_windows_source(
                     continue;
                 }
 
-                let bgra = match cap.capture() {
-                    Ok(b) => {
-                        fail_logged = false;
-                        b
-                    }
-                    Err(e) => {
-                        if !fail_logged {
-                            tracing::warn!(error = %e, "Windows GDI 抓屏失败，等待桌面恢复");
-                            fail_logged = true;
+                let mut idle_skip = false;
+                if let Some(ref mut dc) = dxgi {
+                    match dc.capture(16) {
+                        Ok(crate::win_dxgi::DxgiFrame::Updated(b)) => {
+                            fail_logged = false;
+                            yuv.read_bgra8(BgraSliceU8::new(b, (ew as usize, eh as usize)));
                         }
-                        std::thread::sleep(Duration::from_millis(100));
-                        continue;
+                        Ok(crate::win_dxgi::DxgiFrame::Unchanged) => {
+                            // 静止画面每 1 秒仍允许 GDI/心跳保活，否则直接跳过 CPU 编码
+                            if !first && last_encoded.elapsed() < Duration::from_secs(1) {
+                                idle_skip = true;
+                            } else {
+                                if gdi.is_none() {
+                                    gdi = GdiCapturer::new(opts.grab_x, opts.grab_y, opts.width, opts.height, ew, eh).ok();
+                                }
+                                if let Some(ref gc) = gdi {
+                                    if let Ok(b) = gc.capture() {
+                                        yuv.read_bgra8(BgraSliceU8::new(b, (ew as usize, eh as usize)));
+                                    } else {
+                                        idle_skip = true;
+                                    }
+                                } else {
+                                    idle_skip = true;
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "DXGI 采集异常，切换 GDI 回退");
+                            dxgi = None;
+                            if gdi.is_none() {
+                                gdi = GdiCapturer::new(opts.grab_x, opts.grab_y, opts.width, opts.height, ew, eh).ok();
+                            }
+                            idle_skip = true;
+                        }
                     }
-                };
-                yuv.read_bgra8(BgraSliceU8::new(bgra, (ew as usize, eh as usize)));
+                } else if let Some(ref gc) = gdi {
+                    match gc.capture() {
+                        Ok(b) => {
+                            fail_logged = false;
+                            yuv.read_bgra8(BgraSliceU8::new(b, (ew as usize, eh as usize)));
+                        }
+                        Err(e) => {
+                            if !fail_logged {
+                                tracing::warn!(error = %e, "Windows GDI 抓屏失败，等待桌面恢复");
+                                fail_logged = true;
+                            }
+                            std::thread::sleep(Duration::from_millis(100));
+                            continue;
+                        }
+                    }
+                } else {
+                    break;
+                }
+
+                if idle_skip {
+                    continue;
+                }
+                last_encoded = Instant::now();
                 if first {
                     encoder.force_intra_frame();
                     first = false;

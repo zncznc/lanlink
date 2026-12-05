@@ -26,6 +26,8 @@ struct Args {
     no_list: bool,
     /// 公网中继访问密钥（或环境变量 `LANLINK_RELAY_KEY`）。
     relay_key: Option<String>,
+    /// 可选 UDP STUN 公网端点反射监听地址（用于 P2P 打洞探测，如 `0.0.0.0:8443`）。
+    udp_stun: Option<String>,
 }
 
 fn parse_args() -> Result<Args> {
@@ -37,6 +39,7 @@ fn parse_args() -> Result<Args> {
     let mut list = false;
     let mut forget = None;
     let mut no_list = false;
+    let mut udp_stun = None;
     let mut relay_key = std::env::var("LANLINK_RELAY_KEY")
         .ok()
         .map(|s| s.trim().to_string())
@@ -53,6 +56,7 @@ fn parse_args() -> Result<Args> {
             "--list" => list = true,
             "--forget" => forget = it.next(),
             "--no-list" => no_list = true,
+            "--udp-stun" => udp_stun = Some(it.next().unwrap_or_default()),
             "--relay-key" => {
                 relay_key = Some(it.next().unwrap_or_default());
             }
@@ -66,7 +70,7 @@ fn parse_args() -> Result<Args> {
     if bind.is_empty() && tls_bind.is_none() {
         bail!("--bind 需要一个地址，例如 --bind 0.0.0.0:{DEFAULT_PORT}");
     }
-    Ok(Args { bind, tls_bind, tls_cert, tls_key, state, list, forget, no_list, relay_key })
+    Ok(Args { bind, tls_bind, tls_cert, tls_key, state, list, forget, no_list, relay_key, udp_stun })
 }
 
 const HELP: &str = "\
@@ -139,5 +143,14 @@ async fn main() -> Result<()> {
     } else {
         None
     };
+    if let Some(ref udp_addr) = args.udp_stun {
+        let sock = tokio::net::UdpSocket::bind(udp_addr).await?;
+        tracing::info!(addr = %udp_addr, "UDP STUN 公网端点反射已开启（P2P 打洞辅助）");
+        tokio::spawn(async move {
+            if let Err(e) = lanlink_protocol::p2p::serve_udp_stun(sock).await {
+                tracing::warn!(error = %e, "UDP STUN 服务退出");
+            }
+        });
+    }
     server.serve_dual(tcp_l, tls_l).await
 }
