@@ -520,20 +520,10 @@ mod tests {
         let Some((sw, sh)) = primary_screen_size() else {
             return;
         };
-        let opts = CaptureOptions {
-            display: ":0.0".into(),
-            grab_x: 0,
-            grab_y: 0,
-            width: sw,
-            height: sh,
-            fps: 15,
-            max_bitrate_kbps: 2000,
-            quality: crate::ffmpeg::Quality::Fast,
-            scale: 0.5,
-            encoder: crate::ffmpeg::Encoder::X264,
-            draw_mouse: false,
-            chroma: "420".into(),
-        };
+        let mut opts = CaptureOptions::new(":0.0", sw, sh);
+        opts.fps = 15;
+        opts.max_bitrate_kbps = 2000;
+        opts.scale = 0.5;
         let (mut rx, stop, worker) = match spawn_windows_source(opts) {
             Ok(v) => v,
             Err(_) => return,
