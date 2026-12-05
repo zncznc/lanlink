@@ -23,11 +23,12 @@
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod autostart;
 mod local;
 use local::LocalPanel;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -83,7 +84,11 @@ fn apply_relay_preset(
 /// 这条改动的真实含义要说出来：访问口令从此以明文留在 `gui.json` 里，
 /// 任何能读这个文件的人都能连走内网被控端。Linux 下建 0600，Windows 靠用户档保护。
 /// 不想留就把"记住这条口令"取消，或删掉这个文件。
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct GuiConfig {
     #[serde(default)]
     relay: String,
@@ -100,6 +105,23 @@ struct GuiConfig {
     remember_pw: bool,
     #[serde(default)]
     password: String,
+    /// 关闭主窗口时最小化到后台托盘常驻（默认开启）。
+    #[serde(default = "default_true")]
+    background_resident: bool,
+}
+
+impl Default for GuiConfig {
+    fn default() -> Self {
+        Self {
+            relay: String::new(),
+            relay_key: String::new(),
+            device: String::new(),
+            direct: String::new(),
+            remember_pw: false,
+            password: String::new(),
+            background_resident: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -148,6 +170,10 @@ pub struct App {
     local_next: std::time::Instant,
     /// 第二个实例被双击起来时竖起的旗子（由后台线程写、主线程读）。
     relaunch: Arc<AtomicBool>,
+    tray_quit: Arc<AtomicBool>,
+    autostart: bool,
+    background_resident: bool,
+    quit_requested: bool,
     /// 最近一次启动的子进程：秒退就必须当场说出口（并把它的输出留在盘上）。
     child: Option<(std::process::Child, std::time::Instant, PathBuf)>,
     /// 这条子进程是「独立终端窗口」还是一条桌面会话。**收尾的话不一样**：终端模式下
@@ -160,7 +186,7 @@ pub struct App {
 }
 
 impl App {
-    fn new(relaunch: Arc<AtomicBool>) -> Self {
+    fn new(relaunch: Arc<AtomicBool>, tray_quit: Arc<AtomicBool>) -> Self {
         let cfg_path = config_path();
         let cfg = load_cfg(&cfg_path);
         let (relay, relay_key) =
@@ -190,6 +216,10 @@ impl App {
             local: LocalPanel::new(),
             local_next: std::time::Instant::now(),
             relaunch,
+            tray_quit,
+            autostart: autostart::is_autostart_enabled(),
+            background_resident: cfg.background_resident,
+            quit_requested: false,
             child: None,
             child_term: false,
             refresh: None,
@@ -233,6 +263,7 @@ impl App {
             // 只有勾了才落盘；不勾就主动抹掉，不留历史副本。
             remember_pw: self.remember_pw,
             password: if self.remember_pw { self.password.clone() } else { String::new() },
+            background_resident: self.background_resident,
         };
         let _ = std::fs::create_dir_all(Self::cfg_dir());
         let _ = std::fs::write(&self.cfg_path, serde_json::to_string_pretty(&cfg).unwrap_or_default());
@@ -908,8 +939,29 @@ impl eframe::App for App {
         if self.refresh.is_some() {
             root.ctx().request_repaint_after(std::time::Duration::from_millis(100));
         }
-        if self.relaunch.swap(false, Ordering::Relaxed) && self.alert.is_empty() {
-            self.alert = "又有人双击了一次图标 —— 已经有一个面板在跑了，就是这个窗口。\n                两个窗口会各自显示不同的验证码，所以第二个被拒绝启动。".into();
+        if self.tray_quit.swap(false, Ordering::Relaxed) {
+            self.quit_requested = true;
+            root.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        if root.ctx().input(|i| i.viewport().close_requested())
+            && !self.quit_requested
+            && self.background_resident
+        {
+            root.ctx().send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            if cfg!(windows) {
+                root.ctx().send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            } else {
+                root.ctx().send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            }
+            self.status = "已在后台托盘常驻（双击桌面图标或点托盘图标可重新打开）。".to_string();
+        }
+        if self.relaunch.swap(false, Ordering::Relaxed) {
+            root.ctx().send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            root.ctx().send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            root.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
+            if self.alert.is_empty() {
+                self.status = "已唤醒当前后台常驻实例（防止多开）。".to_string();
+            }
         }
 
         // 子进程秒退 = 「点了没反应」的真实形态。必须当场说，而不是等用户去猜。
@@ -985,6 +1037,23 @@ impl eframe::App for App {
                     if ui.selectable_label(self.tab == 1, "本机（被控端）信息").clicked() {
                         self.tab = 1;
                         self.local.reload();
+                    }
+                    ui.separator();
+                    if ui.checkbox(&mut self.autostart, "开机自启").changed() {
+                        match autostart::set_autostart(self.autostart) {
+                            Ok(msg) => self.status = msg,
+                            Err(e) => {
+                                self.autostart = autostart::is_autostart_enabled();
+                                self.alert = e;
+                            }
+                        }
+                    }
+                    if ui.checkbox(&mut self.background_resident, "后台常驻").changed() {
+                        self.save_cfg();
+                    }
+                    if ui.button("彻底退出").clicked() {
+                        self.quit_requested = true;
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                 });
                 ui.separator();
@@ -1303,7 +1372,7 @@ fn dry_run() -> Option<i32> {
             _ => i += 1,
         }
     }
-    let mut app = App::new(Arc::new(AtomicBool::new(false)));
+    let mut app = App::new(Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
     if !direct.is_empty() { app.direct = direct; }
     if !relay.is_empty() { app.relay = relay; }
     if !device.is_empty() { app.device = device; }
@@ -1340,11 +1409,16 @@ fn main() {
     // 单实例：同一台机器开两个面板，旧的那个会挂着**已作废的验证码**继续显示，
     // 坐在屏幕前的人就会把废码念给你 —— 这不是难看，是让人白跑一趟。
     let relaunch = Arc::new(AtomicBool::new(false));
+    let tray_quit = Arc::new(AtomicBool::new(false));
+    let ui_ctx = Arc::new(Mutex::new(None));
     match local::acquire_single_instance() {
-        Some(listener) => local::watch_relaunch(listener, relaunch.clone()),
+        Some(listener) => {
+            local::watch_relaunch_with_ctx(listener, relaunch.clone(), ui_ctx.clone());
+            autostart::spawn_tray(relaunch.clone(), tray_quit.clone(), ui_ctx.clone());
+        }
         None => {
             note_error("已有一个面板在运行 —— 本次启动退出（避免两个窗口显示不同的验证码）。");
-            eprintln!("已有一个 lanlink 面板在运行，请在任务栏里找到它。");
+            eprintln!("已有一个 lanlink 面板在运行，已自动唤醒主窗口。");
             return;
         }
     }
@@ -1354,14 +1428,26 @@ fn main() {
     std::panic::set_hook(Box::new(|info| {
         note_error(&format!("panic: {info}"));
     }));
+    let bg_start = autostart::launched_in_background();
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([720.0, 520.0])
+        .with_min_inner_size([560.0, 420.0]);
+    if bg_start && cfg!(windows) {
+        viewport = viewport.with_visible(false);
+    }
     let opts = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([720.0, 520.0]).with_min_inner_size([560.0, 420.0]),
+        viewport,
         ..Default::default()
     };
     if let Err(e) = eframe::run_native(
-        "lanlink 内网/互联网远控 v0.4.0",
+        "lanlink 远程控制 v0.5.0",
         opts,
-        Box::new(move |_cc| Ok(Box::new(App::new(relaunch.clone())))),
+        Box::new(move |cc| {
+            if let Ok(mut guard) = ui_ctx.lock() {
+                *guard = Some(cc.egui_ctx.clone());
+            }
+            Ok(Box::new(App::new(relaunch.clone(), tray_quit.clone())))
+        }),
     ) {
         note_error(&format!("启动失败：{e}"));
         // 起不来时留一句能看见的话，比静默退出强。

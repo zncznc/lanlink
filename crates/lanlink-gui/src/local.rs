@@ -51,12 +51,25 @@ pub fn watch_relaunch(
     listener: std::net::TcpListener,
     flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) {
+    watch_relaunch_with_ctx(listener, flag, std::sync::Arc::new(std::sync::Mutex::new(None)));
+}
+
+pub fn watch_relaunch_with_ctx(
+    listener: std::net::TcpListener,
+    flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ui_ctx: std::sync::Arc<std::sync::Mutex<Option<egui::Context>>>,
+) {
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             if let Ok(mut st) = stream {
                 let mut buf = [0u8; 16];
                 let _ = std::io::Read::read(&mut st, &mut buf);
                 flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                if let Ok(guard) = ui_ctx.lock() {
+                    if let Some(c) = guard.as_ref() {
+                        c.request_repaint();
+                    }
+                }
             }
         }
     });
