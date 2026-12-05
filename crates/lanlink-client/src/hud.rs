@@ -71,13 +71,65 @@ fn blend_pixel(dst: u32, fg: u32, alpha: u32) -> u32 {
     (r << 16) | (g << 8) | b
 }
 
-fn fill_rect_alpha(buf: &mut [u32], ww: usize, wh: usize, x0: usize, y0: usize, w: usize, h: usize, rgb: u32, alpha: u32) {
+/// 绘制带圆角的半透明渐进色矩形（用于右下角磨砂悬浮卡）。
+fn fill_rounded_card(
+    buf: &mut [u32],
+    ww: usize,
+    wh: usize,
+    x0: usize,
+    y0: usize,
+    w: usize,
+    h: usize,
+    radius: usize,
+    border_rgb: u32,
+) {
     let x1 = (x0 + w).min(ww);
     let y1 = (y0 + h).min(wh);
+    let r2 = (radius * radius) as isize;
     for y in y0..y1 {
+        let dy_top = y - y0;
+        let dy_bot = y1 - 1 - y;
         let row = y * ww;
+        // 顶部稍亮、底部略深的靛蓝半透明磨砂渐变
+        let t = (dy_top * 24) / h.max(1);
+        let bg_rgb = (0x24u32.saturating_sub(t as u32 / 2) << 16)
+            | (0x2Eu32.saturating_sub(t as u32 / 2) << 8)
+            | 0x4Au32.saturating_sub(t as u32 / 2);
         for x in x0..x1 {
-            buf[row + x] = blend_pixel(buf[row + x], rgb, alpha);
+            let dx_left = x - x0;
+            let dx_right = x1 - 1 - x;
+            let corner_dist2 = if dx_left < radius && dy_top < radius {
+                let cx = (radius - dx_left) as isize;
+                let cy = (radius - dy_top) as isize;
+                cx * cx + cy * cy
+            } else if dx_right < radius && dy_top < radius {
+                let cx = (radius - dx_right) as isize;
+                let cy = (radius - dy_top) as isize;
+                cx * cx + cy * cy
+            } else if dx_left < radius && dy_bot < radius {
+                let cx = (radius - dx_left) as isize;
+                let cy = (radius - dy_bot) as isize;
+                cx * cx + cy * cy
+            } else if dx_right < radius && dy_bot < radius {
+                let cx = (radius - dx_right) as isize;
+                let cy = (radius - dy_bot) as isize;
+                cx * cx + cy * cy
+            } else {
+                0
+            };
+            if corner_dist2 > r2 {
+                continue;
+            }
+            let is_border = dx_left == 0
+                || dx_right == 0
+                || dy_top == 0
+                || dy_bot == 0
+                || (corner_dist2 > (radius.saturating_sub(1) * radius.saturating_sub(1)) as isize);
+            if is_border {
+                buf[row + x] = blend_pixel(buf[row + x], border_rgb, 195);
+            } else {
+                buf[row + x] = blend_pixel(buf[row + x], bg_rgb, 155);
+            }
         }
     }
 }
@@ -108,17 +160,11 @@ fn draw_text_2x(buf: &mut [u32], ww: usize, wh: usize, mut x: usize, y: usize, t
     }
 }
 
-/// 格式化系统当前时分秒（HH:MM:SS，本地时间偏移无外部依赖：按 UTC+8 或标准 UNIX 取余，用于 HUD 显示）。
-pub fn format_hms_utc8() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-        + 8 * 3600;
-    let day_secs = secs % 86400;
-    let h = day_secs / 3600;
-    let m = (day_secs % 3600) / 60;
-    let s = day_secs % 60;
+/// 格式化已建立连接的持续时长（HH:MM:SS）。
+pub fn format_elapsed_hms(elapsed_secs: u64) -> String {
+    let h = elapsed_secs / 3600;
+    let m = (elapsed_secs % 3600) / 60;
+    let s = elapsed_secs % 60;
     format!("{h:02}:{m:02}:{s:02}")
 }
 
@@ -156,7 +202,7 @@ pub fn draw_bottom_right_hud(buf: &mut [u32], ww: u32, wh: u32, d: &HudData<'_>)
         format!("{:.0}", d.fps)
     };
 
-    let line1 = format!("{} | {}", d.protocol, d.time_str);
+    let line1 = format!("{} | UP {}", d.protocol, d.time_str);
     let line2 = format!("{}x{} | {} FPS | {}", d.res_w, d.res_h, fps_str, rate);
     let line3 = match d.jitter_msg {
         Some(warn_txt) => format!("RTT {} | LOSS {:.1}% | ! {}", rtt, d.loss_pct, warn_txt),
@@ -164,9 +210,9 @@ pub fn draw_bottom_right_hud(buf: &mut [u32], ww: u32, wh: u32, d: &HudData<'_>)
     };
 
     let max_chars = line1.len().max(line2.len()).max(line3.len());
-    let pad_x = 12usize;
+    let pad_x = 14usize;
     let pad_y = 10usize;
-    let card_w = (max_chars * 12 + pad_x * 2).max(240);
+    let card_w = (max_chars * 12 + pad_x * 2 + 12).max(252);
     let card_h = 3 * 14 + 2 * 8 + pad_y * 2;
     let margin = 14usize;
 
@@ -177,17 +223,22 @@ pub fn draw_bottom_right_hud(buf: &mut [u32], ww: u32, wh: u32, d: &HudData<'_>)
     let x0 = ww_u - card_w - margin;
     let y0 = wh_u - card_h - margin;
 
-    // 半透明深色底 + 1px 描边
-    fill_rect_alpha(buf, ww_u, wh_u, x0, y0, card_w, card_h, 0x0012_161E, 165);
-    let border_rgb = if d.jitter_msg.is_some() { 0x00FF_6B4A } else { 0x0048_78B8 };
-    fill_rect_alpha(buf, ww_u, wh_u, x0, y0, card_w, 1, border_rgb, 210);
-    fill_rect_alpha(buf, ww_u, wh_u, x0, y0 + card_h - 1, card_w, 1, border_rgb, 210);
-    fill_rect_alpha(buf, ww_u, wh_u, x0, y0, 1, card_h, border_rgb, 210);
-    fill_rect_alpha(buf, ww_u, wh_u, x0 + card_w - 1, y0, 1, card_h, border_rgb, 210);
+    // 靛蓝半透明圆角磨砂悬浮卡
+    let border_rgb = if d.jitter_msg.is_some() { 0x00FF_7A59 } else { 0x006A_82C8 };
+    fill_rounded_card(buf, ww_u, wh_u, x0, y0, card_w, card_h, 8, border_rgb);
 
-    draw_text_2x(buf, ww_u, wh_u, x0 + pad_x, y0 + pad_y, &line1, 0x009C_C2FF);
-    draw_text_2x(buf, ww_u, wh_u, x0 + pad_x, y0 + pad_y + 22, &line2, 0x00F0_F4FA);
-    let c3 = if d.jitter_msg.is_some() { 0x00FF_AA55 } else { 0x00A6_E3A1 };
+    // 左上角在线状态小圆点
+    let dot_rgb = if d.jitter_msg.is_some() { 0x00FF_AA55 } else { 0x0046_D38A };
+    for dy in 0..6usize {
+        let row = (y0 + pad_y + 4 + dy) * ww_u;
+        for dx in 0..6usize {
+            buf[row + x0 + pad_x + dx] = dot_rgb;
+        }
+    }
+
+    draw_text_2x(buf, ww_u, wh_u, x0 + pad_x + 12, y0 + pad_y, &line1, 0x00B8_CCFF);
+    draw_text_2x(buf, ww_u, wh_u, x0 + pad_x, y0 + pad_y + 22, &line2, 0x00F4_F7FF);
+    let c3 = if d.jitter_msg.is_some() { 0x00FF_B266 } else { 0x009E_E6B8 };
     draw_text_2x(buf, ww_u, wh_u, x0 + pad_x, y0 + pad_y + 44, &line3, c3);
 }
 
@@ -236,5 +287,12 @@ mod tests {
         };
         draw_bottom_right_hud(&mut buf, 100, 100, &data);
         assert!(buf.iter().all(|&p| p == 0x0010_1010));
+    }
+
+    #[test]
+    fn formats_connected_elapsed_hms() {
+        assert_eq!(format_elapsed_hms(0), "00:00:00");
+        assert_eq!(format_elapsed_hms(65), "00:01:05");
+        assert_eq!(format_elapsed_hms(3661), "01:01:01");
     }
 }

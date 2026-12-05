@@ -159,6 +159,8 @@ struct App {
     cur_scale: f32,
     /// 高延迟链路（RTT > 150ms）是否已自动下调清晰度以消除 TCP 缓冲堆积。
     auto_adapted_rtt: bool,
+    /// 建立远程连接的时间戳（用于右下角 HUD 显示持续时长）。
+    connected_at: std::time::Instant,
     /// GUI 写入的热切换控制文件（`LANLINK_LIVE_CTRL_FILE`）。
     hot_ctrl_path: Option<PathBuf>,
     last_hot_check: std::time::Instant,
@@ -197,6 +199,7 @@ impl App {
             cur_fps: 30,
             cur_scale: 1.0,
             auto_adapted_rtt: false,
+            connected_at: std::time::Instant::now(),
             hot_ctrl_path: std::env::var_os("LANLINK_LIVE_CTRL_FILE").map(PathBuf::from),
             last_hot_check: std::time::Instant::now(),
             input_sent: 0,
@@ -368,7 +371,7 @@ impl App {
             } else {
                 self.overlay.protocol.as_str()
             };
-            let tstr = crate::hud::format_hms_utc8();
+            let tstr = crate::hud::format_elapsed_hms(self.connected_at.elapsed().as_secs());
             let rtt_ms = (self.overlay.rtt_samples > 0)
                 .then_some(self.overlay.rtt_local_us as f64 / 1000.0);
             let hud = crate::hud::HudData {
