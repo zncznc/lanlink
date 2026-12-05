@@ -264,6 +264,15 @@ impl Drop for GdiCapturer {
     }
 }
 
+/// 按输出分辨率和帧率推算 Auto 档默认目标码率（bps），保证 1080p@30fps 清晰流畅。
+pub fn recommended_bitrate_bps(width: u32, height: u32, fps: u32) -> u32 {
+    let pixels = (width as u64).saturating_mul(height as u64);
+    let ref_pixels = 1920u64 * 1080u64;
+    let base_bps = (8_000_000u64.saturating_mul(pixels) / ref_pixels).clamp(2_000_000, 16_000_000);
+    let fps_scaled = base_bps.saturating_mul((fps as u64).max(15)) / 30;
+    fps_scaled.clamp(2_000_000, 20_000_000) as u32
+}
+
 /// 启动 Windows GDI 抓屏 + 内置 OpenH264 编码线程，持续产出 Annex-B AU。
 pub fn spawn_windows_source(
     opts: CaptureOptions,
@@ -276,9 +285,10 @@ pub fn spawn_windows_source(
     let bps = if opts.max_bitrate_kbps > 0 {
         opts.max_bitrate_kbps.saturating_mul(1000)
     } else {
-        4_000_000
+        recommended_bitrate_bps(ew, eh, fps)
     };
 
+    let gop = (fps * 2).max(15);
     let cfg = EncoderConfig::new()
         .bitrate(BitRate::from_bps(bps))
         .max_frame_rate(FrameRate::from_hz(fps as f32))
@@ -286,7 +296,7 @@ pub fn spawn_windows_source(
         .rate_control_mode(RateControlMode::Bitrate)
         .skip_frames(false)
         .sps_pps_strategy(SpsPpsStrategy::ConstantId)
-        .intra_frame_period(IntraFramePeriod::from_num_frames(ffmpeg::gop_for(fps)))
+        .intra_frame_period(IntraFramePeriod::from_num_frames(gop))
         .profile(Profile::Baseline)
         .level(Level::Level_5_2);
 
@@ -321,7 +331,10 @@ pub fn spawn_windows_source(
                     std::thread::sleep((next_tick - now).min(Duration::from_millis(50)));
                     continue;
                 }
-                next_tick = now + frame_interval;
+                next_tick += frame_interval;
+                if next_tick + frame_interval < now {
+                    next_tick = now;
+                }
 
                 let bgra = match cap.capture() {
                     Ok(b) => {
@@ -423,5 +436,13 @@ mod tests {
         let bot = ((h * 3 / 4) * w + w / 2) * 4;
         assert!(rgba[top] > 200 && rgba[top + 2] < 50, "上半屏应为红色，实际 RGBA={:?}", &rgba[top..top + 4]);
         assert!(rgba[bot + 2] > 200 && rgba[bot] < 50, "下半屏应为蓝色，实际 RGBA={:?}", &rgba[bot..bot + 4]);
+    }
+
+    #[test]
+    fn recommended_bitrate_scales_for_1080p30() {
+        assert_eq!(recommended_bitrate_bps(1920, 1080, 30), 8_000_000);
+        assert_eq!(recommended_bitrate_bps(1920, 1080, 60), 16_000_000);
+        assert!(recommended_bitrate_bps(1280, 720, 30) >= 3_000_000);
+        assert_eq!(recommended_bitrate_bps(640, 360, 15), 2_000_000);
     }
 }
