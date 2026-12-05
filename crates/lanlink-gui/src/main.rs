@@ -24,6 +24,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod autostart;
+mod lan_probe;
 mod local;
 mod relay_probe;
 use local::LocalPanel;
@@ -137,6 +138,9 @@ struct GuiConfig {
     /// 已配置的多 VPS 中继节点列表（用于启动测速优选与热切换）。
     #[serde(default)]
     relay_nodes: Vec<relay_probe::RelayNode>,
+    /// 最近/常用连接记录（含内网地址，支持自动局域网直连）。
+    #[serde(default)]
+    saved_peers: Vec<lan_probe::SavedPeer>,
 }
 
 impl Default for GuiConfig {
@@ -150,6 +154,7 @@ impl Default for GuiConfig {
             password: String::new(),
             background_resident: true,
             relay_nodes: Vec::new(),
+            saved_peers: Vec::new(),
         }
     }
 }
@@ -214,6 +219,7 @@ pub struct App {
     /// 而按这个按钮的时刻恰恰是「地址可能还没填对」的时候。
     refresh: Option<RefreshJob>,
     relay_nodes: Vec<relay_probe::RelayNode>,
+    saved_peers: Vec<lan_probe::SavedPeer>,
     probe_rx: Option<Receiver<Vec<relay_probe::ProbeResult>>>,
     probe_results: Vec<relay_probe::ProbeResult>,
     show_add_node: bool,
@@ -267,6 +273,7 @@ impl App {
             child_term: false,
             refresh: None,
             relay_nodes,
+            saved_peers: cfg.saved_peers,
             probe_rx,
             probe_results: Vec::new(),
             show_add_node: false,
@@ -276,17 +283,25 @@ impl App {
         }
     }
 
-    /// 配置目录：Windows 用 %LOCALAPPDATA%\lanlink，其它平台用 ~/.config/lanlink。
+    /// 配置目录：Windows 下若存在 D:\ 则优先使用 D:\lanlink（避免写入 C 盘），否则用 %LOCALAPPDATA%\lanlink；其它平台用 ~/.config/lanlink。
     fn cfg_dir() -> PathBuf {
         #[cfg(windows)]
-        let base = std::env::var("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| std::env::home_dir().unwrap_or_default().join("AppData"));
+        {
+            if Path::new(r"D:\").exists() {
+                return PathBuf::from(r"D:\lanlink");
+            }
+            let base = std::env::var("LOCALAPPDATA")
+                .map(PathBuf::from)
+                .unwrap_or_else(|_| std::env::home_dir().unwrap_or_default().join("AppData"));
+            return base.join("lanlink");
+        }
         #[cfg(not(windows))]
-        let base = std::env::var("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| std::env::home_dir().unwrap_or_default().join(".config"));
-        base.join("lanlink")
+        {
+            let base = std::env::var("XDG_CONFIG_HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|_| std::env::home_dir().unwrap_or_default().join(".config"));
+            base.join("lanlink")
+        }
     }
 
     /// 控制端二进制：优先取 GUI 旁边的同名文件（安装包形态），其次取构建目录。
@@ -315,6 +330,7 @@ impl App {
             password: if self.remember_pw { self.password.clone() } else { String::new() },
             background_resident: self.background_resident,
             relay_nodes: self.relay_nodes.clone(),
+            saved_peers: self.saved_peers.clone(),
         };
         let _ = std::fs::create_dir_all(Self::cfg_dir());
         let _ = std::fs::write(&self.cfg_path, serde_json::to_string_pretty(&cfg).unwrap_or_default());
@@ -561,14 +577,34 @@ impl App {
             self.status = "找不到 lanlink-client —— 请把它和面板放在同一目录。".into();
             return;
         };
+        let saved_direct = self.direct.clone();
+        let mut auto_lan_msg: Option<String> = None;
+        if self.direct.trim().is_empty() && !self.device.trim().is_empty() {
+            if let lan_probe::RouteDecision::LanDirect(lan) = lan_probe::choose_connection_route(
+                "",
+                &self.device,
+                &self.saved_peers,
+                lan_probe::probe_lan_reachable,
+            ) {
+                self.direct = lan.clone();
+                auto_lan_msg = Some(format!("检测到目标位于局域网 ({lan})，已自动免中转走加密内网直连"));
+            }
+        }
         // 表单没填全必须有显眼回应：旧版只改底部小字，用户报「点了没反应」。
         let args = match self.prepare(mode.clone()) {
-            Ok(a) => a,
+            Ok(a) => {
+                self.direct = saved_direct;
+                a
+            }
             Err(msg) => {
+                self.direct = saved_direct;
                 self.alert = msg;
                 return;
             }
         };
+        if let Some(m) = auto_lan_msg {
+            self.push_log(m);
+        }
         let shown = sanitize(&args);
         // 子进程的输出**必须留盘**：改成 GUI 子系统后它没有控制台，
         // 不接住就永远看不到它为什么没起窗。
@@ -596,6 +632,9 @@ impl App {
         if !self.relay_key.trim().is_empty() {
             cmd.env("LANLINK_RELAY_KEY", self.relay_key.trim());
         }
+        let ctrl_file = Self::cfg_dir().join("live-video.json");
+        let _ = std::fs::remove_file(&ctrl_file);
+        cmd.env("LANLINK_LIVE_CTRL_FILE", &ctrl_file);
         apply_creation_flags(&mut cmd, &mode);
         if redirects_stdout(&mode) {
             // 先清空再以 append(true) 打开：Windows 下 stdout/stderr 共用非 append 句柄
@@ -621,6 +660,21 @@ impl App {
         match cmd.spawn() {
             Ok(child) => {
                 let pid = child.id();
+                let dev_name = self
+                    .devices
+                    .iter()
+                    .find(|d| d.id == self.device.trim())
+                    .map(|d| d.name.clone())
+                    .unwrap_or_default();
+                lan_probe::upsert_saved_peer(
+                    &mut self.saved_peers,
+                    lan_probe::SavedPeer {
+                        device_id: self.device.trim().to_string(),
+                        name: dev_name,
+                        lan_addr: self.direct.trim().to_string(),
+                        os_user: self.os_user.trim().to_string(),
+                    },
+                );
                 self.save_cfg();
                 let program = match &host {
                     TermHost::Direct => client
@@ -1115,15 +1169,15 @@ impl eframe::App for App {
                     // 切页签**不清 alert**：刷新失败的红字是在这一页发起的，切过去看就该还在
                     // （真机踩过：清了以后状态栏那句「原因见上面那行红字」指向一行不存在的字）。
                     // 提示由「我知道了」显式关掉。
-                    if ui.selectable_label(self.tab == 0, "远程控制").clicked() {
+                    if ui.selectable_label(self.tab == 0, "🖥 远程控制").clicked() {
                         self.tab = 0;
                     }
-                    if ui.selectable_label(self.tab == 1, "本机（被控端）信息").clicked() {
+                    if ui.selectable_label(self.tab == 1, "📡 本机（被控端）信息").clicked() {
                         self.tab = 1;
                         self.local.reload();
                     }
                     ui.separator();
-                    if ui.checkbox(&mut self.autostart, "开机自启").changed() {
+                    if ui.checkbox(&mut self.autostart, "⚙ 开机自启").changed() {
                         match autostart::set_autostart(self.autostart) {
                             Ok(msg) => self.status = msg,
                             Err(e) => {
@@ -1132,10 +1186,10 @@ impl eframe::App for App {
                             }
                         }
                     }
-                    if ui.checkbox(&mut self.background_resident, "后台常驻").changed() {
+                    if ui.checkbox(&mut self.background_resident, "🖴 后台常驻").changed() {
                         self.save_cfg();
                     }
-                    if ui.button("彻底退出").clicked() {
+                    if ui.button("⏻ 彻底退出").clicked() {
                         self.quit_requested = true;
                         ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                     }
@@ -1179,6 +1233,68 @@ impl eframe::App for App {
                     let relay_key = self.relay_key.clone();
                     self.local.ui(ui, &relay, &relay_key);
                     return;
+                }
+
+                if self.child.is_some() && !self.child_term {
+                    ui.group(|ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.strong("⚡ 远程进行中 · 热切换控制");
+                            ui.separator();
+                            ui.label("分辨率：");
+                            for (label, s) in [("原画100%", "1.0"), ("高清75%", "0.75"), ("流畅50%", "0.5")] {
+                                if ui.button(label).clicked() {
+                                    let payload = format!(r#"{{"scale":{s}}}"#);
+                                    let _ = std::fs::write(Self::cfg_dir().join("live-video.json"), payload);
+                                    self.scale = s.to_string();
+                                    self.status = format!("已热切换分辨率比例为 {label}");
+                                }
+                            }
+                            ui.separator();
+                            ui.label("帧率：");
+                            for f in [15u32, 24, 30, 60] {
+                                if ui.button(format!("{f}fps")).clicked() {
+                                    let payload = format!(r#"{{"fps":{f}}}"#);
+                                    let _ = std::fs::write(Self::cfg_dir().join("live-video.json"), payload);
+                                    self.fps = f.to_string();
+                                    self.status = format!("已热切换目标帧率为 {f} fps");
+                                }
+                            }
+                        });
+                        if !self.relay_nodes.is_empty() {
+                            let mut switch_to: Option<relay_probe::RelayNode> = None;
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label("热切中转：");
+                                for node in &self.relay_nodes {
+                                    let cur = relay_probe::normalize_relay_addr(&self.relay) == node.addr;
+                                    if ui.selectable_label(cur, format!("⇄ {}", node.name)).clicked() && !cur {
+                                        switch_to = Some(node.clone());
+                                    }
+                                }
+                                if ui.button("■ 断开远程").clicked() {
+                                    if let Some((mut ch, _, _)) = self.child.take() {
+                                        let _ = ch.kill();
+                                    }
+                                    self.status = "已主动断开当前远程会话。".to_string();
+                                }
+                            });
+                            if let Some(node) = switch_to {
+                                if let Some((mut ch, _, _)) = self.child.take() {
+                                    let _ = ch.kill();
+                                }
+                                apply_relay_preset(
+                                    &mut self.relay,
+                                    &mut self.relay_key,
+                                    &mut self.direct,
+                                    &node.addr,
+                                    &node.key,
+                                );
+                                self.save_cfg();
+                                self.launch(Mode::Desktop);
+                                self.status = format!("已切换中继节点至 {} 并重连…", node.name);
+                            }
+                        }
+                    });
+                    ui.add_space(4.0);
                 }
 
                 ui.group(|ui| {
@@ -1332,6 +1448,37 @@ impl eframe::App for App {
                         }
                     });
                 });
+
+                if !self.saved_peers.is_empty() {
+                    ui.add_space(6.0);
+                    ui.group(|ui| {
+                        ui.label("📜 最近连接记录（点击填入；局域网可达时自动免中转直连）");
+                        let peers_snap = self.saved_peers.clone();
+                        for p in peers_snap {
+                            let label = if p.name.is_empty() {
+                                if p.lan_addr.is_empty() {
+                                    p.device_id.clone()
+                                } else {
+                                    format!("{} (内网 {})", p.device_id, p.lan_addr)
+                                }
+                            } else if p.lan_addr.is_empty() {
+                                format!("{} ({})", p.name, p.device_id)
+                            } else {
+                                format!("{} ({} · 内网 {})", p.name, p.device_id, p.lan_addr)
+                            };
+                            if ui.selectable_label(self.device.trim() == p.device_id, label).clicked() {
+                                if !p.device_id.is_empty() {
+                                    self.device = p.device_id;
+                                }
+                                if !p.os_user.is_empty() {
+                                    self.os_user = p.os_user;
+                                }
+                                self.direct.clear();
+                                self.status = "已载入连接记录（启动时将自动判断局域网直连或走中继）。".to_string();
+                            }
+                        }
+                    });
+                }
 
                 ui.add_space(6.0);
                 ui.group(|ui| {
@@ -1574,7 +1721,7 @@ fn main() {
         ..Default::default()
     };
     if let Err(e) = eframe::run_native(
-        "lanlink 远程控制 v0.7.0",
+        "lanlink 远程控制 v0.8.0",
         opts,
         Box::new(move |cc| {
             if let Ok(mut guard) = ui_ctx.lock() {

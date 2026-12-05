@@ -24,6 +24,7 @@
 //! 在麒麟 V10 的自研桌面（UKUI/openKylin）上也最不容易出意外。
 
 use std::num::NonZeroU32;
+use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
@@ -35,7 +36,7 @@ use crate::input::{fit_rect, key_action, key_messages, line_units, norm_point, v
                   Rect, WheelAccum};
 use crate::session::{Live, Phase};
 use crate::watch::{Frame, WatchStats, WatchStatsSnapshot};
-use lanlink_protocol::msg::{C2H, MouseButton as ProtoButton};
+use lanlink_protocol::msg::{C2H, MouseButton as ProtoButton, Quality, VideoSet};
 use winit::application::ApplicationHandler;
 use winit::event::{DeviceEvent, ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, DeviceEvents, EventLoop};
@@ -153,6 +154,12 @@ struct App {
     capture_start: bool,
     /// 右下角透明性能监控浮窗开关（F9 切换）。
     hud_enabled: bool,
+    /// 当前热切换帧率与缩放比例。
+    cur_fps: u32,
+    cur_scale: f32,
+    /// GUI 写入的热切换控制文件（`LANLINK_LIVE_CTRL_FILE`）。
+    hot_ctrl_path: Option<PathBuf>,
+    last_hot_check: std::time::Instant,
     /// 上报了多少条键鼠消息（收工时的证据数字）。
     input_sent: u64,
 }
@@ -185,7 +192,45 @@ impl App {
             capture: crate::capture::CaptureCtl::new(),
             capture_start,
             hud_enabled: true,
+            cur_fps: 30,
+            cur_scale: 1.0,
+            hot_ctrl_path: std::env::var_os("LANLINK_LIVE_CTRL_FILE").map(PathBuf::from),
+            last_hot_check: std::time::Instant::now(),
             input_sent: 0,
+        }
+    }
+
+    fn apply_live_video(&mut self, fps: Option<u32>, scale: Option<f32>) {
+        if let Some(f) = fps {
+            self.cur_fps = f.clamp(5, 60);
+        }
+        if let Some(s) = scale {
+            self.cur_scale = s.clamp(0.25, 1.0);
+        }
+        self.send_input(C2H::VideoSet(VideoSet {
+            quality: Quality::Keep,
+            max_bitrate_kbps: 0,
+            fps: fps.unwrap_or(0),
+            scale: scale.unwrap_or(0.0),
+            chroma: "420".into(),
+            encoder: "auto".into(),
+        }));
+    }
+
+    fn poll_hot_ctrl(&mut self) {
+        if self.last_hot_check.elapsed() < std::time::Duration::from_millis(400) {
+            return;
+        }
+        self.last_hot_check = std::time::Instant::now();
+        let Some(ref path) = self.hot_ctrl_path else { return };
+        let Ok(raw) = std::fs::read_to_string(path) else { return };
+        let _ = std::fs::remove_file(path);
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+            let fps = v.get("fps").and_then(|x| x.as_u64()).map(|x| x as u32);
+            let scale = v.get("scale").and_then(|x| x.as_f64()).map(|x| x as f32);
+            if fps.is_some() || scale.is_some() {
+                self.apply_live_video(fps, scale);
+            }
         }
     }
 
@@ -561,6 +606,33 @@ impl ApplicationHandler for App {
                     }
                     return;
                 }
+                if event.state == ElementState::Pressed && !event.repeat && self.mods.ctrl && self.mods.alt {
+                    match event.physical_key {
+                        PhysicalKey::Code(KeyCode::Digit1) => {
+                            self.apply_live_video(None, Some(1.0));
+                            return;
+                        }
+                        PhysicalKey::Code(KeyCode::Digit2) => {
+                            self.apply_live_video(None, Some(0.75));
+                            return;
+                        }
+                        PhysicalKey::Code(KeyCode::Digit3) => {
+                            self.apply_live_video(None, Some(0.5));
+                            return;
+                        }
+                        PhysicalKey::Code(KeyCode::KeyF) => {
+                            let next = match self.cur_fps {
+                                30 => 60,
+                                60 => 15,
+                                15 => 24,
+                                _ => 30,
+                            };
+                            self.apply_live_video(Some(next), None);
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
                 let vk = match event.physical_key {
                     PhysicalKey::Code(c) => vk_from_key(c),
                     PhysicalKey::Unidentified(_) => None,
@@ -603,6 +675,7 @@ impl ApplicationHandler for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.poll_hot_ctrl();
         // 会话槽说「不再重连了」：窗口没有画面来源，留着只是个冻住的图。
         // 关窗而不是挂着，是为了让脚本拿到一个确定的退出（退出码由 main 决定）。
         if self.live.phase() == Phase::Finished {
