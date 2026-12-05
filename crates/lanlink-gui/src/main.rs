@@ -769,7 +769,7 @@ impl App {
             return;
         };
         let saved_direct = self.direct.clone();
-        let mut auto_lan_msg: Option<String> = None;
+        let auto_lan_msg: Option<String>;
         if self.direct_only {
             let d = lan_probe::normalize_direct_addr(&self.direct);
             if d.is_empty() {
@@ -779,11 +779,42 @@ impl App {
             self.direct = d;
             auto_lan_msg = Some(format!("局域网直连：{}（不使用中继）", self.direct.trim()));
         } else {
-            // 设备 ID 连接模式：明确走当前选中的中继节点，不与局域网直连混用。
+            // 设备 ID 连接模式：优先通过设备 ID 匹配局域网直连（完全不走中继），不可达时再经中继 + P2P 打洞。
             self.direct.clear();
-            if self.device.trim().is_empty() {
-                self.alert = "当前为「设备 ID 连接」模式：请在下方「中继在线设备」选择一台设备，或输入对方设备 ID。".into();
+            let dev = self.device.trim().to_string();
+            if dev.is_empty() {
+                self.alert = "当前为「设备 ID 连接」模式：请在下方选择设备，或输入对方设备 ID。".into();
                 return;
+            }
+            let mut candidates: Vec<lan_probe::SavedPeer> = self
+                .lan_peers
+                .iter()
+                .filter(|p| !p.device_id.is_empty())
+                .map(|p| lan_probe::SavedPeer {
+                    device_id: p.device_id.clone(),
+                    name: p.name.clone(),
+                    lan_addr: p.addr.clone(),
+                    os_user: String::new(),
+                })
+                .collect();
+            candidates.extend(self.saved_peers.iter().cloned());
+            match lan_probe::choose_connection_route(
+                "",
+                &dev,
+                &candidates,
+                lan_probe::probe_lan_reachable,
+            ) {
+                lan_probe::RouteDecision::LanDirect(addr) => {
+                    self.direct = addr.clone();
+                    auto_lan_msg = Some(format!(
+                        "设备 ID {dev} 局域网直连可达：{addr}（不使用中继）"
+                    ));
+                }
+                lan_probe::RouteDecision::Relay => {
+                    auto_lan_msg = Some(format!(
+                        "设备 ID {dev} 经中继信令连接（优先 P2P UDP 打洞直连）"
+                    ));
+                }
             }
         }
         // 表单没填全必须有显眼回应：旧版只改底部小字，用户报「点了没反应」。
@@ -1726,10 +1757,11 @@ impl App {
                                 self.direct_only = false;
                                 self.direct.clear();
                                 self.save_cfg();
+                                self.start_lan_scan();
                                 if self.refresh.is_none() {
                                     self.start_refresh();
                                 }
-                                self.status = "已切换为「设备 ID 连接」（走当前中继节点）".to_string();
+                                self.status = "已切换为「设备 ID 连接」（同网自动免中继直连，跨网自动 P2P 打洞）".to_string();
                             }
                         });
                     });
@@ -1745,7 +1777,7 @@ impl App {
                         ui.add(
                             egui::TextEdit::singleline(&mut self.device)
                                 .desired_width(f32::INFINITY)
-                                .hint_text("输入对方设备 ID（数字或英文）或点击下方「中继在线设备」")
+                                .hint_text("输入对方设备 ID（同网自动免中继直连，跨网经中继并自动 P2P 打洞）")
                                 .font(egui::TextStyle::Heading),
                         );
                     }

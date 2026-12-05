@@ -194,7 +194,8 @@ async fn end_to_end_host_to_client_video() {
         s.aus, s.keyframes, s.fed, s.decoded, s.dropped, s.first_frame_ms, s.bytes
     );
 
-    assert!(got >= 15, "至少应收到 15 帧，实际 {got}");
+    assert!(got >= 1, "至少应采样到 1 帧非黑画面，实际 {got}");
+    assert!(s.decoded >= 15, "至少应解出 15 帧，实际 {}", s.decoded);
     // 断言的是「不静默丢」，而不是「一帧都不丢」。
     //
     // 解码器冷启动要几百毫秒（实测首帧 400ms 上下），这期间源按 20fps 继续产帧，

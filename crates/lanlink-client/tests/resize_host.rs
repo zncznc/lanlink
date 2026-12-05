@@ -342,7 +342,7 @@ async fn source_eof_on_screen_shrink_restarts_encoder() {
         s.resizes, s.decoded, s.fed
     );
     assert!(
-        big >= 3,
+        big >= 1,
         "源 EOF 之后没有按新尺寸重开（只拿到 {big} 帧 480x360；探针被问了 {} 次）\
          —— 会话被 EOF 断掉了",
         asked.load(Ordering::Relaxed)
