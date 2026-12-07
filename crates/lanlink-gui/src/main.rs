@@ -1576,6 +1576,23 @@ impl App {
                         self.local.start_host(&relay, &key);
                     }
                 });
+                if !local::is_elevated() {
+                    ui.add_space(4.0);
+                    ui.colored_label(
+                        egui::Color32::from_rgb(230, 140, 20),
+                        "⚠ 当前非管理员权限：无法控制提权窗口 / UAC",
+                    );
+                    if ui.small_button("🛡 以管理员身份重启").clicked() {
+                        self.local.stop_host();
+                        match local::relaunch_as_admin() {
+                            Ok(()) => {
+                                self.quit_requested = true;
+                                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
+                            Err(e) => self.alert = e,
+                        }
+                    }
+                }
                     });
                 },
             );
@@ -2179,7 +2196,7 @@ fn main() {
         ..Default::default()
     };
     if let Err(e) = eframe::run_native(
-        "lanlink 远程控制 v0.26.0",
+        "lanlink 远程控制 v0.26.1",
         opts,
         Box::new(move |cc| {
             if let Ok(mut guard) = ui_ctx.lock() {

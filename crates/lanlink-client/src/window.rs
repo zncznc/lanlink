@@ -63,6 +63,8 @@ pub struct Overlay {
     /// 控制端自测的链路往返（微秒）与采样次数（0 = 还没测出来）。
     pub rtt_local_us: u64,
     pub rtt_samples: u64,
+    /// 最近 5 秒内被控端输入是否被 Windows UIPI 拦截（需要管理员运行被控端）。
+    pub uipi_blocked: bool,
     /// 被控端已锁屏 —— 标题上要写明「键鼠已暂停」，否则用户只会觉得「键鼠坏了」。
     pub locked: bool,
     /// 会话阶段（重连中 / 已停止重连）。画面冻住时这是标题上唯一的解释。
@@ -108,6 +110,9 @@ impl Overlay {
         if self.locked {
             // 仅提示当前处于锁屏界面，不再暂停键鼠。
             s.push_str(" · 已锁屏");
+        }
+        if self.uipi_blocked {
+            s.push_str(" · [⚠ 被控端需管理员权限(UIPI)]");
         }
         if let Some(w) = &self.jitter_warn {
             s.push_str(&format!(" · 网络波动({w})"));
@@ -545,6 +550,7 @@ impl App {
             // 没收到过 SystemState 就当作「没锁」：老版本被控端不发这条，
             // 不能因为它不说话就把用户的键鼠标成暂停。
             self.overlay.locked = h.known && h.locked;
+            self.overlay.uipi_blocked = st.recent_uipi_blocked();
             st.take_window_min_rtt_us()
         };
         let rtt_action = win_min_rtt_us.and_then(|us| self.rtt_ctl.observe(us));
@@ -562,6 +568,8 @@ impl App {
         }
         self.overlay.jitter_warn = if !self.overlay.phase.label().is_empty() {
             Some("RECONNECTING".to_string())
+        } else if self.overlay.uipi_blocked {
+            Some("UIPI BLOCKED".to_string())
         } else if self.rtt_ctl.is_congested() {
             Some("HIGH RTT".to_string())
         } else if self.overlay.loss_pct > 3.0 {

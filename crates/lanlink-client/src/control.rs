@@ -127,6 +127,8 @@ pub struct HostStatus {
     rtt_local_us: AtomicU64,
     /// 本 1 秒窗口内观测到的最小 RTT（微秒；0 表示尚未采样，真实样本存 `us.max(1)`）。
     rtt_window_min_us: AtomicU64,
+    /// 最近一次收到被控端 UIPI / SendInput 拒绝的 UNIX 秒时间戳（0 = 无）。
+    last_uipi_error_s: AtomicU64,
     /// 量到过多少次。0 = 还没测出来（标题上就不显示，免得写个假 0.0ms）。
     rtt_samples: AtomicU64,
     /// 收到多少条 `Metrics`。
@@ -207,6 +209,27 @@ impl HostStatus {
     pub fn take_window_min_rtt_us(&self) -> Option<u64> {
         let v = self.rtt_window_min_us.swap(0, Ordering::Relaxed);
         (v > 0).then_some(v)
+    }
+
+    fn note_uipi_error(&self) {
+        let now_s = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        self.last_uipi_error_s.store(now_s, Ordering::Relaxed);
+    }
+
+    /// 最近 5 秒内是否触发过被控端 UIPI（非管理员权限拦截）错误。
+    pub fn recent_uipi_blocked(&self) -> bool {
+        let ts = self.last_uipi_error_s.load(Ordering::Relaxed);
+        if ts == 0 {
+            return false;
+        }
+        let now_s = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        now_s.saturating_sub(ts) <= 5
     }
 
     /// 返回 `Some(变了没)`：第一次收到也算「变了」（要打一行日志）。
@@ -464,6 +487,9 @@ impl ControlLink {
                             FrameKind::Json => match f.decode_json::<H2C>() {
                                 Ok(H2C::InputError { message }) => {
                                     st.host_errors.fetch_add(1, Ordering::Relaxed);
+                                    if message.contains("UIPI") || message.contains("SendInput") {
+                                        status.note_uipi_error();
+                                    }
                                     warn!(message = %message, "被控端报告输入注入失败");
                                 }
                                 Ok(H2C::Bye { reason }) => {
