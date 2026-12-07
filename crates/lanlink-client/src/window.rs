@@ -157,8 +157,8 @@ struct App {
     /// 当前热切换帧率与缩放比例。
     cur_fps: u32,
     cur_scale: f32,
-    /// 高延迟链路（RTT > 150ms）是否已自动下调清晰度以消除 TCP 缓冲堆积。
-    auto_adapted_rtt: bool,
+    /// 基于最小 RTT 窗口与 10 秒干净自动恢复的拥塞控制状态机。
+    rtt_ctl: RttCongestionCtl,
     /// 建立远程连接的时间戳（用于右下角 HUD 显示持续时长）。
     connected_at: std::time::Instant,
     /// GUI 写入的热切换控制文件（`LANLINK_LIVE_CTRL_FILE`）。
@@ -169,6 +169,10 @@ struct App {
     /// 最近邻缩放 X 坐标源字节偏移查表缓存（键为 `(dw, fw)`）。
     x_lut: Vec<usize>,
     x_lut_key: (u32, u32),
+    /// 远端同步过来的硬件光标形状缓存与接收端。
+    cursor_rx: watch::Receiver<Option<crate::control::CursorShapeData>>,
+    last_cursor_hash: Option<u64>,
+    cursor_cache: std::collections::HashMap<u64, winit::window::CustomCursor>,
 }
 
 impl App {
@@ -179,6 +183,7 @@ impl App {
         capture_start: bool,
     ) -> Self {
         let rx = live.frames();
+        let cursor_rx = live.cursors();
         Self {
             live,
             rx,
@@ -201,13 +206,16 @@ impl App {
             hud_enabled: true,
             cur_fps: 30,
             cur_scale: 1.0,
-            auto_adapted_rtt: false,
+            rtt_ctl: RttCongestionCtl::default(),
             connected_at: std::time::Instant::now(),
             hot_ctrl_path: std::env::var_os("LANLINK_LIVE_CTRL_FILE").map(PathBuf::from),
             last_hot_check: std::time::Instant::now(),
             input_sent: 0,
             x_lut: Vec::new(),
             x_lut_key: (0, 0),
+            cursor_rx,
+            last_cursor_hash: None,
+            cursor_cache: std::collections::HashMap::new(),
         }
     }
 
@@ -525,7 +533,7 @@ impl App {
         self.overlay.dropped = s.dropped;
         self.overlay.first_frame_ms = (s.first_frame_ms > 0).then_some(s.first_frame_ms);
         self.overlay.host_fps = s.host_fps_x10 as f32 / 10.0;
-        {
+        let win_min_rtt_us = {
             // 每次刷新都重取：重连会把状态换成新会话的。
             let st = self.live.status();
             let h = st.snapshot();
@@ -537,23 +545,24 @@ impl App {
             // 没收到过 SystemState 就当作「没锁」：老版本被控端不发这条，
             // 不能因为它不说话就把用户的键鼠标成暂停。
             self.overlay.locked = h.known && h.locked;
+            st.take_window_min_rtt_us()
+        };
+        let rtt_action = win_min_rtt_us.and_then(|us| self.rtt_ctl.observe(us));
+        if let Some((fps, scale, bitrate_kbps, quality)) = rtt_action {
+            self.cur_fps = fps;
+            self.cur_scale = scale;
+            self.send_input(C2H::VideoSet(VideoSet {
+                quality,
+                max_bitrate_kbps: bitrate_kbps,
+                fps,
+                scale,
+                chroma: "420".into(),
+                encoder: "auto".into(),
+            }));
         }
         self.overlay.jitter_warn = if !self.overlay.phase.label().is_empty() {
             Some("RECONNECTING".to_string())
-        } else if self.overlay.rtt_samples > 0 && self.overlay.rtt_local_us > 150_000 {
-            if !self.auto_adapted_rtt && self.overlay.rtt_samples >= 2 {
-                self.auto_adapted_rtt = true;
-                self.cur_fps = 24;
-                self.cur_scale = 0.55;
-                self.send_input(C2H::VideoSet(VideoSet {
-                    quality: Quality::Fast,
-                    max_bitrate_kbps: 1500,
-                    fps: 24,
-                    scale: 0.55,
-                    chroma: "420".into(),
-                    encoder: "auto".into(),
-                }));
-            }
+        } else if self.rtt_ctl.is_congested() {
             Some("HIGH RTT".to_string())
         } else if self.overlay.loss_pct > 3.0 {
             Some("PACKET LOSS".to_string())
@@ -748,6 +757,30 @@ impl ApplicationHandler for App {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.poll_hot_ctrl();
+        if self.cursor_rx.has_changed().unwrap_or(false) {
+            if let Some(c) = self.cursor_rx.borrow_and_update().clone() {
+                if self.last_cursor_hash != Some(c.hash) {
+                    self.last_cursor_hash = Some(c.hash);
+                    let custom = if let Some(cached) = self.cursor_cache.get(&c.hash).cloned() {
+                        Some(cached)
+                    } else if let Ok(src) = winit::window::CustomCursor::from_rgba(
+                        c.rgba, c.w, c.h, c.hot_x, c.hot_y,
+                    ) {
+                        let created = event_loop.create_custom_cursor(src);
+                        if self.cursor_cache.len() >= 64 {
+                            self.cursor_cache.clear();
+                        }
+                        self.cursor_cache.insert(c.hash, created.clone());
+                        Some(created)
+                    } else {
+                        None
+                    };
+                    if let (Some(custom), Some(w)) = (custom, self.window.as_ref()) {
+                        w.set_cursor(winit::window::Cursor::Custom(custom));
+                    }
+                }
+            }
+        }
         // 会话槽说「不再重连了」：窗口没有画面来源，留着只是个冻住的图。
         // 关窗而不是挂着，是为了让脚本拿到一个确定的退出（退出码由 main 决定）。
         if self.live.phase() == Phase::Finished {
@@ -993,5 +1026,99 @@ mod tests {
         assert!(t.contains("被控端 30 fps"), "{t}");
         // 控制端自己的解码帧率仍然在
         assert!(t.contains("28 fps"), "{t}");
+    }
+
+    #[test]
+    fn rtt_congestion_ctl_ignores_single_spike_and_recovers_after_clean_ticks() {
+        let mut ctl = RttCongestionCtl::default();
+        // 正常基线 15ms
+        assert_eq!(ctl.observe(15_000), None);
+        // 单次 200ms 窗口不应立即降档
+        assert_eq!(ctl.observe(200_000), None);
+        // 恢复正常，确认没有误降档
+        assert_eq!(ctl.observe(18_000), None);
+        assert!(!ctl.is_congested());
+
+        // 连续 2 个窗口高最小 RTT（180ms）→ 触发降一档
+        assert_eq!(ctl.observe(180_000), None);
+        let step1 = ctl.observe(180_000).expect("连续高延迟应降档");
+        assert_eq!(step1.1, 0.75);
+        assert!(ctl.is_congested());
+
+        // 连续 10 个干净窗口（20ms）→ 自动升回原画
+        for _ in 0..9 {
+            assert_eq!(ctl.observe(20_000), None);
+        }
+        let rec = ctl.observe(20_000).expect("连续 10s 干净应自动恢复");
+        assert_eq!(rec.1, 1.0);
+        assert!(!ctl.is_congested());
+    }
+}
+
+/// 基于「窗口最小 RTT」与 10 秒干净自动恢复的拥塞控制状态机。
+///
+/// Wi-Fi 网卡离开信道/省电只会导致单个采样尖峰，不会抬高 1 秒内多个 Ping 的最小值；
+/// 只有真实排队时所有样本均变慢，最小 RTT 才会抬高。
+#[derive(Debug, Default)]
+struct RttCongestionCtl {
+    baseline_min_us: Option<u64>,
+    congested_ticks: u8,
+    clean_ticks: u8,
+    level: u8,
+    last_congested: bool,
+}
+
+impl RttCongestionCtl {
+    fn is_congested(&self) -> bool {
+        self.last_congested || self.level > 0
+    }
+
+    fn observe(&mut self, min_rtt_us: u64) -> Option<(u32, f32, u32, Quality)> {
+        let base = match self.baseline_min_us {
+            Some(b) => {
+                let nb = b.min(min_rtt_us);
+                self.baseline_min_us = Some(nb);
+                nb
+            }
+            None => {
+                self.baseline_min_us = Some(min_rtt_us);
+                min_rtt_us
+            }
+        };
+        let high = min_rtt_us > 150_000 || (min_rtt_us > 90_000 && min_rtt_us > base + 80_000);
+        let clean = min_rtt_us <= 90_000 && min_rtt_us <= base + 40_000;
+        self.last_congested = high;
+
+        if high {
+            self.clean_ticks = 0;
+            self.congested_ticks = self.congested_ticks.saturating_add(1);
+            if self.congested_ticks >= 2 && self.level < 2 {
+                self.congested_ticks = 0;
+                self.level += 1;
+                return Some(Self::preset_for(self.level));
+            }
+        } else if clean {
+            self.congested_ticks = 0;
+            if self.level > 0 {
+                self.clean_ticks = self.clean_ticks.saturating_add(1);
+                if self.clean_ticks >= 10 {
+                    self.clean_ticks = 0;
+                    self.level -= 1;
+                    return Some(Self::preset_for(self.level));
+                }
+            }
+        } else {
+            self.congested_ticks = 0;
+            self.clean_ticks = 0;
+        }
+        None
+    }
+
+    fn preset_for(level: u8) -> (u32, f32, u32, Quality) {
+        match level {
+            0 => (30, 1.0, 0, Quality::Auto),
+            1 => (24, 0.75, 2500, Quality::Auto),
+            _ => (24, 0.55, 1500, Quality::Fast),
+        }
     }
 }

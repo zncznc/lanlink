@@ -125,6 +125,8 @@ pub struct HostStatus {
     /// 控制端**自己**量的链路往返时延（微秒）：`C2H::Ping` → `H2C::Pong`。
     /// 被控端报的 `rtt_ms` 恒为 0（它没有可比的时钟），所以「延迟多少」只能这边量。
     rtt_local_us: AtomicU64,
+    /// 本 1 秒窗口内观测到的最小 RTT（微秒；0 表示尚未采样，真实样本存 `us.max(1)`）。
+    rtt_window_min_us: AtomicU64,
     /// 量到过多少次。0 = 还没测出来（标题上就不显示，免得写个假 0.0ms）。
     rtt_samples: AtomicU64,
     /// 收到多少条 `Metrics`。
@@ -183,8 +185,28 @@ impl HostStatus {
 
     /// 记一条自测时延。「这条 Pong 是不是刚发出去那条的回应」由 [`RttProbe`] 判。
     fn note_rtt(&self, us: u64) {
+        let sample = us.max(1);
         self.rtt_local_us.store(us, Ordering::Relaxed);
+        let mut cur = self.rtt_window_min_us.load(Ordering::Relaxed);
+        loop {
+            let next = if cur == 0 { sample } else { cur.min(sample) };
+            match self.rtt_window_min_us.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
         self.rtt_samples.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// 取出并重置当前窗口的最小 RTT（微秒），用于拥塞控制避开单次 Wi-Fi 尖峰。
+    pub fn take_window_min_rtt_us(&self) -> Option<u64> {
+        let v = self.rtt_window_min_us.swap(0, Ordering::Relaxed);
+        (v > 0).then_some(v)
     }
 
     /// 返回 `Some(变了没)`：第一次收到也算「变了」（要打一行日志）。
@@ -200,7 +222,7 @@ impl HostStatus {
 }
 
 /// 控制通道的时延探针间隔。1 秒：内网开销可忽略，又能跟上「延迟刚刚变差」这件事。
-const PING_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+const PING_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// 进程内的单调时钟（微秒）。
 ///
@@ -299,12 +321,44 @@ impl InputSender {
     }
 }
 
+/// 独立同步的远端光标形状（RGBA8888）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CursorShapeData {
+    pub hash: u64,
+    pub w: u16,
+    pub h: u16,
+    pub hot_x: u16,
+    pub hot_y: u16,
+    pub rgba: Vec<u8>,
+}
+
+fn decode_hex_bytes(s: &str) -> Option<Vec<u8>> {
+    let b = s.as_bytes();
+    if b.len() % 2 != 0 {
+        return None;
+    }
+    let val = |c: u8| -> Option<u8> {
+        match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            b'A'..=b'F' => Some(c - b'A' + 10),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity(b.len() / 2);
+    for pair in b.chunks_exact(2) {
+        out.push((val(pair[0])? << 4) | val(pair[1])?);
+    }
+    Some(out)
+}
+
 /// 控制通道的宿主。**必须活到会话结束**：Drop 会结束读写任务。
 pub struct ControlLink {
     input: InputSender,
     stats: Arc<InputStats>,
     status: Arc<HostStatus>,
     p2p_offer: tokio::sync::watch::Sender<Option<std::net::SocketAddr>>,
+    cursor_tx: tokio::sync::watch::Sender<Option<CursorShapeData>>,
     handle: tokio::task::JoinHandle<()>,
 }
 
@@ -358,6 +412,10 @@ impl ControlLink {
         let status = Arc::new(HostStatus::default());
         let (p2p_offer_tx, _) = tokio::sync::watch::channel::<Option<std::net::SocketAddr>>(None);
         let p2p_offer_wr = p2p_offer_tx.clone();
+        let (cursor_tx, _) = tokio::sync::watch::channel::<Option<CursorShapeData>>(None);
+        let cursor_wr = cursor_tx.clone();
+        let mut cursor_cache: std::collections::HashMap<u64, CursorShapeData> =
+            std::collections::HashMap::new();
         let st = stats.clone();
         let status_rx = status.clone();
 
@@ -505,6 +563,22 @@ impl ControlLink {
                                         let _ = p2p_offer_wr.send(Some(sa));
                                     }
                                 }
+                                Ok(H2C::CursorShape { hash, w, h, hot_x, hot_y, rgba_hex }) => {
+                                    if w == 0 {
+                                        if let Some(cached) = cursor_cache.get(&hash).cloned() {
+                                            let _ = cursor_wr.send(Some(cached));
+                                        }
+                                    } else if let Some(rgba) = decode_hex_bytes(&rgba_hex) {
+                                        if rgba.len() == (w as usize) * (h as usize) * 4 {
+                                            let data = CursorShapeData { hash, w, h, hot_x, hot_y, rgba };
+                                            if cursor_cache.len() >= 64 {
+                                                cursor_cache.clear();
+                                            }
+                                            cursor_cache.insert(hash, data.clone());
+                                            let _ = cursor_wr.send(Some(data));
+                                        }
+                                    }
+                                }
                                 Ok(other) => {
                                     // 兜底也要留一行痕迹：这里以前是空的 `{}`，于是
                                     // 「协议里有、两端没接」的消息会在这儿静默消失
@@ -578,12 +652,17 @@ impl ControlLink {
             stats,
             status,
             p2p_offer: p2p_offer_tx,
+            cursor_tx,
             handle,
         }
     }
 
     pub fn subscribe_p2p_offer(&self) -> tokio::sync::watch::Receiver<Option<std::net::SocketAddr>> {
         self.p2p_offer.subscribe()
+    }
+
+    pub fn subscribe_cursor(&self) -> tokio::sync::watch::Receiver<Option<CursorShapeData>> {
+        self.cursor_tx.subscribe()
     }
 
     /// 被控端运行状态（CPU / 内存 / 锁屏）。窗口标题与收工统计都用它。

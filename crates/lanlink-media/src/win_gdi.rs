@@ -345,6 +345,9 @@ pub fn spawn_windows_source(
             let mut first = true;
             let mut fail_logged = false;
             let mut last_encoded = Instant::now();
+            let mut last_motion = Instant::now();
+            let mut dirty_since_refine = false;
+            let mut force_refine = false;
 
             while !stop_bg.load(Ordering::Relaxed) {
                 let now = Instant::now();
@@ -363,15 +366,18 @@ pub fn spawn_windows_source(
                 }
 
                 let mut idle_skip = false;
+                let mut frame_updated = false;
                 if let Some(ref mut dc) = dxgi {
                     match dc.capture(16) {
                         Ok(crate::win_dxgi::DxgiFrame::Updated(b)) => {
                             fail_logged = false;
+                            frame_updated = true;
                             yuv.read_bgra8(BgraSliceU8::new(b, (ew as usize, eh as usize)));
                         }
                         Ok(crate::win_dxgi::DxgiFrame::Unchanged) => {
-                            // 静止画面每 1 秒仍允许 GDI/心跳保活，否则直接跳过 CPU 编码
-                            if !first && last_encoded.elapsed() < Duration::from_secs(1) {
+                            // 画面停动 300ms 时补发一帧高清晰度 Refine 帧，之后恢复 1 秒静止心跳过滤
+                            let need_refine = should_emit_refine(dirty_since_refine, last_motion.elapsed());
+                            if !first && !need_refine && last_encoded.elapsed() < Duration::from_secs(1) {
                                 idle_skip = true;
                             } else {
                                 if gdi.is_none() {
@@ -380,6 +386,9 @@ pub fn spawn_windows_source(
                                 if let Some(ref gc) = gdi {
                                     if let Ok(b) = gc.capture() {
                                         yuv.read_bgra8(BgraSliceU8::new(b, (ew as usize, eh as usize)));
+                                        if need_refine {
+                                            force_refine = true;
+                                        }
                                     } else {
                                         idle_skip = true;
                                     }
@@ -420,9 +429,17 @@ pub fn spawn_windows_source(
                     continue;
                 }
                 last_encoded = Instant::now();
-                if first {
+                if frame_updated {
+                    last_motion = last_encoded;
+                    dirty_since_refine = true;
+                }
+                if first || force_refine {
                     encoder.force_intra_frame();
                     first = false;
+                    if force_refine {
+                        dirty_since_refine = false;
+                        force_refine = false;
+                    }
                 }
                 let bs = match encoder.encode(&yuv) {
                     Ok(b) => b,
@@ -451,9 +468,21 @@ pub fn spawn_windows_source(
     Ok((rx, stop, worker))
 }
 
+/// 画面变动停止满 300ms 时触发一次高清晰度 Refine 帧，防止滚动停止后文字发糊。
+pub(crate) fn should_emit_refine(dirty_since_refine: bool, unchanged_for: Duration) -> bool {
+    dirty_since_refine && unchanged_for >= Duration::from_millis(300)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refine_frame_triggers_after_300ms_idle() {
+        assert!(!should_emit_refine(false, Duration::from_millis(500)));
+        assert!(!should_emit_refine(true, Duration::from_millis(250)));
+        assert!(should_emit_refine(true, Duration::from_millis(300)));
+    }
 
     #[test]
     fn openh264_encodes_2560x1440_bgra_frame() {

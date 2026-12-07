@@ -1745,7 +1745,7 @@ dependencies = [
 
 [[package]]
 name = "lanlink-bulk"
-version = "0.25.0"
+version = "0.26.0"
 dependencies = [
  "bytes",
  "lanlink-protocol",
@@ -1756,7 +1756,7 @@ dependencies = [
 
 [[package]]
 name = "lanlink-client"
-version = "0.25.0"
+version = "0.26.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -1783,7 +1783,7 @@ dependencies = [
 
 [[package]]
 name = "lanlink-clip"
-version = "0.25.0"
+version = "0.26.0"
 dependencies = [
  "tracing",
  "tracing-subscriber",
@@ -1791,7 +1791,7 @@ dependencies = [
 
 [[package]]
 name = "lanlink-fs"
-version = "0.25.0"
+version = "0.26.0"
 dependencies = [
  "bytes",
  "lanlink-protocol",
@@ -1803,7 +1803,7 @@ dependencies = [
 
 [[package]]
 name = "lanlink-gui"
-version = "0.25.0"
+version = "0.26.0"
 dependencies = [
  "anyhow",
  "eframe",
@@ -1814,7 +1814,7 @@ dependencies = [
 
 [[package]]
 name = "lanlink-host"
-version = "0.25.0"
+version = "0.26.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -1838,7 +1838,7 @@ dependencies = [
 
 [[package]]
 name = "lanlink-media"
-version = "0.25.0"
+version = "0.26.0"
 dependencies = [
  "openh264",
  "thiserror 2.0.21",
@@ -1848,7 +1848,7 @@ dependencies = [
 
 [[package]]
 name = "lanlink-protocol"
-version = "0.25.0"
+version = "0.26.0"
 dependencies = [
  "bytes",
  "chacha20poly1305",
@@ -1870,7 +1870,7 @@ dependencies = [
 
 [[package]]
 name = "lanlink-server"
-version = "0.25.0"
+version = "0.26.0"
 dependencies = [
  "anyhow",
  "lanlink-protocol",

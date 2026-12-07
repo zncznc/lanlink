@@ -54,6 +54,9 @@ pub struct ClientHello {
     /// 是否支持经中继信令协商后建立 P2P UDP 视频直连通道。
     #[serde(default)]
     pub p2p_udp: bool,
+    /// 控制端是否接收独立的远端光标形状同步（`H2C::CursorShape`）。
+    #[serde(default)]
+    pub cursor_shape: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -518,6 +521,17 @@ pub enum H2C {
 
     /// 经 STUN 探测得到的被控端公网 UDP 端点，邀请控制端双向打洞直连。
     P2pOffer { addr: String },
+
+    /// 独立光标形状同步（`w == 0` 表示命中控制端同 `hash` 缓存，无需重传像素）。
+    CursorShape {
+        hash: u64,
+        w: u16,
+        h: u16,
+        hot_x: u16,
+        hot_y: u16,
+        #[serde(default)]
+        rgba_hex: String,
+    },
 }
 
 fn is_zero(v: &u64) -> bool {
@@ -803,6 +817,7 @@ let f = H2C::AuthFail { reason: AuthFailReason::BadPassword, retry_after_ms: 100
             bulk_window: true,
             bulk_window_frames: 64,
             p2p_udp: true,
+            cursor_shape: true,
         }));
         rt_c2h(C2H::Auth { proofs: vec!["ab12".into(), "cd34".into()] });
         rt_c2h(C2H::MouseMoveAbs { x: 1.0, y: 0.0 });
