@@ -1267,3 +1267,29 @@ pub fn relaunch_as_admin() -> Result<(), String> {
 pub fn relaunch_as_admin() -> Result<(), String> {
     Err("当前系统不支持此提权重启操作".into())
 }
+
+/// 若当前非管理员启动且安装器已注册最高权限计划任务 `LanlinkElevated`，
+/// 则通过计划任务免 UAC 自动拉起管理员实例并提示调用方立即退出。
+#[cfg(windows)]
+pub fn try_elevate_via_task() -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    if is_elevated() {
+        return false;
+    }
+    if std::env::args().any(|a| a == "--from-task" || a == "--background" || a == "--minimized") {
+        return false;
+    }
+    matches!(
+        std::process::Command::new("schtasks")
+            .args(["/Run", "/TN", "LanlinkElevated"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status(),
+        Ok(st) if st.success()
+    )
+}
+
+#[cfg(not(windows))]
+pub fn try_elevate_via_task() -> bool {
+    false
+}
