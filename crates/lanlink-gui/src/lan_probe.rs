@@ -165,11 +165,14 @@ pub enum RouteDecision {
     Relay,
 }
 
-/// 规范化内网直连地址（缺省端口补 `:21117`）。
+/// 规范化内网直连地址（缺省端口补 `:21117`，兼容裸 IPv4 / IPv6 / 域名）。
 pub fn normalize_direct_addr(raw: &str) -> String {
     let s = raw.trim();
     if s.is_empty() {
         return String::new();
+    }
+    if s.parse::<std::net::Ipv6Addr>().is_ok() {
+        return format!("[{s}]:21117");
     }
     if s.contains(':') {
         s.to_string()

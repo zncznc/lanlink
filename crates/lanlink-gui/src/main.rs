@@ -358,7 +358,7 @@ impl App {
             fps: String::new(),
             scale: String::new(),
             devices: Vec::new(),
-            status: "就绪。请输入对方设备 ID 与密码进行连接。".to_string(),
+            status: "就绪。请输入对方设备 ID 或 IP 与密码进行连接。".to_string(),
             log: Vec::new(),
             alert: String::new(),
             tab: 0,
@@ -755,35 +755,41 @@ impl App {
         let saved_direct = self.direct.clone();
         let dev = self.device.trim().to_string();
         if dev.is_empty() {
-            self.alert = "请输入对方设备 ID，或从下方「在线设备」列表中选择。".into();
+            self.alert = "请输入对方设备 ID 或 IP（无需输入端口），或从下方「在线设备」列表中选择。".into();
             return;
         }
-        let mut candidates: Vec<lan_probe::SavedPeer> = self
-            .lan_peers
-            .iter()
-            .filter(|p| !p.device_id.is_empty())
-            .map(|p| lan_probe::SavedPeer {
-                device_id: p.device_id.clone(),
-                name: p.name.clone(),
-                lan_addr: p.addr.clone(),
-                os_user: String::new(),
-            })
-            .collect();
-        candidates.extend(self.saved_peers.iter().cloned());
-        let auto_lan_msg = match lan_probe::choose_connection_route(
-            "",
-            &dev,
-            &candidates,
-            lan_probe::probe_lan_reachable,
-        ) {
-            lan_probe::RouteDecision::LanDirect(addr) => {
-                self.direct = addr.clone();
-                Some(format!("正在连接设备 ID {dev}（{addr}）"))
-            }
-            lan_probe::RouteDecision::Relay => {
-                self.direct = saved_direct;
-                self.alert = format!("未在局域网发现设备 ID {dev}（请确认对方已启动被控端，或点击「🔍 扫描设备」刷新）。");
-                return;
+        let auto_lan_msg = if looks_like_direct_addr(&dev) {
+            let addr = lan_probe::normalize_direct_addr(&dev);
+            self.direct = addr.clone();
+            Some(format!("正在直连：{addr}"))
+        } else {
+            let mut candidates: Vec<lan_probe::SavedPeer> = self
+                .lan_peers
+                .iter()
+                .filter(|p| !p.device_id.is_empty())
+                .map(|p| lan_probe::SavedPeer {
+                    device_id: p.device_id.clone(),
+                    name: p.name.clone(),
+                    lan_addr: p.addr.clone(),
+                    os_user: String::new(),
+                })
+                .collect();
+            candidates.extend(self.saved_peers.iter().cloned());
+            match lan_probe::choose_connection_route(
+                "",
+                &dev,
+                &candidates,
+                lan_probe::probe_lan_reachable,
+            ) {
+                lan_probe::RouteDecision::LanDirect(addr) => {
+                    self.direct = addr.clone();
+                    Some(format!("正在连接设备 ID {dev}（{addr}）"))
+                }
+                lan_probe::RouteDecision::Relay => {
+                    self.direct = saved_direct;
+                    self.alert = format!("未在局域网发现设备 ID {dev}（请确认对方已启动被控端，或点击「🔍 扫描设备」刷新）。");
+                    return;
+                }
             }
         };
         // 表单没填全必须有显眼回应：旧版只改底部小字，用户报「点了没反应」。
@@ -1614,7 +1620,7 @@ impl App {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.device)
                             .desired_width(f32::INFINITY)
-                            .hint_text("输入对方设备 ID")
+                            .hint_text("输入对方设备 ID 或 IP（无需输入端口）")
                             .font(egui::TextStyle::Heading),
                     );
                     ui.add_space(4.0);
@@ -2173,7 +2179,7 @@ fn main() {
         ..Default::default()
     };
     if let Err(e) = eframe::run_native(
-        "lanlink 远程控制 v0.24.0",
+        "lanlink 远程控制 v0.25.0",
         opts,
         Box::new(move |cc| {
             if let Ok(mut guard) = ui_ctx.lock() {
@@ -2476,7 +2482,10 @@ mod tests {
     #[test]
     fn direct_addr_detector_recognizes_ips_and_host_ports() {
         assert!(looks_like_direct_addr("192.168.223.7"));
+        assert_eq!(lan_probe::normalize_direct_addr("192.168.223.7"), "192.168.223.7:21117");
         assert!(looks_like_direct_addr("192.168.223.7:21117"));
+        assert!(looks_like_direct_addr("::1"));
+        assert_eq!(lan_probe::normalize_direct_addr("::1"), "[::1]:21117");
         assert!(looks_like_direct_addr("kylin.local:21117"));
         assert!(!looks_like_direct_addr("zhangnichao"));
         assert!(!looks_like_direct_addr("857134618"));
