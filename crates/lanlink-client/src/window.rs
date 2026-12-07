@@ -115,7 +115,9 @@ impl Overlay {
             s.push_str(" · [⚠ 被控端需管理员权限(UIPI)]");
         }
         if let Some(w) = &self.jitter_warn {
-            s.push_str(&format!(" · 网络波动({w})"));
+            if w != "UIPI BLOCKED" {
+                s.push_str(&format!(" · 网络波动({w})"));
+            }
         }
         // 断线/重连中排在锁屏之后：画面不动的时候，先解释「为什么不动」。
         if !self.phase.label().is_empty() {

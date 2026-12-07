@@ -75,6 +75,11 @@ extern "system" {
     fn GetSystemMetrics(index: i32) -> i32;
 }
 
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetLastError() -> u32;
+}
+
 pub struct Win32Sink;
 
 impl Win32Sink {
@@ -249,7 +254,10 @@ impl InputSink for Win32Sink {
                 )
             };
             if sent == 0 {
-                return Err("Win32 SendInput 返回 0（可能被 UIPI 提权窗口拦截）".into());
+                let err = unsafe { GetLastError() };
+                return Err(format!(
+                    "Win32 SendInput 返回 0 (err={err}，可能被 UIPI 提权窗口拦截或处于安全桌面)"
+                ));
             }
         }
         Ok(())
