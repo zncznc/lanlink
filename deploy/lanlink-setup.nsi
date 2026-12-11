@@ -68,6 +68,12 @@ Section "lanlink 主程序" SecMain
   nsExec::ExecToStack 'schtasks /Delete /TN "LanlinkAutostart" /F'
   Pop $0
 
+  ; 放行 Windows 防火墙（含 Tailscale 等公用网络配置文件），允许直连端口 21117 入站
+  nsExec::ExecToStack 'netsh advfirewall firewall delete rule name="lanlink-host"'
+  Pop $0
+  nsExec::ExecToStack 'netsh advfirewall firewall add rule name="lanlink-host" dir=in action=allow program="$INSTDIR\lanlink-host.exe" enable=yes profile=any'
+  Pop $0
+
   ; 注册并启动 SYSTEM 服务 LanlinkService（支持锁屏/UAC/高权限窗口远控）
   nsExec::ExecToStack 'sc delete LanlinkService'
   Pop $0
@@ -95,6 +101,8 @@ Section "Uninstall"
   nsExec::ExecToStack 'taskkill /IM lanlink-gui.exe /F'
   Pop $0
   nsExec::ExecToStack 'taskkill /IM lanlink-host.exe /F'
+  Pop $0
+  nsExec::ExecToStack 'netsh advfirewall firewall delete rule name="lanlink-host"'
   Pop $0
   Delete "$DESKTOP\lanlink 远程控制.lnk"
   Delete "$SMPROGRAMS\lanlink\lanlink 远程控制.lnk"

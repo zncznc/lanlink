@@ -71,6 +71,22 @@ fn candidate_broadcast_addrs() -> Vec<SocketAddr> {
     addrs
 }
 
+/// 判断 IPv4 是否属于 Tailscale 使用的 CGNAT 网段（`100.64.0.0/10`）。
+pub fn is_tailscale_ipv4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    o[0] == 100 && (64..=127).contains(&o[1])
+}
+
+/// 探测本机当前的 Tailscale IPv4（通过路由到 `100.100.100.100:53` 的 UDP `local_addr`，不发送任何数据包）。
+pub fn detect_tailscale_ip() -> Option<String> {
+    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("100.100.100.100:53").ok()?;
+    match sock.local_addr().ok()?.ip() {
+        IpAddr::V4(v4) if is_tailscale_ipv4(v4) => Some(v4.to_string()),
+        _ => None,
+    }
+}
+
 /// 判断目标 IP 是否属于本机网卡（含回环地址），用于在扫描列表与已保存列表过滤掉本机自身。
 pub fn is_local_ip(ip: IpAddr) -> bool {
     ip.is_loopback() || UdpSocket::bind((ip, 0)).is_ok()
@@ -331,5 +347,14 @@ mod tests {
         assert!(is_local_addr_str("127.0.0.1:21117"));
         assert!(!is_local_ip(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))));
         assert!(!is_local_addr_str("192.0.2.1:21117"));
+    }
+
+    #[test]
+    fn detects_tailscale_cgnat_range_accurately() {
+        assert!(is_tailscale_ipv4(Ipv4Addr::new(100, 64, 0, 1)));
+        assert!(is_tailscale_ipv4(Ipv4Addr::new(100, 95, 228, 76)));
+        assert!(is_tailscale_ipv4(Ipv4Addr::new(100, 127, 255, 254)));
+        assert!(!is_tailscale_ipv4(Ipv4Addr::new(100, 63, 255, 254)));
+        assert!(!is_tailscale_ipv4(Ipv4Addr::new(192, 168, 223, 7)));
     }
 }

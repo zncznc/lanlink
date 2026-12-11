@@ -288,6 +288,7 @@ pub struct App {
     relay_nodes: Vec<relay_probe::RelayNode>,
     saved_peers: Vec<lan_probe::SavedPeer>,
     lan_peers: Vec<lan_probe::LanPeer>,
+    tailscale_ip: Option<String>,
     lan_scan_rx: Option<Receiver<Vec<lan_probe::LanPeer>>>,
     probe_rx: Option<Receiver<Vec<relay_probe::ProbeResult>>>,
     probe_results: Vec<relay_probe::ProbeResult>,
@@ -375,6 +376,7 @@ impl App {
             relay_nodes,
             saved_peers: cfg.saved_peers,
             lan_peers: Vec::new(),
+            tailscale_ip: lan_probe::detect_tailscale_ip(),
             lan_scan_rx,
             probe_rx,
             probe_results: Vec::new(),
@@ -1559,6 +1561,16 @@ impl App {
                 }
 
                 ui.add_space(8.0);
+                if let Some(ts_ip) = self.tailscale_ip.clone() {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Tailscale IP").small().weak());
+                        ui.label(egui::RichText::new(&ts_ip).strong());
+                        if ui.small_button("复制").clicked() {
+                            ui.ctx().copy_text(ts_ip.clone());
+                            self.status = format!("已复制 Tailscale IP：{ts_ip}（另一台电脑同连 Tailscale 后直接填此 IP 即可连接）");
+                        }
+                    });
+                }
                 ui.horizontal(|ui| {
                     let color = if host_online {
                         egui::Color32::from_rgb(50, 185, 110)
@@ -2180,7 +2192,7 @@ fn main() {
         ..Default::default()
     };
     if let Err(e) = eframe::run_native(
-        "lanlink 远程控制 v0.27.2",
+        "lanlink 远程控制 v0.27.3",
         opts,
         Box::new(move |cc| {
             if let Ok(mut guard) = ui_ctx.lock() {
