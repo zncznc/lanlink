@@ -1662,10 +1662,11 @@ impl App {
                         let lan_snap = self.lan_peers.clone();
                         let mut connect_now = false;
                         for p in lan_snap {
-                            let title = if p.name.is_empty() {
-                                format!("ID: {}", p.device_id)
-                            } else {
-                                format!("{} · ID: {}", p.name, p.device_id)
+                            let title = match (p.name.is_empty(), p.device_id.is_empty()) {
+                                (true, true) => p.addr.clone(),
+                                (true, false) => format!("ID: {}", p.device_id),
+                                (false, true) => format!("{} ({})", p.name, p.addr),
+                                (false, false) => format!("{} · ID: {}", p.name, p.device_id),
                             };
                             let selected = !p.device_id.is_empty() && self.device.trim() == p.device_id;
                             ui.horizontal(|ui| {
@@ -2179,7 +2180,7 @@ fn main() {
         ..Default::default()
     };
     if let Err(e) = eframe::run_native(
-        "lanlink 远程控制 v0.27.1",
+        "lanlink 远程控制 v0.27.2",
         opts,
         Box::new(move |cc| {
             if let Ok(mut guard) = ui_ctx.lock() {

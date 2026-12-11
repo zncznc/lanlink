@@ -71,6 +71,20 @@ fn candidate_broadcast_addrs() -> Vec<SocketAddr> {
     addrs
 }
 
+/// 判断目标 IP 是否属于本机网卡（含回环地址），用于在扫描列表与已保存列表过滤掉本机自身。
+pub fn is_local_ip(ip: IpAddr) -> bool {
+    ip.is_loopback() || UdpSocket::bind((ip, 0)).is_ok()
+}
+
+fn is_local_addr_str(addr: &str) -> bool {
+    let host = addr
+        .trim()
+        .strip_prefix('[')
+        .and_then(|s| s.split(']').next())
+        .unwrap_or_else(|| addr.trim().rsplit_once(':').map(|(h, _)| h).unwrap_or(addr.trim()));
+    host.parse::<IpAddr>().is_ok_and(is_local_ip)
+}
+
 /// 通过 UDP 广播扫描同一局域网内开启直连监听的终端设备。
 pub fn discover_lan_peers(timeout: Duration, exclude_device_id: Option<&str>) -> Vec<LanPeer> {
     let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else {
@@ -90,6 +104,9 @@ pub fn discover_lan_peers(timeout: Duration, exclude_device_id: Option<&str>) ->
     while Instant::now() < deadline {
         match sock.recv_from(&mut buf) {
             Ok((n, src)) => {
+                if is_local_ip(src.ip()) {
+                    continue;
+                }
                 if let Some(peer) = parse_lan_reply(&buf[..n], src.ip()) {
                     if let Some(ex) = exclude {
                         if peer.device_id == ex {
@@ -121,7 +138,7 @@ pub fn spawn_lan_scan(exclude_device_id: String, saved_peers: Vec<SavedPeer>) ->
         let mut seen: HashSet<String> = peers.iter().map(|p| p.addr.clone()).collect();
         for sp in saved_peers {
             let norm = normalize_direct_addr(&sp.lan_addr);
-            if norm.is_empty() || seen.contains(&norm) {
+            if norm.is_empty() || seen.contains(&norm) || is_local_addr_str(&norm) {
                 continue;
             }
             if !exclude_device_id.trim().is_empty() && sp.device_id == exclude_device_id.trim() {
@@ -306,5 +323,13 @@ mod tests {
         assert_eq!(p.name, "麒麟真机");
         assert_eq!(p.addr, "192.168.223.15:21117");
         assert!(parse_lan_reply(br#"{"device_id":"1","name":"x","port":0}"#, IpAddr::V4(Ipv4Addr::LOCALHOST)).is_none());
+    }
+
+    #[test]
+    fn identifies_loopback_as_local_and_remote_as_nonlocal() {
+        assert!(is_local_ip(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        assert!(is_local_addr_str("127.0.0.1:21117"));
+        assert!(!is_local_ip(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))));
+        assert!(!is_local_addr_str("192.0.2.1:21117"));
     }
 }
