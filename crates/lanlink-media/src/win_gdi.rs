@@ -140,7 +140,6 @@ pub fn primary_screen_size() -> Option<(u32, u32)> {
 }
 
 struct GdiCapturer {
-    hdc_screen: *mut c_void,
     hdc_mem: *mut c_void,
     hbmp: *mut c_void,
     old_obj: *mut c_void,
@@ -163,6 +162,7 @@ impl GdiCapturer {
         dst_h: u32,
     ) -> Result<Self, MediaError> {
         set_dpi_aware();
+        sync_capture_desktop();
         unsafe {
             let hdc_screen = GetDC(ptr::null_mut());
             if hdc_screen.is_null() {
@@ -199,9 +199,9 @@ impl GdiCapturer {
                 ptr::null_mut(),
                 0,
             );
+            ReleaseDC(ptr::null_mut(), hdc_screen);
             if hbmp.is_null() || bits.is_null() {
                 DeleteDC(hdc_mem);
-                ReleaseDC(ptr::null_mut(), hdc_screen);
                 return Err(MediaError::Decoder("CreateDIBSection 失败".into()));
             }
             let old_obj = SelectObject(hdc_mem, hbmp);
@@ -209,7 +209,6 @@ impl GdiCapturer {
                 SetStretchBltMode(hdc_mem, COLORONCOLOR);
             }
             Ok(Self {
-                hdc_screen,
                 hdc_mem,
                 hbmp,
                 old_obj,
@@ -225,15 +224,20 @@ impl GdiCapturer {
     }
 
     fn capture(&self) -> Result<&[u8], MediaError> {
+        sync_capture_desktop();
         let ok = unsafe {
-            if self.src_w == self.dst_w as i32 && self.src_h == self.dst_h as i32 {
+            let hdc_screen = GetDC(ptr::null_mut());
+            if hdc_screen.is_null() {
+                return Err(MediaError::Decoder("GetDC(NULL) 失败（桌面不可访问）".into()));
+            }
+            let r = if self.src_w == self.dst_w as i32 && self.src_h == self.dst_h as i32 {
                 BitBlt(
                     self.hdc_mem,
                     0,
                     0,
                     self.dst_w as i32,
                     self.dst_h as i32,
-                    self.hdc_screen,
+                    hdc_screen,
                     self.src_x,
                     self.src_y,
                     SRCCOPY | CAPTUREBLT,
@@ -245,14 +249,16 @@ impl GdiCapturer {
                     0,
                     self.dst_w as i32,
                     self.dst_h as i32,
-                    self.hdc_screen,
+                    hdc_screen,
                     self.src_x,
                     self.src_y,
                     self.src_w,
                     self.src_h,
                     SRCCOPY | CAPTUREBLT,
                 )
-            }
+            };
+            ReleaseDC(ptr::null_mut(), hdc_screen);
+            r
         };
         if ok == 0 {
             return Err(MediaError::Decoder("GDI 抓屏 BitBlt 失败（桌面不可访问或处于 UAC/锁屏桌面）".into()));
@@ -273,9 +279,6 @@ impl Drop for GdiCapturer {
             }
             if !self.hdc_mem.is_null() {
                 DeleteDC(self.hdc_mem);
-            }
-            if !self.hdc_screen.is_null() {
-                ReleaseDC(ptr::null_mut(), self.hdc_screen);
             }
         }
     }
@@ -362,7 +365,11 @@ pub fn spawn_windows_source(
             let mut first = true;
             let mut fail_logged = false;
             let mut last_encoded = Instant::now();
-            let mut dxgi_retry_at: Option<Instant> = None;
+            let mut dxgi_retry_at: Option<Instant> = if dxgi.is_none() {
+                Some(Instant::now() + Duration::from_secs(2))
+            } else {
+                None
+            };
 
             while !stop_bg.load(Ordering::Relaxed) {
                 let now = Instant::now();
