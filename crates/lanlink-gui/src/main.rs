@@ -2192,7 +2192,7 @@ fn main() {
         ..Default::default()
     };
     if let Err(e) = eframe::run_native(
-        "lanlink 远程控制 v0.27.3",
+        "lanlink 远程控制 v0.27.4",
         opts,
         Box::new(move |cc| {
             if let Ok(mut guard) = ui_ctx.lock() {

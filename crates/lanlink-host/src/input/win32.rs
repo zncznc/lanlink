@@ -164,6 +164,16 @@ fn keysym_to_vk(ks: u32) -> Option<(u16, bool)> {
         0xff61 => (0x2C, true),  // PrintScreen
         0xff13 => (0x13, false), // Pause
         0xffbe..=0xffc9 => ((0x70 + (ks - 0xffbe)) as u16, false), // F1..F12
+        0xff67 => (0x5D, true),  // Menu (VK_APPS)
+        // 小键盘
+        0xffb0..=0xffb9 => ((0x60 + (ks - 0xffb0)) as u16, false), // KP_0..KP_9
+        0xffaa => (0x6A, false), // KP_Multiply
+        0xffab => (0x6B, false), // KP_Add
+        0xffac => (0x6C, false), // KP_Separator
+        0xffad => (0x6D, false), // KP_Subtract
+        0xffae => (0x6E, false), // KP_Decimal
+        0xffaf => (0x6F, true),  // KP_Divide
+        0xff8d => (0x0D, true),  // KP_Enter
         // 常见标点（美式键盘布局主位）
         0x003b | 0x003a => (0xBA, false), // ; :
         0x003d | 0x002b => (0xBB, false), // = +
@@ -306,5 +316,11 @@ mod tests {
         assert_eq!(keysym_to_vk(b'a' as u32), Some((b'A' as u16, false)));
         assert_eq!(keysym_to_vk(0xff0d), Some((0x0D, false)));
         assert_eq!(keysym_to_vk(0xff52), Some((0x26, true)));
+        assert_eq!(keysym_to_vk(0xffb0), Some((0x60, false)));
+        assert_eq!(keysym_to_vk(0xffb9), Some((0x69, false)));
+        assert_eq!(keysym_to_vk(0xffab), Some((0x6B, false)));
+        assert_eq!(keysym_to_vk(0xffae), Some((0x6E, false)));
+        assert_eq!(keysym_to_vk(0xffaf), Some((0x6F, true)));
+        assert_eq!(keysym_to_vk(0xff8d), Some((0x0D, true)));
     }
 }
