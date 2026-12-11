@@ -348,6 +348,7 @@ pub fn spawn_windows_source(
             let mut last_motion = Instant::now();
             let mut dirty_since_refine = false;
             let mut force_refine = false;
+            let mut dxgi_retry_at: Option<Instant> = None;
 
             while !stop_bg.load(Ordering::Relaxed) {
                 let now = Instant::now();
@@ -400,6 +401,7 @@ pub fn spawn_windows_source(
                         Err(e) => {
                             tracing::warn!(error = %e, "DXGI 采集异常，切换 GDI 回退");
                             dxgi = None;
+                            dxgi_retry_at = Some(Instant::now() + Duration::from_secs(2));
                             if gdi.is_none() {
                                 gdi = GdiCapturer::new(opts.grab_x, opts.grab_y, opts.width, opts.height, ew, eh).ok();
                             }
@@ -411,6 +413,22 @@ pub fn spawn_windows_source(
                         Ok(b) => {
                             fail_logged = false;
                             yuv.read_bgra8(BgraSliceU8::new(b, (ew as usize, eh as usize)));
+                            if dxgi_retry_at.is_some_and(|t| Instant::now() >= t) {
+                                if let Ok(dc) = crate::win_dxgi::DxgiCapturer::new(
+                                    opts.grab_x,
+                                    opts.grab_y,
+                                    opts.width,
+                                    opts.height,
+                                    ew,
+                                    eh,
+                                ) {
+                                    tracing::info!("Windows 桌面已恢复，重新启用 DXGI GPU 采集");
+                                    dxgi = Some(dc);
+                                    dxgi_retry_at = None;
+                                } else {
+                                    dxgi_retry_at = Some(Instant::now() + Duration::from_secs(2));
+                                }
+                            }
                         }
                         Err(e) => {
                             if !fail_logged {
