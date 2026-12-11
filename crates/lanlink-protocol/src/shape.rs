@@ -57,7 +57,6 @@ impl Shape for H2C {
             Self::PowerState { .. } => "PowerState",
             Self::Bye { .. } => "Bye",
             Self::P2pOffer { .. } => "P2pOffer",
-            Self::CursorShape { .. } => "CursorShape",
         }
     }
 }

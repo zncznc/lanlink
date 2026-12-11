@@ -1576,23 +1576,6 @@ impl App {
                         self.local.start_host(&relay, &key);
                     }
                 });
-                if !local::is_elevated() {
-                    ui.add_space(4.0);
-                    ui.colored_label(
-                        egui::Color32::from_rgb(230, 140, 20),
-                        "⚠ 当前非管理员权限：无法控制提权窗口 / UAC",
-                    );
-                    if ui.small_button("🛡 以管理员身份重启").clicked() {
-                        self.local.stop_host();
-                        match local::relaunch_as_admin() {
-                            Ok(()) => {
-                                self.quit_requested = true;
-                                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-                            }
-                            Err(e) => self.alert = e,
-                        }
-                    }
-                }
                     });
                 },
             );
@@ -2162,10 +2145,6 @@ fn main() {
     if let Some(code) = dry_run() {
         std::process::exit(code);
     }
-    // 安装器已注册免弹窗最高权限计划任务时，非管理员启动自动转交计划任务拉起并退出。
-    if local::try_elevate_via_task() {
-        return;
-    }
     // 单实例：同一台机器开两个面板，旧的那个会挂着**已作废的验证码**继续显示，
     // 坐在屏幕前的人就会把废码念给你 —— 这不是难看，是让人白跑一趟。
     let relaunch = Arc::new(AtomicBool::new(false));
@@ -2200,7 +2179,7 @@ fn main() {
         ..Default::default()
     };
     if let Err(e) = eframe::run_native(
-        "lanlink 远程控制 v0.26.3",
+        "lanlink 远程控制 v0.25.0",
         opts,
         Box::new(move |cc| {
             if let Ok(mut guard) = ui_ctx.lock() {

@@ -235,7 +235,6 @@ async fn two_endpoints_pair_all_channels_and_exchange_application_frames() -> Re
             bulk_window: false,
             bulk_window_frames: 0,
             p2p_udp: false,
-            cursor_shape: false,
         }))?,
     )
     .await?;

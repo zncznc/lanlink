@@ -13,7 +13,6 @@
 pub mod audio;
 pub mod capture;
 pub mod config;
-pub mod cursor;
 pub mod diagnose;
 pub mod input;
 pub mod mic;

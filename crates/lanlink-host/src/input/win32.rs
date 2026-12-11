@@ -73,28 +73,6 @@ struct Input {
 extern "system" {
     fn SendInput(c_inputs: u32, p_inputs: *const Input, cb_size: i32) -> u32;
     fn GetSystemMetrics(index: i32) -> i32;
-    fn OpenInputDesktop(dw_flags: u32, f_inherit: i32, dw_desired_access: u32) -> *mut std::ffi::c_void;
-    fn CloseDesktop(h_desktop: *mut std::ffi::c_void) -> i32;
-}
-
-#[link(name = "kernel32")]
-extern "system" {
-    fn GetLastError() -> u32;
-}
-
-/// 检查当前线程是否能访问用户交互桌面（`WinSta0\Default`）。
-/// 若处于锁屏、UAC 安全桌面或已断开的 RDP 会话，此调用会失败。
-fn is_input_desktop_accessible() -> bool {
-    const DESKTOP_READOBJECTS: u32 = 0x0001;
-    unsafe {
-        let h = OpenInputDesktop(0, 0, DESKTOP_READOBJECTS);
-        if h.is_null() {
-            false
-        } else {
-            CloseDesktop(h);
-            true
-        }
-    }
 }
 
 pub struct Win32Sink;
@@ -271,15 +249,7 @@ impl InputSink for Win32Sink {
                 )
             };
             if sent == 0 {
-                let err = unsafe { GetLastError() };
-                if !is_input_desktop_accessible() {
-                    return Err(format!(
-                        "被控端处于锁屏 / UAC 安全桌面或 RDP 会话已断开，系统拒绝输入注入 (err={err})"
-                    ));
-                }
-                return Err(format!(
-                    "Win32 SendInput 返回 0 (err={err}，可能被 UIPI 提权窗口拦截)"
-                ));
+                return Err("Win32 SendInput 返回 0（可能被 UIPI 提权窗口拦截）".into());
             }
         }
         Ok(())

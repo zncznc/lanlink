@@ -173,7 +173,6 @@ pub async fn connect(
                 // 帧数协商（M8 第二轮）：两端取 min，局域网不写就是 16。
                 bulk_window_frames: my_frames,
                 p2p_udp: true,
-                cursor_shape: true,
             }),
         )
         .await?;

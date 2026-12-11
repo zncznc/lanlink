@@ -51,13 +51,6 @@ pub fn is_autostart_enabled() -> bool {
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let task = std::process::Command::new("schtasks")
-            .args(["/Query", "/TN", "LanlinkAutostart"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
-        if matches!(task, Ok(o) if o.status.success()) {
-            return true;
-        }
         let out = std::process::Command::new("reg")
             .args([
                 "query",
@@ -82,79 +75,44 @@ pub fn set_autostart(enabled: bool) -> Result<String, String> {
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut cmd = std::process::Command::new("reg");
         if enabled {
-            if crate::local::is_elevated() {
-                let tr = format!("\"{}\" --background --from-task", exe.display());
-                let task_out = std::process::Command::new("schtasks")
-                    .args([
-                        "/Create",
-                        "/TN",
-                        "LanlinkAutostart",
-                        "/TR",
-                        &tr,
-                        "/SC",
-                        "ONLOGON",
-                        "/RL",
-                        "HIGHEST",
-                        "/F",
-                    ])
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .output()
-                    .map_err(|e| format!("调用 schtasks.exe 失败：{e}"))?;
-                if task_out.status.success() {
-                    let _ = std::process::Command::new("reg")
-                        .args([
-                            "delete",
-                            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
-                            "/v",
-                            "Lanlink",
-                            "/f",
-                        ])
-                        .creation_flags(CREATE_NO_WINDOW)
-                        .output();
-                    return Ok("已开启开机自动启动（管理员最高权限，免弹窗后台常驻）".to_string());
-                }
-            }
             let val = build_win_run_value(&exe);
-            let out = std::process::Command::new("reg")
-                .args([
-                    "add",
-                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
-                    "/v",
-                    "Lanlink",
-                    "/t",
-                    "REG_SZ",
-                    "/d",
-                    &val,
-                    "/f",
-                ])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output()
-                .map_err(|e| format!("调用 reg.exe 失败：{e}"))?;
-            if out.status.success() {
-                Ok("已开启开机自动启动（后台静默常驻）".to_string())
-            } else {
-                Err(format!(
-                    "写入启动项失败：{}",
-                    String::from_utf8_lossy(&out.stderr).trim()
-                ))
-            }
+            cmd.args([
+                "add",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                "/v",
+                "Lanlink",
+                "/t",
+                "REG_SZ",
+                "/d",
+                &val,
+                "/f",
+            ]);
         } else {
-            let _ = std::process::Command::new("schtasks")
-                .args(["/Delete", "/TN", "LanlinkAutostart", "/F"])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output();
-            let _ = std::process::Command::new("reg")
-                .args([
-                    "delete",
-                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
-                    "/v",
-                    "Lanlink",
-                    "/f",
-                ])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output();
-            Ok("已关闭开机自动启动".to_string())
+            cmd.args([
+                "delete",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                "/v",
+                "Lanlink",
+                "/f",
+            ]);
+        }
+        let out = cmd
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("调用 reg.exe 失败：{e}"))?;
+        if out.status.success() || !enabled {
+            Ok(if enabled {
+                "已开启开机自动启动（后台静默常驻）".to_string()
+            } else {
+                "已关闭开机自动启动".to_string()
+            })
+        } else {
+            Err(format!(
+                "写入启动项失败：{}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ))
         }
     }
     #[cfg(not(windows))]

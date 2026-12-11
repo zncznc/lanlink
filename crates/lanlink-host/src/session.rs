@@ -959,7 +959,6 @@ pub async fn run_with_sink(
         &mut mic_ctl,
         &params.state,
         &p2p_offer_tx,
-        client.cursor_shape,
     )
     .await;
 
@@ -1743,7 +1742,6 @@ async fn control_loop(
     mic: &mut MicCtl,
     state: &Arc<HostState>,
     p2p_offer_tx: &mpsc::Sender<std::net::SocketAddr>,
-    cursor_sync: bool,
 ) -> Result<Closed, String> {
     let mut tick = tokio::time::interval(POLL_INTERVAL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1752,9 +1750,6 @@ async fn control_loop(
     metrics_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut state_tick = tokio::time::interval(SYSTEM_STATE_POLL_EVERY);
     state_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut cursor_tick = tokio::time::interval(Duration::from_millis(80));
-    cursor_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut cursor_tracker = crate::cursor::CursorTracker::default();
     // 基线：会话建立这一刻被控端剪贴板里已有的内容不算「新内容」，
     // 不推给控制端 —— 否则一连上就把对面正在用的剪贴板换掉。
     // 代价说明：X11 上这一读是同步的（最多 400ms 等所有者回应），但只在会话开头做一次，
@@ -1975,15 +1970,6 @@ async fn control_loop(
                 debug!(cpu = m.cpu, mem_used = m.mem_used, mem_total = m.mem_total, "推送系统指标");
                 if send_out(out, H2C::Metrics(m)).is_err() {
                     return Ok(Closed::Eof);
-                }
-            }
-            _ = cursor_tick.tick(), if cursor_sync => {
-                if let Some(snap) = crate::cursor::capture_cursor() {
-                    if let Some(msg) = cursor_tracker.next_msg(snap) {
-                        if send_out(out, msg).is_err() {
-                            return Ok(Closed::Eof);
-                        }
-                    }
                 }
             }
             _ = tick.tick() => {

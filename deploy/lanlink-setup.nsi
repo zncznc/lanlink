@@ -14,7 +14,7 @@ Name "lanlink 远程控制 v${VERSION}"
 OutFile "${OUT_FILE}"
 InstallDir "D:\lanlink\app"
 InstallDirRegKey HKCU "Software\Lanlink" "InstallDir"
-RequestExecutionLevel admin
+RequestExecutionLevel user
 SetCompressor /SOLID lzma
 Unicode true
 
@@ -58,18 +58,10 @@ Section "lanlink 主程序" SecMain
   CreateShortcut "$SMPROGRAMS\lanlink\lanlink 远程控制.lnk" "$INSTDIR\lanlink-gui.exe"
   CreateShortcut "$SMPROGRAMS\lanlink\卸载 lanlink.lnk" "$INSTDIR\Uninstall.exe"
   CreateShortcut "$DESKTOP\lanlink 远程控制.lnk" "$INSTDIR\lanlink-gui.exe"
-
-  ; 注册最高权限计划任务 LanlinkElevated，使后续双击启动免 UAC 自动以管理员运行
-  nsExec::ExecToStack "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command $\"$$svc = New-Object -ComObject Schedule.Service; $$svc.Connect(); $$root = $$svc.GetFolder('\'); $$def = $$svc.NewTask(0); $$def.Principal.UserId = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name; $$def.Principal.LogonType = 3; $$def.Principal.RunLevel = 1; $$def.Settings.Enabled = $$true; $$def.Settings.AllowDemandStart = $$true; $$def.Settings.DisallowStartIfOnBatteries = $$false; $$def.Settings.StopIfGoingOnBatteries = $$false; $$def.Settings.ExecutionTimeLimit = 'PT0S'; $$def.Settings.MultipleInstances = 0; $$act = $$def.Actions.Create(0); $$act.Path = '$INSTDIR\lanlink-gui.exe'; $$act.Arguments = '--from-task'; $$act.WorkingDirectory = '$INSTDIR'; $$root.RegisterTaskDefinition('LanlinkElevated', $$def, 6, $$null, $$null, 3, 'D:(A;;GRGX;;;IU)(A;;GA;;;BA)(A;;GA;;;SY)') | Out-Null$\""
-  Pop $0
 SectionEnd
 
 Section "Uninstall"
   nsExec::ExecToStack 'taskkill /IM lanlink-gui.exe /F'
-  Pop $0
-  nsExec::ExecToStack 'schtasks /Delete /TN "LanlinkElevated" /F'
-  Pop $0
-  nsExec::ExecToStack 'schtasks /Delete /TN "LanlinkAutostart" /F'
   Pop $0
   Delete "$DESKTOP\lanlink 远程控制.lnk"
   Delete "$SMPROGRAMS\lanlink\lanlink 远程控制.lnk"

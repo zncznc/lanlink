@@ -71,7 +71,6 @@ impl Phase {
 pub struct Live {
     tx: watch::Sender<Option<Frame>>,
     rx: watch::Receiver<Option<Frame>>,
-    cursor_tx: watch::Sender<Option<crate::control::CursorShapeData>>,
     slot: RwLock<Slot>,
     /// 键鼠/剪贴板计数。跨会话**累积** —— 「这次操控一共发了多少」不会因为重连归零。
     input_stats: Arc<InputStats>,
@@ -123,11 +122,9 @@ struct Slot {
 impl Live {
     pub fn new() -> Self {
         let (tx, rx) = watch::channel::<Option<Frame>>(None);
-        let (cursor_tx, _) = watch::channel(None);
         Self {
             tx,
             rx,
-            cursor_tx,
             slot: RwLock::new(Slot {
                 phase: Phase::Connecting,
                 note: String::new(),
@@ -156,15 +153,6 @@ impl Live {
     /// 给窗口用的帧接收端。**同一个接收端要一直用到进程结束**。
     pub fn frames(&self) -> watch::Receiver<Option<Frame>> {
         self.rx.clone()
-    }
-
-    /// 跨会话不变的光标形状接收端。
-    pub fn cursors(&self) -> watch::Receiver<Option<crate::control::CursorShapeData>> {
-        self.cursor_tx.subscribe()
-    }
-
-    pub fn cursor_tx(&self) -> watch::Sender<Option<crate::control::CursorShapeData>> {
-        self.cursor_tx.clone()
     }
 
     pub fn stats(&self) -> Arc<WatchStats> {
@@ -501,18 +489,6 @@ pub async fn open(
             plan.mic_watch.clone(),
         ),
     };
-    if let Some(l) = live {
-        let mut crx = link.subscribe_cursor();
-        let ctx = l.cursor_tx();
-        watcher.add_task(tokio::spawn(async move {
-            while crx.changed().await.is_ok() {
-                let v = crx.borrow_and_update().clone();
-                if v.is_some() {
-                    let _ = ctx.send(v);
-                }
-            }
-        }));
-    }
     if let (Some(p2p_keys), Some(stun_addr)) = (c.p2p_keys, c.stun_addr) {
         let ctl_tx = link.input();
         let mut offer_rx = link.subscribe_p2p_offer();
