@@ -173,6 +173,9 @@ fn parse_args() -> Result<Args> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    if std::env::args().any(|a| a == "--service") {
+        return lanlink_host::win_service::run_service().map_err(|e| anyhow::anyhow!(e));
+    }
     tracing_subscriber::fmt()
         // 日志走 stderr，stdout 留给凭据横幅这类「给人看的数据」。
         .with_writer(std::io::stderr)

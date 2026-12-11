@@ -60,6 +60,23 @@ extern "system" {
     fn GetSystemMetrics(index: i32) -> i32;
     fn GetDC(hwnd: *mut c_void) -> *mut c_void;
     fn ReleaseDC(hwnd: *mut c_void, hdc: *mut c_void) -> i32;
+    fn OpenInputDesktop(dw_flags: u32, f_inherit: i32, dw_desired_access: u32) -> *mut c_void;
+    fn SetThreadDesktop(h_desktop: *mut c_void) -> i32;
+    fn CloseDesktop(h_desktop: *mut c_void) -> i32;
+}
+
+/// 将抓屏线程切换到当前活动输入桌面（含锁屏与 UAC `Winlogon` 桌面）。
+fn sync_capture_desktop() -> bool {
+    const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+    unsafe {
+        let h = OpenInputDesktop(0, 0, MAXIMUM_ALLOWED);
+        if h.is_null() {
+            return false;
+        }
+        let ok = SetThreadDesktop(h) != 0;
+        CloseDesktop(h);
+        ok
+    }
 }
 
 #[link(name = "gdi32")]
@@ -345,6 +362,7 @@ pub fn spawn_windows_source(
             let mut first = true;
             let mut fail_logged = false;
             let mut last_encoded = Instant::now();
+            let mut dxgi_retry_at: Option<Instant> = None;
 
             while !stop_bg.load(Ordering::Relaxed) {
                 let now = Instant::now();
@@ -391,6 +409,8 @@ pub fn spawn_windows_source(
                         Err(e) => {
                             tracing::warn!(error = %e, "DXGI 采集异常，切换 GDI 回退");
                             dxgi = None;
+                            dxgi_retry_at = Some(Instant::now() + Duration::from_secs(2));
+                            sync_capture_desktop();
                             if gdi.is_none() {
                                 gdi = GdiCapturer::new(opts.grab_x, opts.grab_y, opts.width, opts.height, ew, eh).ok();
                             }
@@ -398,10 +418,36 @@ pub fn spawn_windows_source(
                         }
                     }
                 } else if let Some(ref gc) = gdi {
-                    match gc.capture() {
+                    let cap_res = match gc.capture() {
+                        Ok(b) => Ok(b),
+                        Err(e) => {
+                            if sync_capture_desktop() {
+                                gc.capture()
+                            } else {
+                                Err(e)
+                            }
+                        }
+                    };
+                    match cap_res {
                         Ok(b) => {
                             fail_logged = false;
                             yuv.read_bgra8(BgraSliceU8::new(b, (ew as usize, eh as usize)));
+                            if dxgi_retry_at.is_some_and(|t| Instant::now() >= t) {
+                                if let Ok(dc) = crate::win_dxgi::DxgiCapturer::new(
+                                    opts.grab_x,
+                                    opts.grab_y,
+                                    opts.width,
+                                    opts.height,
+                                    ew,
+                                    eh,
+                                ) {
+                                    tracing::info!("Windows 桌面已恢复，重新启用 DXGI GPU 采集");
+                                    dxgi = Some(dc);
+                                    dxgi_retry_at = None;
+                                } else {
+                                    dxgi_retry_at = Some(Instant::now() + Duration::from_secs(2));
+                                }
+                            }
                         }
                         Err(e) => {
                             if !fail_logged {

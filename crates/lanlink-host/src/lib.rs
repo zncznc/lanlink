@@ -22,6 +22,7 @@ pub mod power;
 pub mod probe;
 pub mod session;
 pub mod term;
+pub mod win_service;
 
 pub use capture::CaptureInput;
 pub use config::{validate_password, HostConfig};

@@ -580,6 +580,13 @@ impl LocalPanel {
     /// 本机被控端配置文件：XDG 是正式位置，另外认一下安装前缀里可能存在的副本。
     fn config_path() -> Option<PathBuf> {
         let mut cands: Vec<PathBuf> = Vec::new();
+        #[cfg(windows)]
+        {
+            let pd = std::env::var_os("ProgramData")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+            cands.push(pd.join("lanlink").join("host.json"));
+        }
         if let Some(x) = std::env::var_os("XDG_CONFIG_HOME") {
             cands.push(PathBuf::from(x).join("lanlink").join("host.json"));
         }

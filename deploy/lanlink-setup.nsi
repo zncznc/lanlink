@@ -14,7 +14,7 @@ Name "lanlink 远程控制 v${VERSION}"
 OutFile "${OUT_FILE}"
 InstallDir "D:\lanlink\app"
 InstallDirRegKey HKCU "Software\Lanlink" "InstallDir"
-RequestExecutionLevel user
+RequestExecutionLevel admin
 SetCompressor /SOLID lzma
 Unicode true
 
@@ -35,7 +35,10 @@ Unicode true
 Section "lanlink 主程序" SecMain
   SetOutPath "$INSTDIR"
 
-  ; 如果旧进程正在后台运行，先温和结束避免覆盖失败
+  ; 如果旧服务或旧进程正在后台运行，先停止避免覆盖失败
+  nsExec::ExecToStack 'sc stop LanlinkService'
+  Pop $0
+  Sleep 1200
   nsExec::ExecToStack 'taskkill /IM lanlink-gui.exe /F'
   Pop $0
   nsExec::ExecToStack 'taskkill /IM lanlink-client.exe /F'
@@ -58,10 +61,40 @@ Section "lanlink 主程序" SecMain
   CreateShortcut "$SMPROGRAMS\lanlink\lanlink 远程控制.lnk" "$INSTDIR\lanlink-gui.exe"
   CreateShortcut "$SMPROGRAMS\lanlink\卸载 lanlink.lnk" "$INSTDIR\Uninstall.exe"
   CreateShortcut "$DESKTOP\lanlink 远程控制.lnk" "$INSTDIR\lanlink-gui.exe"
+
+  ; 清理可能残留的旧版计划任务，统一改为 Windows SYSTEM 服务常驻
+  nsExec::ExecToStack 'schtasks /Delete /TN "LanlinkElevated" /F'
+  Pop $0
+  nsExec::ExecToStack 'schtasks /Delete /TN "LanlinkAutostart" /F'
+  Pop $0
+
+  ; 注册并启动 SYSTEM 服务 LanlinkService（支持锁屏/UAC/高权限窗口远控）
+  nsExec::ExecToStack 'sc delete LanlinkService'
+  Pop $0
+  Sleep 500
+  nsExec::ExecToStack 'sc create LanlinkService binPath= "\"$INSTDIR\lanlink-host.exe\" --service" start= auto DisplayName= "lanlink 远程控制服务"'
+  Pop $0
+  nsExec::ExecToStack 'sc description LanlinkService "lanlink 内网远控 SYSTEM 服务，支持锁屏、UAC 安全桌面与提权窗口操作"'
+  Pop $0
+  nsExec::ExecToStack 'sc failure LanlinkService reset= 60 actions= restart/3000/restart/3000/restart/5000'
+  Pop $0
+  nsExec::ExecToStack 'sc start LanlinkService'
+  Pop $0
 SectionEnd
 
 Section "Uninstall"
+  nsExec::ExecToStack 'sc stop LanlinkService'
+  Pop $0
+  Sleep 1200
+  nsExec::ExecToStack 'sc delete LanlinkService'
+  Pop $0
+  nsExec::ExecToStack 'schtasks /Delete /TN "LanlinkElevated" /F'
+  Pop $0
+  nsExec::ExecToStack 'schtasks /Delete /TN "LanlinkAutostart" /F'
+  Pop $0
   nsExec::ExecToStack 'taskkill /IM lanlink-gui.exe /F'
+  Pop $0
+  nsExec::ExecToStack 'taskkill /IM lanlink-host.exe /F'
   Pop $0
   Delete "$DESKTOP\lanlink 远程控制.lnk"
   Delete "$SMPROGRAMS\lanlink\lanlink 远程控制.lnk"

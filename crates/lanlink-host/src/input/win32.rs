@@ -73,6 +73,29 @@ struct Input {
 extern "system" {
     fn SendInput(c_inputs: u32, p_inputs: *const Input, cb_size: i32) -> u32;
     fn GetSystemMetrics(index: i32) -> i32;
+    fn OpenInputDesktop(dw_flags: u32, f_inherit: i32, dw_desired_access: u32) -> *mut std::ffi::c_void;
+    fn SetThreadDesktop(h_desktop: *mut std::ffi::c_void) -> i32;
+    fn CloseDesktop(h_desktop: *mut std::ffi::c_void) -> i32;
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetLastError() -> u32;
+}
+
+/// 将当前输入线程切换到系统当前活跃的输入桌面（例如 `WinSta0\Default` 或锁屏/UAC `Winlogon`）。
+/// 以 `SYSTEM` 身份运行时，此调用可在锁屏与安全桌面下直接注入键鼠。
+fn sync_thread_to_input_desktop() -> bool {
+    const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+    unsafe {
+        let h = OpenInputDesktop(0, 0, MAXIMUM_ALLOWED);
+        if h.is_null() {
+            return false;
+        }
+        let ok = SetThreadDesktop(h) != 0;
+        CloseDesktop(h);
+        ok
+    }
 }
 
 pub struct Win32Sink;
@@ -241,15 +264,27 @@ impl InputSink for Win32Sink {
         }
 
         if !events.is_empty() {
-            let sent = unsafe {
+            let mut sent = unsafe {
                 SendInput(
                     events.len() as u32,
                     events.as_ptr(),
                     std::mem::size_of::<Input>() as i32,
                 )
             };
+            if sent == 0 && sync_thread_to_input_desktop() {
+                sent = unsafe {
+                    SendInput(
+                        events.len() as u32,
+                        events.as_ptr(),
+                        std::mem::size_of::<Input>() as i32,
+                    )
+                };
+            }
             if sent == 0 {
-                return Err("Win32 SendInput 返回 0（可能被 UIPI 提权窗口拦截）".into());
+                let err = unsafe { GetLastError() };
+                return Err(format!(
+                    "Win32 SendInput 返回 0 (err={err}，可能处于未解锁的断开会话或被安全策略拦截)"
+                ));
             }
         }
         Ok(())
