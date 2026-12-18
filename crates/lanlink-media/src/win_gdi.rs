@@ -380,12 +380,47 @@ pub fn recommended_bitrate_bps(width: u32, height: u32, fps: u32) -> u32 {
     fps_scaled.clamp(2_000_000, 30_000_000) as u32
 }
 
-/// 启动 Windows GDI 抓屏 + 内置 OpenH264 编码线程，持续产出 Annex-B AU。
+#[link(name = "winmm")]
+extern "system" {
+    fn timeBeginPeriod(u_period: u32) -> u32;
+    fn timeEndPeriod(u_period: u32) -> u32;
+}
+
+/// 将 Windows 系统定时器粒度提升到 1ms（默认 15.6ms 会把 60fps 的 sleep 锁死在 ~30fps），
+/// 线程退出时自动还原。
+struct WinTimerResolution;
+
+impl WinTimerResolution {
+    fn acquire_1ms() -> Self {
+        unsafe {
+            let _ = timeBeginPeriod(1);
+        }
+        Self
+    }
+}
+
+impl Drop for WinTimerResolution {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = timeEndPeriod(1);
+        }
+    }
+}
+
+enum WinEncoder {
+    Mf(crate::win_mf::MfH264Encoder),
+    OpenH264 {
+        enc: Encoder,
+        yuv: FastI420,
+    },
+}
+
+/// 启动 Windows 桌面采集（DXGI 优先，GDI 回退）+ H.264 编码线程（Media Foundation 优先，OpenH264 回退），持续产出 Annex-B AU。
 pub fn spawn_windows_source(
     opts: CaptureOptions,
 ) -> Result<(mpsc::Receiver<Au>, Arc<AtomicBool>, JoinHandle<()>), MediaError> {
     let (raw_ew, raw_eh) = ffmpeg::scaled_size(opts.width, opts.height, opts.scale);
-    // OpenH264 I420 要求宽高为偶数
+    // H.264 4:2:0 要求宽高为偶数
     let ew = (raw_ew & !1).max(2);
     let eh = (raw_eh & !1).max(2);
     let fps = opts.fps.clamp(1, 60);
@@ -396,28 +431,44 @@ pub fn spawn_windows_source(
     };
 
     let gop = (fps * 2).max(15);
-    let enc_threads = std::thread::available_parallelism()
-        .map(|n| n.get().clamp(2, 4) as u16)
-        .unwrap_or(4);
-    let cfg = EncoderConfig::new()
-        .bitrate(BitRate::from_bps(bps))
-        .max_frame_rate(FrameRate::from_hz(fps as f32))
-        .usage_type(UsageType::ScreenContentRealTime)
-        .rate_control_mode(RateControlMode::Bitrate)
-        .complexity(Complexity::Low)
-        .num_threads(enc_threads)
-        .adaptive_quantization(false)
-        .background_detection(false)
-        .scene_change_detect(false)
-        .skip_frames(true)
-        .sps_pps_strategy(SpsPpsStrategy::ConstantId)
-        .intra_frame_period(IntraFramePeriod::from_num_frames(gop))
-        .profile(Profile::Baseline)
-        .level(Level::Level_5_2);
-
-    // 先在调用线程验证编码器可初始化，有错当场返回
-    let mut encoder = Encoder::with_api_config(OpenH264API::from_source(), cfg)
-        .map_err(|e| MediaError::Decoder(format!("初始化 OpenH264 编码器失败: {e}")))?;
+    let mut encoder = match crate::win_mf::MfH264Encoder::new(ew, eh, fps, bps, gop) {
+        Ok(mf) => {
+            tracing::info!(
+                encoder = mf.name(),
+                hw = mf.is_hardware(),
+                ew,
+                eh,
+                fps,
+                bps,
+                "Windows 已启用 Media Foundation H.264 编码器"
+            );
+            WinEncoder::Mf(mf)
+        }
+        Err(e) => {
+            tracing::info!(error = %e, "Media Foundation H.264 不可用，回退内置 OpenH264 软编");
+            let enc_threads = std::thread::available_parallelism()
+                .map(|n| n.get().clamp(2, 4) as u16)
+                .unwrap_or(4);
+            let cfg = EncoderConfig::new()
+                .bitrate(BitRate::from_bps(bps))
+                .max_frame_rate(FrameRate::from_hz(fps as f32))
+                .usage_type(UsageType::ScreenContentRealTime)
+                .rate_control_mode(RateControlMode::Bitrate)
+                .complexity(Complexity::Low)
+                .num_threads(enc_threads)
+                .adaptive_quantization(false)
+                .background_detection(false)
+                .scene_change_detect(false)
+                .skip_frames(false)
+                .sps_pps_strategy(SpsPpsStrategy::ConstantId)
+                .intra_frame_period(IntraFramePeriod::from_num_frames(gop))
+                .profile(Profile::Baseline)
+                .level(Level::Level_5_2);
+            let enc = Encoder::with_api_config(OpenH264API::from_source(), cfg)
+                .map_err(|e| MediaError::Decoder(format!("初始化 OpenH264 编码器失败: {e}")))?;
+            WinEncoder::OpenH264 { enc, yuv: FastI420::new(ew as usize, eh as usize) }
+        }
+    };
 
     let (tx, rx) = mpsc::channel::<Au>(4);
     let stop = Arc::new(AtomicBool::new(false));
@@ -426,6 +477,7 @@ pub fn spawn_windows_source(
     let worker = std::thread::Builder::new()
         .name("lanlink-win-enc".to_string())
         .spawn(move || {
+            let _timer_guard = WinTimerResolution::acquire_1ms();
             let mut dxgi = match crate::win_dxgi::DxgiCapturer::new(
                 opts.grab_x,
                 opts.grab_y,
@@ -453,7 +505,6 @@ pub fn spawn_windows_source(
                     }
                 };
             }
-            let mut yuv = FastI420::new(ew as usize, eh as usize);
             let started = Instant::now();
             let frame_interval = Duration::from_secs_f64(1.0 / fps as f64);
             let mut next_tick = Instant::now();
@@ -469,7 +520,7 @@ pub fn spawn_windows_source(
             while !stop_bg.load(Ordering::Relaxed) {
                 let now = Instant::now();
                 if now < next_tick {
-                    std::thread::sleep((next_tick - now).min(Duration::from_millis(50)));
+                    std::thread::sleep((next_tick - now).min(Duration::from_millis(16)));
                     continue;
                 }
                 next_tick += frame_interval;
@@ -478,20 +529,53 @@ pub fn spawn_windows_source(
                 }
                 // 网络发送拥塞时短暂让步，避免 60fps 下因长休眠掉帧同时防止陈旧帧堆积。
                 if tx.capacity() == 0 {
-                    std::thread::sleep(Duration::from_millis(2));
+                    std::thread::sleep(Duration::from_millis(1));
                     continue;
                 }
 
+                let mut encoded_chunks: Vec<Vec<u8>> = Vec::new();
                 let mut idle_skip = false;
+                let mut encode_bgra = |bgra: &[u8], first_flag: &mut bool, chunks_out: &mut Vec<Vec<u8>>| {
+                    match &mut encoder {
+                        WinEncoder::Mf(mf) => {
+                            if *first_flag {
+                                mf.force_keyframe();
+                                *first_flag = false;
+                            }
+                            match mf.encode_bgra(bgra) {
+                                Ok(v) => chunks_out.extend(v),
+                                Err(e) => tracing::warn!(error = %e, "MF 编码单帧失败"),
+                            }
+                        }
+                        WinEncoder::OpenH264 { enc, yuv } => {
+                            yuv.fill_from_bgra(bgra);
+                            if *first_flag {
+                                enc.force_intra_frame();
+                                *first_flag = false;
+                            }
+                            match enc.encode(yuv) {
+                                Ok(bs) => {
+                                    let mut raw = Vec::with_capacity(16 * 1024);
+                                    bs.write_vec(&mut raw);
+                                    if !raw.is_empty() {
+                                        chunks_out.push(raw);
+                                    }
+                                }
+                                Err(e) => tracing::warn!(error = %e, "OpenH264 编码单帧失败"),
+                            }
+                        }
+                    }
+                };
+
                 if let Some(ref mut dc) = dxgi {
-                    let wait_ms = (500 / fps).clamp(4, 16);
+                    let wait_ms = (1000 / fps).clamp(2, 16);
                     match dc.capture(wait_ms) {
                         Ok(crate::win_dxgi::DxgiFrame::Updated(b)) => {
                             fail_logged = false;
-                            yuv.fill_from_bgra(b);
+                            encode_bgra(b, &mut first, &mut encoded_chunks);
                         }
                         Ok(crate::win_dxgi::DxgiFrame::Unchanged) => {
-                            // 静止画面每 1 秒仍允许 GDI/心跳保活，否则直接跳过 CPU 编码
+                            // 静止画面每 1 秒仍允许 GDI/心跳保活，否则直接跳过编码省流
                             if !first && last_encoded.elapsed() < Duration::from_secs(1) {
                                 idle_skip = true;
                             } else {
@@ -500,7 +584,7 @@ pub fn spawn_windows_source(
                                 }
                                 if let Some(ref gc) = gdi {
                                     if let Ok(b) = gc.capture() {
-                                        yuv.fill_from_bgra(b);
+                                        encode_bgra(b, &mut first, &mut encoded_chunks);
                                     } else {
                                         idle_skip = true;
                                     }
@@ -534,7 +618,7 @@ pub fn spawn_windows_source(
                     match cap_res {
                         Ok(b) => {
                             fail_logged = false;
-                            yuv.fill_from_bgra(b);
+                            encode_bgra(b, &mut first, &mut encoded_chunks);
                             if dxgi_retry_at.is_some_and(|t| Instant::now() >= t) {
                                 if let Ok(dc) = crate::win_dxgi::DxgiCapturer::new(
                                     opts.grab_x,
@@ -565,33 +649,23 @@ pub fn spawn_windows_source(
                     break;
                 }
 
-                if idle_skip {
+                if idle_skip || encoded_chunks.is_empty() {
                     continue;
                 }
                 last_encoded = Instant::now();
-                if first {
-                    encoder.force_intra_frame();
-                    first = false;
-                }
-                let bs = match encoder.encode(&yuv) {
-                    Ok(b) => b,
-                    Err(e) => {
-                        tracing::warn!(error = %e, "OpenH264 编码单帧失败");
+                for raw in encoded_chunks {
+                    if raw.is_empty() {
                         continue;
                     }
-                };
-                // 拼出标准 Annex-B AU（带 AUD 头）
-                let mut data = Vec::with_capacity(6 + 16 * 1024);
-                data.extend_from_slice(&[0, 0, 0, 1, 0x09, 0x10]);
-                bs.write_vec(&mut data);
-                if data.len() <= 6 {
-                    tracing::debug!("OpenH264 跳过空帧");
-                    continue;
-                }
-                let keyframe = annexb::is_keyframe_au(&data);
-                let ts_us = started.elapsed().as_micros() as u64;
-                if tx.blocking_send(Au { ts_us, data, keyframe }).is_err() {
-                    return;
+                    // 拼出标准 Annex-B AU（带 AUD 头）
+                    let mut data = Vec::with_capacity(6 + raw.len());
+                    data.extend_from_slice(&[0, 0, 0, 1, 0x09, 0x10]);
+                    data.extend_from_slice(&raw);
+                    let keyframe = annexb::is_keyframe_au(&data);
+                    let ts_us = started.elapsed().as_micros() as u64;
+                    if tx.blocking_send(Au { ts_us, data, keyframe }).is_err() {
+                        return;
+                    }
                 }
             }
         })

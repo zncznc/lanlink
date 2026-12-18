@@ -601,8 +601,8 @@ impl App {
         let sc = self.scale.trim();
         if !fps.is_empty() && fps.parse::<u32>().is_ok() {
             a.extend(["--fps".into(), fps.to_string()]);
-        } else if !self.direct.trim().is_empty() && (sc.is_empty() || sc == "1.0") {
-            // 局域网/直连默认原画即采用 60fps
+        } else if sc.is_empty() || sc == "1.0" {
+            // 原画默认采用 60fps（直连与自建局域网中继均生效）
             a.extend(["--fps".into(), "60".into()]);
         }
         if !sc.is_empty() && sc.parse::<f64>().is_ok() {
