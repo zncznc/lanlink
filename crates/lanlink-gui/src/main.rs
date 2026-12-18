@@ -598,10 +598,13 @@ impl App {
             _ => {}
         }
         let fps = self.fps.trim();
+        let sc = self.scale.trim();
         if !fps.is_empty() && fps.parse::<u32>().is_ok() {
             a.extend(["--fps".into(), fps.to_string()]);
+        } else if !self.direct.trim().is_empty() && (sc.is_empty() || sc == "1.0") {
+            // 局域网/直连默认原画即采用 60fps
+            a.extend(["--fps".into(), "60".into()]);
         }
-        let sc = self.scale.trim();
         if !sc.is_empty() && sc.parse::<f64>().is_ok() {
             a.extend(["--scale".into(), sc.to_string()]);
         }
@@ -1601,11 +1604,22 @@ impl App {
                     ui.group(|ui| {
                         ui.horizontal_wrapped(|ui| {
                             ui.strong("⚡ 远程进行中 · 热切换控制");
-                            for (label, s) in [("原画", "1.0"), ("高清75%", "0.75"), ("流畅50%", "0.5")] {
+                            for (label, s, preset_fps) in [
+                                ("原画 60fps", "1.0", Some(60u32)),
+                                ("高清75%", "0.75", None),
+                                ("流畅50%", "0.5", None),
+                            ] {
                                 if ui.button(label).clicked() {
-                                    let _ = std::fs::write(Self::cfg_dir().join("live-video.json"), format!(r#"{{"scale":{s}}}"#));
+                                    let payload = match preset_fps {
+                                        Some(f) => format!(r#"{{"scale":{s},"fps":{f}}}"#),
+                                        None => format!(r#"{{"scale":{s}}}"#),
+                                    };
+                                    let _ = std::fs::write(Self::cfg_dir().join("live-video.json"), payload);
                                     self.scale = s.to_string();
-                                    self.status = format!("已热切换分辨率比例为 {label}");
+                                    if let Some(f) = preset_fps {
+                                        self.fps = f.to_string();
+                                    }
+                                    self.status = format!("已热切换画质为 {label}");
                                 }
                             }
                             for f in [15u32, 24, 30, 60] {
@@ -2192,7 +2206,7 @@ fn main() {
         ..Default::default()
     };
     if let Err(e) = eframe::run_native(
-        "lanlink 远程控制 v0.27.4",
+        "lanlink 远程控制 v0.28.0",
         opts,
         Box::new(move |cc| {
             if let Ok(mut guard) = ui_ctx.lock() {

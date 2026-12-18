@@ -218,8 +218,12 @@ impl App {
         if let Some(s) = scale {
             self.cur_scale = s.clamp(0.25, 1.0);
         }
+        let restore_auto = scale.is_some_and(|s| s >= 0.99) || fps.is_some_and(|f| f >= 45);
+        if restore_auto {
+            self.auto_adapted_rtt = false;
+        }
         self.send_input(C2H::VideoSet(VideoSet {
-            quality: Quality::Keep,
+            quality: if restore_auto { Quality::Auto } else { Quality::Keep },
             max_bitrate_kbps: 0,
             fps: fps.unwrap_or(0),
             scale: scale.unwrap_or(0.0),
@@ -229,7 +233,7 @@ impl App {
     }
 
     fn poll_hot_ctrl(&mut self) {
-        if self.last_hot_check.elapsed() < std::time::Duration::from_millis(400) {
+        if self.last_hot_check.elapsed() < std::time::Duration::from_millis(120) {
             return;
         }
         self.last_hot_check = std::time::Instant::now();

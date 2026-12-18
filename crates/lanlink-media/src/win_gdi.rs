@@ -284,13 +284,13 @@ impl Drop for GdiCapturer {
     }
 }
 
-/// 按输出分辨率和帧率推算 Auto 档默认目标码率（bps），保证 1080p@30fps 清晰流畅。
+/// 按输出分辨率和帧率推算 Auto 档默认目标码率（bps），兼顾局域网高分屏 60fps 清晰流畅。
 pub fn recommended_bitrate_bps(width: u32, height: u32, fps: u32) -> u32 {
     let pixels = (width as u64).saturating_mul(height as u64);
     let ref_pixels = 1920u64 * 1080u64;
     let base_bps = (8_000_000u64.saturating_mul(pixels) / ref_pixels).clamp(2_000_000, 16_000_000);
     let fps_scaled = base_bps.saturating_mul((fps as u64).max(15)) / 30;
-    fps_scaled.clamp(2_000_000, 20_000_000) as u32
+    fps_scaled.clamp(2_000_000, 30_000_000) as u32
 }
 
 /// 启动 Windows GDI 抓屏 + 内置 OpenH264 编码线程，持续产出 Annex-B AU。
@@ -324,7 +324,7 @@ pub fn spawn_windows_source(
     let mut encoder = Encoder::with_api_config(OpenH264API::from_source(), cfg)
         .map_err(|e| MediaError::Decoder(format!("初始化 OpenH264 编码器失败: {e}")))?;
 
-    let (tx, rx) = mpsc::channel::<Au>(2);
+    let (tx, rx) = mpsc::channel::<Au>(4);
     let stop = Arc::new(AtomicBool::new(false));
     let stop_bg = stop.clone();
 
@@ -381,15 +381,16 @@ pub fn spawn_windows_source(
                 if next_tick + frame_interval < now {
                     next_tick = now;
                 }
-                // 网络发送拥塞时跳过本帧采集与编码，避免陈旧帧堆积产生数秒操作延迟。
+                // 网络发送拥塞时短暂让步，避免 60fps 下因长休眠掉帧同时防止陈旧帧堆积。
                 if tx.capacity() == 0 {
-                    std::thread::sleep(Duration::from_millis(8));
+                    std::thread::sleep(Duration::from_millis(2));
                     continue;
                 }
 
                 let mut idle_skip = false;
                 if let Some(ref mut dc) = dxgi {
-                    match dc.capture(16) {
+                    let wait_ms = (500 / fps).clamp(4, 16);
+                    match dc.capture(wait_ms) {
                         Ok(crate::win_dxgi::DxgiFrame::Updated(b)) => {
                             fail_logged = false;
                             yuv.read_bgra8(BgraSliceU8::new(b, (ew as usize, eh as usize)));
