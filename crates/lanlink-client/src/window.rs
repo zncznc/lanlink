@@ -166,9 +166,18 @@ struct App {
     last_hot_check: std::time::Instant,
     /// 上报了多少条键鼠消息（收工时的证据数字）。
     input_sent: u64,
-    /// 最近邻缩放 X 坐标源字节偏移查表缓存（键为 `(dw, fw)`）。
+    /// 最近邻缩放 X 坐标源字节偏移查表缓存（键为 `(dw, sx0, vw)`）。
     x_lut: Vec<usize>,
-    x_lut_key: (u32, u32),
+    x_lut_key: (u32, u32, u32),
+    /// 本地视口缩放倍率（1.0 = 完整画面，>1.0 = 局部放大便于看清高分屏文字）。
+    zoom: f32,
+    /// 放大时视口中心在远端画面中的归一化坐标（0.0..=1.0）。
+    pan_x: f32,
+    pan_y: f32,
+    /// true = 铺满拉伸无黑边，false = 保持宽高比居中适配。
+    stretch: bool,
+    /// 是否处于 F11 全屏。
+    fullscreen: bool,
 }
 
 impl App {
@@ -207,7 +216,12 @@ impl App {
             last_hot_check: std::time::Instant::now(),
             input_sent: 0,
             x_lut: Vec::new(),
-            x_lut_key: (0, 0),
+            x_lut_key: (0, 0, 0),
+            zoom: 1.0,
+            pan_x: 0.5,
+            pan_y: 0.5,
+            stretch: false,
+            fullscreen: false,
         }
     }
 
@@ -249,11 +263,71 @@ impl App {
         }
     }
 
-    /// 画面在窗口里的实际位置。光标换算必须用它，不能用整个窗口 —— 否则留黑边时点哪儿都偏。
-    fn image_rect(&self) -> Option<Rect> {
+    /// 计算当前缩放/铺满模式下：(窗口目标矩形, 源帧裁剪起点 sx0/sy0, 源帧裁剪尺寸 vw/vh)。
+    fn view_geometry(&self, fw: u32, fh: u32, ww: u32, wh: u32) -> (Rect, u32, u32, u32, u32) {
+        let z = self.zoom.clamp(1.0, 3.0);
+        let vw = ((fw as f32) / z).round().clamp(1.0, fw as f32) as u32;
+        let vh = ((fh as f32) / z).round().clamp(1.0, fh as f32) as u32;
+        let max_sx = fw.saturating_sub(vw);
+        let max_sy = fh.saturating_sub(vh);
+        let sx0 = ((self.pan_x * fw as f32 - vw as f32 * 0.5).clamp(0.0, max_sx as f32)) as u32;
+        let sy0 = ((self.pan_y * fh as f32 - vh as f32 * 0.5).clamp(0.0, max_sy as f32)) as u32;
+        let r = if self.stretch {
+            Rect { ox: 0, oy: 0, w: ww, h: wh }
+        } else {
+            fit_rect(vw, vh, ww, wh)
+        };
+        (r, sx0, sy0, vw, vh)
+    }
+
+    fn adjust_zoom(&mut self, next_zoom: f32) {
+        let z = next_zoom.clamp(1.0, 3.0);
+        self.zoom = if z < 1.04 { 1.0 } else { z };
+        if self.zoom <= 1.0 {
+            self.pan_x = 0.5;
+            self.pan_y = 0.5;
+        }
+        self.last_frame_at = None;
+        if let Some(w) = self.window.clone() {
+            let s = w.inner_size();
+            w.set_title(&self.shown_title(s.width, s.height));
+            w.request_redraw();
+        }
+    }
+
+    /// 画面在窗口里的实际位置与源帧视口（光标换算必须与 blit 严格共用）。
+    fn map_cursor_to_remote(&mut self, px: f64, py: f64) -> Option<(f32, f32)> {
         let (fw, fh) = self.frame_sz?;
         let size = self.window.as_ref()?.inner_size();
-        Some(fit_rect(fw, fh, size.width, size.height))
+        let (r, sx0, sy0, vw, vh) = self.view_geometry(fw, fh, size.width, size.height);
+        let (u, v) = norm_point(px, py, r)?;
+        if self.zoom > 1.01 {
+            let mut moved = false;
+            let step = 0.03 / self.zoom;
+            if u < 0.08 {
+                self.pan_x = (self.pan_x - step).max(0.0);
+                moved = true;
+            } else if u > 0.92 {
+                self.pan_x = (self.pan_x + step).min(1.0);
+                moved = true;
+            }
+            if v < 0.08 {
+                self.pan_y = (self.pan_y - step).max(0.0);
+                moved = true;
+            } else if v > 0.92 {
+                self.pan_y = (self.pan_y + step).min(1.0);
+                moved = true;
+            }
+            if moved {
+                self.last_frame_at = None;
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
+            }
+        }
+        let nx = ((sx0 as f32 + u * vw as f32) / fw as f32).clamp(0.0, 1.0);
+        let ny = ((sy0 as f32 + v * vh as f32) / fh as f32).clamp(0.0, 1.0);
+        Some((nx, ny))
     }
 
     fn send_input(&mut self, m: C2H) {
@@ -296,9 +370,15 @@ impl App {
         window.set_title(&self.shown_title(s.width, s.height));
     }
 
-    /// 标题 = 既有内容 + 捕获模式标注（一眼能看出现在走的是哪条移动路径）。
+    /// 标题 = 既有内容 + 缩放/铺满/捕获模式标注。
     fn shown_title(&self, ww: u32, wh: u32) -> String {
         let mut s = self.overlay.title(ww, wh);
+        if self.zoom > 1.01 {
+            s.push_str(&format!(" · 缩放 {:.1}x", self.zoom));
+        }
+        if self.stretch {
+            s.push_str(" · 铺满");
+        }
         if self.capture.enabled() {
             s.push_str(" · 捕获模式（F8 退出）");
         }
@@ -350,9 +430,7 @@ impl App {
             return;
         }
 
-        // 等比缩放（支持缩小与放大）—— 与 `input::fit_rect` / `norm_point` 共用同一矩形，
-        // 保证任意分辨率（含竖屏 1080x1920）与任意窗口尺寸下整屏可见且鼠标零漂移。
-        let r = fit_rect(frame.width, frame.height, ww, wh);
+        let (r, sx0, sy0, vw, vh) = self.view_geometry(frame.width, frame.height, ww, wh);
         let (dw, dh, ox, oy) = (r.w, r.h, r.ox, r.oy);
         if dw == 0 || dh == 0 {
             self.buf.fill(BG);
@@ -385,7 +463,7 @@ impl App {
         }
 
         let (fw, fh) = (frame.width as usize, frame.height as usize);
-        if dw_usize == fw && dh_usize == fh {
+        if sx0 == 0 && sy0 == 0 && vw == frame.width && vh == frame.height && dw_usize == fw && dh_usize == fh {
             // 1:1 尺寸快速路径：无缩放除法，小端 BGRA 直接转 0RGB
             let row_bytes = fw * 4;
             for y in 0..dh_usize {
@@ -398,21 +476,25 @@ impl App {
                 }
             }
         } else {
-            if self.x_lut_key != (dw, frame.width) {
+            if self.x_lut_key != (dw, sx0, vw) {
                 self.x_lut.clear();
                 self.x_lut.reserve(dw_usize);
                 let dw_u64 = dw as u64;
-                let fw_u64 = fw as u64;
+                let vw_u64 = vw as u64;
+                let sx0_u64 = sx0 as u64;
+                let max_x = (fw - 1) as u64;
                 for x in 0..dw {
-                    let sx = ((x as u64 * fw_u64) / dw_u64).min(fw_u64 - 1) as usize;
+                    let sx = (sx0_u64 + (x as u64 * vw_u64) / dw_u64).min(max_x) as usize;
                     self.x_lut.push(sx * 4);
                 }
-                self.x_lut_key = (dw, frame.width);
+                self.x_lut_key = (dw, sx0, vw);
             }
             let dh_u64 = dh as u64;
-            let fh_u64 = fh as u64;
+            let vh_u64 = vh as u64;
+            let sy0_u64 = sy0 as u64;
+            let max_y = (fh - 1) as u64;
             for y in 0..dh {
-                let sy = ((y as u64 * fh_u64) / dh_u64).min(fh_u64 - 1) as usize;
+                let sy = (sy0_u64 + (y as u64 * vh_u64) / dh_u64).min(max_y) as usize;
                 let srow = sy * fw * 4;
                 let drow = (oy_usize + y as usize) * ww_usize + ox_usize;
                 let src = &frame.pixels[srow..srow + fw * 4];
@@ -577,7 +659,8 @@ impl ApplicationHandler for App {
         }
         let attrs = Window::default_attributes()
             .with_title(self.overlay.title(0, 0))
-            .with_inner_size(winit::dpi::LogicalSize::new(1280.0, 720.0));
+            .with_inner_size(winit::dpi::LogicalSize::new(1280.0, 720.0))
+            .with_maximized(true);
         let window = match event_loop.create_window(attrs) {
             Ok(w) => Arc::new(w),
             Err(e) => {
@@ -634,8 +717,7 @@ impl ApplicationHandler for App {
                 if self.capture.enabled() {
                     return;
                 }
-                let Some(r) = self.image_rect() else { return };
-                if let Some((x, y)) = norm_point(position.x, position.y, r) {
+                if let Some((x, y)) = self.map_cursor_to_remote(position.x, position.y) {
                     self.send_input(C2H::MouseMoveAbs { x, y });
                 }
             }
@@ -651,6 +733,12 @@ impl ApplicationHandler for App {
                     MouseScrollDelta::LineDelta(x, y) => line_units(x, y),
                     MouseScrollDelta::PixelDelta(p) => self.wheel.feed_pixels(p.x, p.y),
                 };
+                // Ctrl+Alt+滚轮：本地缩放远端画面（避免每次都去切分辨率）
+                if self.mods.ctrl && self.mods.alt && dy != 0 {
+                    let factor = if dy > 0 { 1.15 } else { 1.0 / 1.15 };
+                    self.adjust_zoom(self.zoom * factor);
+                    return;
+                }
                 if dx != 0 || dy != 0 {
                     self.send_input(C2H::MouseWheel { dx, dy });
                 }
@@ -682,6 +770,21 @@ impl ApplicationHandler for App {
                     }
                     return;
                 }
+                if event.state == ElementState::Pressed
+                    && !event.repeat
+                    && matches!(event.physical_key, PhysicalKey::Code(KeyCode::F11))
+                {
+                    self.fullscreen = !self.fullscreen;
+                    if let Some(w) = &self.window {
+                        let fs = if self.fullscreen {
+                            Some(winit::window::Fullscreen::Borderless(None))
+                        } else {
+                            None
+                        };
+                        w.set_fullscreen(fs);
+                    }
+                    return;
+                }
                 if event.state == ElementState::Pressed && !event.repeat && self.mods.ctrl && self.mods.alt {
                     match event.physical_key {
                         PhysicalKey::Code(KeyCode::Digit1) => {
@@ -694,6 +797,28 @@ impl ApplicationHandler for App {
                         }
                         PhysicalKey::Code(KeyCode::Digit3) => {
                             self.apply_live_video(None, Some(0.5));
+                            return;
+                        }
+                        PhysicalKey::Code(KeyCode::Equal) => {
+                            self.adjust_zoom(self.zoom * 1.2);
+                            return;
+                        }
+                        PhysicalKey::Code(KeyCode::Minus) => {
+                            self.adjust_zoom(self.zoom / 1.2);
+                            return;
+                        }
+                        PhysicalKey::Code(KeyCode::Digit0) => {
+                            self.adjust_zoom(1.0);
+                            return;
+                        }
+                        PhysicalKey::Code(KeyCode::KeyS) => {
+                            self.stretch = !self.stretch;
+                            self.last_frame_at = None;
+                            if let Some(w) = self.window.clone() {
+                                let s = w.inner_size();
+                                w.set_title(&self.shown_title(s.width, s.height));
+                                w.request_redraw();
+                            }
                             return;
                         }
                         PhysicalKey::Code(KeyCode::KeyF) => {

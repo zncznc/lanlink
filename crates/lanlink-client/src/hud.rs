@@ -134,29 +134,25 @@ fn fill_rounded_card(
     }
 }
 
-fn draw_text_2x(buf: &mut [u32], ww: usize, wh: usize, mut x: usize, y: usize, text: &str, rgb: u32) {
+fn draw_text_1x(buf: &mut [u32], ww: usize, wh: usize, mut x: usize, y: usize, text: &str, rgb: u32) {
     for ch in text.chars() {
-        if x + 12 >= ww {
+        if x + 6 >= ww {
             break;
         }
         let g = glyph_5x7(ch);
         for (ry, bits) in g.iter().enumerate() {
-            let py = y + ry * 2;
-            if py + 1 >= wh {
+            let py = y + ry;
+            if py >= wh {
                 break;
             }
+            let row = py * ww;
             for rx in 0..5 {
                 if (bits & (1 << (4 - rx))) != 0 {
-                    let px = x + rx * 2;
-                    for dy in 0..2 {
-                        let row = (py + dy) * ww;
-                        buf[row + px] = rgb;
-                        buf[row + px + 1] = rgb;
-                    }
+                    buf[row + x + rx] = rgb;
                 }
             }
         }
-        x += 12;
+        x += 6;
     }
 }
 
@@ -181,16 +177,16 @@ pub struct HudData<'a> {
     pub jitter_msg: Option<&'a str>,
 }
 
-/// 将右下角透明性能悬浮卡绘制到 `0RGB` 帧缓冲中。
+/// 将右下角紧凑型透明性能悬浮卡绘制到 `0RGB` 帧缓冲中（1x 字体两行精简布局）。
 pub fn draw_bottom_right_hud(buf: &mut [u32], ww: u32, wh: u32, d: &HudData<'_>) {
     let (ww_u, wh_u) = (ww as usize, wh as usize);
     if buf.len() != ww_u * wh_u {
         return;
     }
     let rate = if d.kbps >= 1000.0 {
-        format!("{:.1} MBPS", d.kbps / 1000.0)
+        format!("{:.1}M", d.kbps / 1000.0)
     } else {
-        format!("{:.0} KBPS", d.kbps)
+        format!("{:.0}K", d.kbps)
     };
     let rtt = match d.rtt_ms {
         Some(ms) => format!("{ms:.1}MS"),
@@ -201,20 +197,24 @@ pub fn draw_bottom_right_hud(buf: &mut [u32], ww: u32, wh: u32, d: &HudData<'_>)
     } else {
         format!("{:.0}", d.fps)
     };
-
-    let line1 = format!("{} | UP {}", d.protocol, d.time_str);
-    let line2 = format!("{}x{} | {} FPS | {}", d.res_w, d.res_h, fps_str, rate);
-    let line3 = match d.jitter_msg {
-        Some(warn_txt) => format!("RTT {} | LOSS {:.1}% | ! {}", rtt, d.loss_pct, warn_txt),
-        None => format!("RTT {} | LOSS {:.1}% | F9:HUD", rtt, d.loss_pct),
+    let short_proto = if d.protocol.starts_with("DIRECT") {
+        "DIRECT"
+    } else {
+        "RELAY"
     };
 
-    let max_chars = line1.len().max(line2.len()).max(line3.len());
-    let pad_x = 14usize;
-    let pad_y = 10usize;
-    let card_w = (max_chars * 12 + pad_x * 2 + 12).max(252);
-    let card_h = 3 * 14 + 2 * 8 + pad_y * 2;
-    let margin = 14usize;
+    let line1 = format!("{} FPS | {} | {}", fps_str, rate, rtt);
+    let line2 = match d.jitter_msg {
+        Some(warn_txt) => format!("! {} | F9", warn_txt),
+        None => format!("{}x{} | {} | F9", d.res_w, d.res_h, short_proto),
+    };
+
+    let max_chars = line1.len().max(line2.len());
+    let pad_x = 8usize;
+    let pad_y = 6usize;
+    let card_w = (max_chars * 6 + pad_x * 2 + 8).max(132);
+    let card_h = 2 * 7 + 5 + pad_y * 2;
+    let margin = 10usize;
 
     if ww_u < card_w + margin * 2 || wh_u < card_h + margin * 2 {
         return;
@@ -223,23 +223,21 @@ pub fn draw_bottom_right_hud(buf: &mut [u32], ww: u32, wh: u32, d: &HudData<'_>)
     let x0 = ww_u - card_w - margin;
     let y0 = wh_u - card_h - margin;
 
-    // 靛蓝半透明圆角磨砂悬浮卡
     let border_rgb = if d.jitter_msg.is_some() { 0x00FF_7A59 } else { 0x006A_82C8 };
-    fill_rounded_card(buf, ww_u, wh_u, x0, y0, card_w, card_h, 8, border_rgb);
+    fill_rounded_card(buf, ww_u, wh_u, x0, y0, card_w, card_h, 5, border_rgb);
 
-    // 左上角在线状态小圆点
+    // 左上角在线状态小圆点（4x4）
     let dot_rgb = if d.jitter_msg.is_some() { 0x00FF_AA55 } else { 0x0046_D38A };
-    for dy in 0..6usize {
-        let row = (y0 + pad_y + 4 + dy) * ww_u;
-        for dx in 0..6usize {
+    for dy in 0..4usize {
+        let row = (y0 + pad_y + 2 + dy) * ww_u;
+        for dx in 0..4usize {
             buf[row + x0 + pad_x + dx] = dot_rgb;
         }
     }
 
-    draw_text_2x(buf, ww_u, wh_u, x0 + pad_x + 12, y0 + pad_y, &line1, 0x00B8_CCFF);
-    draw_text_2x(buf, ww_u, wh_u, x0 + pad_x, y0 + pad_y + 22, &line2, 0x00F4_F7FF);
-    let c3 = if d.jitter_msg.is_some() { 0x00FF_B266 } else { 0x009E_E6B8 };
-    draw_text_2x(buf, ww_u, wh_u, x0 + pad_x, y0 + pad_y + 44, &line3, c3);
+    draw_text_1x(buf, ww_u, wh_u, x0 + pad_x + 8, y0 + pad_y, &line1, 0x00F4_F7FF);
+    let c2 = if d.jitter_msg.is_some() { 0x00FF_B266 } else { 0x009E_E6B8 };
+    draw_text_1x(buf, ww_u, wh_u, x0 + pad_x, y0 + pad_y + 12, &line2, c2);
 }
 
 #[cfg(test)]

@@ -13,10 +13,10 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use openh264::encoder::{
-    BitRate, Encoder, EncoderConfig, FrameRate, IntraFramePeriod, Level, Profile, RateControlMode,
-    SpsPpsStrategy, UsageType,
+    BitRate, Complexity, Encoder, EncoderConfig, FrameRate, IntraFramePeriod, Level, Profile,
+    RateControlMode, SpsPpsStrategy, UsageType,
 };
-use openh264::formats::{BgraSliceU8, YUVBuffer};
+use openh264::formats::YUVSource;
 use openh264::OpenH264API;
 use tokio::sync::mpsc;
 
@@ -284,6 +284,93 @@ impl Drop for GdiCapturer {
     }
 }
 
+/// 高速 BGRA → I420 缓冲：按 2×2 块整数 BT.601 转换，避免通用 `read_bgra8` 的逐像素开销，
+/// 满足 2K@60fps 实时编码预算。
+struct FastI420 {
+    w: usize,
+    h: usize,
+    y: Vec<u8>,
+    u: Vec<u8>,
+    v: Vec<u8>,
+}
+
+impl FastI420 {
+    fn new(w: usize, h: usize) -> Self {
+        let uv_len = (w / 2) * (h / 2);
+        Self {
+            w,
+            h,
+            y: vec![16u8; w * h],
+            u: vec![128u8; uv_len],
+            v: vec![128u8; uv_len],
+        }
+    }
+
+    fn fill_from_bgra(&mut self, bgra: &[u8]) {
+        let w = self.w;
+        let h = self.h;
+        let stride = w * 4;
+        if bgra.len() < stride * h {
+            return;
+        }
+        let half_w = w / 2;
+        for row_pair in 0..(h / 2) {
+            let y_idx0 = row_pair * 2 * w;
+            let uv_idx = row_pair * half_w;
+            let src0 = &bgra[row_pair * 2 * stride..(row_pair * 2 + 1) * stride];
+            let src1 = &bgra[(row_pair * 2 + 1) * stride..(row_pair * 2 + 2) * stride];
+            let (y_row0, y_row1) = self.y[y_idx0..y_idx0 + 2 * w].split_at_mut(w);
+            let u_row = &mut self.u[uv_idx..uv_idx + half_w];
+            let v_row = &mut self.v[uv_idx..uv_idx + half_w];
+
+            for (((((p0, p1), yd0), yd1), ud), vd) in src0
+                .chunks_exact(8)
+                .zip(src1.chunks_exact(8))
+                .zip(y_row0.chunks_exact_mut(2))
+                .zip(y_row1.chunks_exact_mut(2))
+                .zip(u_row.iter_mut())
+                .zip(v_row.iter_mut())
+            {
+                let (b00, g00, r00) = (p0[0] as i32, p0[1] as i32, p0[2] as i32);
+                let (b01, g01, r01) = (p0[4] as i32, p0[5] as i32, p0[6] as i32);
+                let (b10, g10, r10) = (p1[0] as i32, p1[1] as i32, p1[2] as i32);
+                let (b11, g11, r11) = (p1[4] as i32, p1[5] as i32, p1[6] as i32);
+
+                yd0[0] = (((66 * r00 + 129 * g00 + 25 * b00 + 128) >> 8) + 16) as u8;
+                yd0[1] = (((66 * r01 + 129 * g01 + 25 * b01 + 128) >> 8) + 16) as u8;
+                yd1[0] = (((66 * r10 + 129 * g10 + 25 * b10 + 128) >> 8) + 16) as u8;
+                yd1[1] = (((66 * r11 + 129 * g11 + 25 * b11 + 128) >> 8) + 16) as u8;
+
+                // 2x2 取主像素计算 UV（桌面文字与高帧率下更快且无额外滤波开销）
+                *ud = (((-38 * r00 - 74 * g00 + 112 * b00 + 128) >> 8) + 128) as u8;
+                *vd = (((112 * r00 - 94 * g00 - 18 * b00 + 128) >> 8) + 128) as u8;
+            }
+        }
+    }
+}
+
+impl YUVSource for FastI420 {
+    fn dimensions(&self) -> (usize, usize) {
+        (self.w, self.h)
+    }
+
+    fn strides(&self) -> (usize, usize, usize) {
+        (self.w, self.w / 2, self.w / 2)
+    }
+
+    fn y(&self) -> &[u8] {
+        &self.y
+    }
+
+    fn u(&self) -> &[u8] {
+        &self.u
+    }
+
+    fn v(&self) -> &[u8] {
+        &self.v
+    }
+}
+
 /// 按输出分辨率和帧率推算 Auto 档默认目标码率（bps），兼顾局域网高分屏 60fps 清晰流畅。
 pub fn recommended_bitrate_bps(width: u32, height: u32, fps: u32) -> u32 {
     let pixels = (width as u64).saturating_mul(height as u64);
@@ -309,11 +396,19 @@ pub fn spawn_windows_source(
     };
 
     let gop = (fps * 2).max(15);
+    let enc_threads = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 4) as u16)
+        .unwrap_or(4);
     let cfg = EncoderConfig::new()
         .bitrate(BitRate::from_bps(bps))
         .max_frame_rate(FrameRate::from_hz(fps as f32))
         .usage_type(UsageType::ScreenContentRealTime)
         .rate_control_mode(RateControlMode::Bitrate)
+        .complexity(Complexity::Low)
+        .num_threads(enc_threads)
+        .adaptive_quantization(false)
+        .background_detection(false)
+        .scene_change_detect(false)
         .skip_frames(true)
         .sps_pps_strategy(SpsPpsStrategy::ConstantId)
         .intra_frame_period(IntraFramePeriod::from_num_frames(gop))
@@ -358,7 +453,7 @@ pub fn spawn_windows_source(
                     }
                 };
             }
-            let mut yuv = YUVBuffer::new(ew as usize, eh as usize);
+            let mut yuv = FastI420::new(ew as usize, eh as usize);
             let started = Instant::now();
             let frame_interval = Duration::from_secs_f64(1.0 / fps as f64);
             let mut next_tick = Instant::now();
@@ -393,7 +488,7 @@ pub fn spawn_windows_source(
                     match dc.capture(wait_ms) {
                         Ok(crate::win_dxgi::DxgiFrame::Updated(b)) => {
                             fail_logged = false;
-                            yuv.read_bgra8(BgraSliceU8::new(b, (ew as usize, eh as usize)));
+                            yuv.fill_from_bgra(b);
                         }
                         Ok(crate::win_dxgi::DxgiFrame::Unchanged) => {
                             // 静止画面每 1 秒仍允许 GDI/心跳保活，否则直接跳过 CPU 编码
@@ -405,7 +500,7 @@ pub fn spawn_windows_source(
                                 }
                                 if let Some(ref gc) = gdi {
                                     if let Ok(b) = gc.capture() {
-                                        yuv.read_bgra8(BgraSliceU8::new(b, (ew as usize, eh as usize)));
+                                        yuv.fill_from_bgra(b);
                                     } else {
                                         idle_skip = true;
                                     }
@@ -439,7 +534,7 @@ pub fn spawn_windows_source(
                     match cap_res {
                         Ok(b) => {
                             fail_logged = false;
-                            yuv.read_bgra8(BgraSliceU8::new(b, (ew as usize, eh as usize)));
+                            yuv.fill_from_bgra(b);
                             if dxgi_retry_at.is_some_and(|t| Instant::now() >= t) {
                                 if let Ok(dc) = crate::win_dxgi::DxgiCapturer::new(
                                     opts.grab_x,
@@ -525,14 +620,19 @@ mod tests {
                 bgra[idx + 3] = 255;
             }
         }
-        let mut yuv = YUVBuffer::new(w, h);
-        yuv.read_bgra8(BgraSliceU8::new(&bgra, (w, h)));
+        let mut yuv = FastI420::new(w, h);
+        yuv.fill_from_bgra(&bgra);
 
         let cfg = EncoderConfig::new()
-            .bitrate(BitRate::from_bps(4_000_000))
-            .max_frame_rate(FrameRate::from_hz(30.0))
+            .bitrate(BitRate::from_bps(16_000_000))
+            .max_frame_rate(FrameRate::from_hz(60.0))
             .usage_type(UsageType::ScreenContentRealTime)
             .rate_control_mode(RateControlMode::Bitrate)
+            .complexity(Complexity::Low)
+            .num_threads(4)
+            .adaptive_quantization(false)
+            .background_detection(false)
+            .scene_change_detect(false)
             .skip_frames(false)
             .sps_pps_strategy(SpsPpsStrategy::ConstantId)
             .intra_frame_period(IntraFramePeriod::from_num_frames(15))

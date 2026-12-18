@@ -380,14 +380,37 @@ impl LocalPanel {
     /// 设备 ID 由中继首次注册时下发（config.rs 里写明），口令由被控端自己生成并落盘，
     /// 所以这里只是把它拉起来，不替它造任何身份。
     pub fn start_host(&mut self, relay: &str, relay_key: &str) {
-        let Some(host) = Self::host_exe() else {
-            self.status = "找不到 lanlink-host 二进制 —— 装了客户端还得带上被控端可执行文件才行。".into();
-            return;
-        };
         if self.host_state().1 {
             self.status = "本机已经在被控状态了，不需要再拉一个（两个被控端会抢同一个设备 ID）。".into();
             return;
         }
+        #[cfg(windows)]
+        if win_service_exists() {
+            match win_sc_control("start") {
+                Ok(()) => {
+                    self.ext_probe_at = None;
+                    self.ext_online = true;
+                    self.status = "已启动本机后台服务（LanlinkService）。".into();
+                }
+                Err(e) => self.status = e,
+            }
+            return;
+        }
+        #[cfg(not(windows))]
+        if linux_user_service_exists() {
+            if let Ok(o) = Command::new("systemctl").args(["--user", "start", "lanlink-host"]).output() {
+                if o.status.success() {
+                    self.ext_probe_at = None;
+                    self.ext_online = true;
+                    self.status = "已启动本机用户服务（lanlink-host.service）。".into();
+                    return;
+                }
+            }
+        }
+        let Some(host) = Self::host_exe() else {
+            self.status = "找不到 lanlink-host 二进制 —— 装了客户端还得带上被控端可执行文件才行。".into();
+            return;
+        };
         // 首次启动被控端（尚无 host.json）：自动生成配置并为当前登录用户开启系统账户认证，
         // 保留临时码作为备路（与 Linux deploy/install.sh 口径完全一致）。
         if Self::config_path().is_none() {
@@ -548,15 +571,125 @@ impl LocalPanel {
             let _ = c.kill();
             let _ = c.wait();
             self.host_since = None;
+            self.ext_probe_at = None;
+            self.ext_online = false;
             self.status = "本机已下线（由本程序拉起的被控端已停止）。".into();
             return;
         }
-        self.status = if self.host_state().1 {
-            "本机是被控端服务拉起来的，面板不越权去停它 —— 请用 systemctl。".into()
-        } else {
-            "本机本来就没在线。".into()
-        };
+        if !self.host_state().1 {
+            self.status = "本机本来就没在线。".into();
+            return;
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            if win_service_exists() {
+                match win_sc_control("stop") {
+                    Ok(()) => {
+                        self.ext_probe_at = None;
+                        self.ext_online = false;
+                        self.status = "已停止本机后台服务（LanlinkService），本机已下线。".into();
+                    }
+                    Err(e) => self.status = e,
+                }
+            } else {
+                let _ = Command::new("taskkill")
+                    .args(["/IM", "lanlink-host.exe", "/F"])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output();
+                self.ext_probe_at = None;
+                self.ext_online = false;
+                self.status = "已结束后台被控端进程，本机已下线。".into();
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let ok = Command::new("systemctl")
+                .args(["--user", "stop", "lanlink-host"])
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            if ok {
+                self.ext_probe_at = None;
+                self.ext_online = false;
+                self.status = "已停止本机用户服务（lanlink-host.service），本机已下线。".into();
+            } else {
+                let _ = Command::new("pkill").args(["-f", "lanlink-host"]).output();
+                self.ext_probe_at = None;
+                self.ext_online = false;
+                self.status = "已尝试停止本机被控端进程。".into();
+            }
+        }
     }
+}
+
+#[cfg(windows)]
+fn win_service_exists() -> bool {
+    use std::os::windows::process::CommandExt;
+    Command::new("sc")
+        .args(["query", "LanlinkService"])
+        .creation_flags(0x0800_0000)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+#[cfg(windows)]
+fn win_sc_control(action: &str) -> Result<(), String> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::process::CommandExt;
+
+    let out = Command::new("sc")
+        .args([action, "LanlinkService"])
+        .creation_flags(0x0800_0000)
+        .output();
+    if matches!(out, Ok(ref o) if o.status.success()) {
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        return Ok(());
+    }
+
+    // 面板非管理员权限时，通过 UAC 提权执行 sc.exe stop/start LanlinkService
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut c_void,
+            lp_operation: *const u16,
+            lp_file: *const u16,
+            lp_parameters: *const u16,
+            lp_directory: *const u16,
+            n_show_cmd: i32,
+        ) -> isize;
+    }
+    let verb: Vec<u16> = "runas\0".encode_utf16().collect();
+    let file: Vec<u16> = "sc.exe\0".encode_utf16().collect();
+    let params: Vec<u16> = format!("{action} LanlinkService\0").encode_utf16().collect();
+    let h = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            params.as_ptr(),
+            std::ptr::null(),
+            0, // SW_HIDE
+        )
+    };
+    if h <= 32 {
+        Err(format!("未能{action}服务 LanlinkService（UAC 已取消或错误码 {h}）"))
+    } else {
+        std::thread::sleep(std::time::Duration::from_millis(800));
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+fn linux_user_service_exists() -> bool {
+    Command::new("systemctl")
+        .args(["--user", "list-unit-files", "lanlink-host.service"])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).contains("lanlink-host.service"))
+        .unwrap_or(false)
 }
 
 impl LocalPanel {
