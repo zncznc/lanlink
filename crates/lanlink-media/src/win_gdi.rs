@@ -470,7 +470,7 @@ pub fn spawn_windows_source(
         }
     };
 
-    let (tx, rx) = mpsc::channel::<Au>(4);
+    let (tx, rx) = mpsc::channel::<Au>(2);
     let stop = Arc::new(AtomicBool::new(false));
     let stop_bg = stop.clone();
 
@@ -510,7 +510,7 @@ pub fn spawn_windows_source(
             let mut next_tick = Instant::now();
             let mut first = true;
             let mut fail_logged = false;
-            let mut last_encoded = Instant::now();
+            let mut has_encoded_any = false;
             let mut dxgi_retry_at: Option<Instant> = if dxgi.is_none() {
                 Some(Instant::now() + Duration::from_secs(2))
             } else {
@@ -568,17 +568,35 @@ pub fn spawn_windows_source(
                 };
 
                 if let Some(ref mut dc) = dxgi {
-                    let wait_ms = (1000 / fps).clamp(2, 16);
-                    match dc.capture(wait_ms) {
+                    // 非阻塞立即取最新桌面帧（timeout=0）：由 next_tick + 1ms 定时器统一精确控节奏，
+                    // 彻底消除 AcquireNextFrame(16ms) 带来的额外拖动延时；
+                    // 桌面静止时复用上一帧 NV12/I420 缓存按恒定帧率产出极小 skip P 帧，
+                    // 与麒麟 x11grab 体验一致：静止不掉 60fps、零 CPU 转换开销、一动零唤醒延迟。
+                    match dc.capture(0) {
                         Ok(crate::win_dxgi::DxgiFrame::Updated(b)) => {
                             fail_logged = false;
                             encode_bgra(b, &mut first, &mut encoded_chunks);
                         }
                         Ok(crate::win_dxgi::DxgiFrame::Unchanged) => {
-                            // 静止画面每 1 秒仍允许 GDI/心跳保活，否则直接跳过编码省流
-                            if !first && last_encoded.elapsed() < Duration::from_secs(1) {
-                                idle_skip = true;
+                            if has_encoded_any {
+                                match &mut encoder {
+                                    WinEncoder::Mf(mf) => match mf.encode_repeat_last() {
+                                        Ok(v) => encoded_chunks.extend(v),
+                                        Err(e) => tracing::warn!(error = %e, "MF 复用帧编码失败"),
+                                    },
+                                    WinEncoder::OpenH264 { enc, yuv } => match enc.encode(yuv) {
+                                        Ok(bs) => {
+                                            let mut raw = Vec::with_capacity(4 * 1024);
+                                            bs.write_vec(&mut raw);
+                                            if !raw.is_empty() {
+                                                encoded_chunks.push(raw);
+                                            }
+                                        }
+                                        Err(e) => tracing::warn!(error = %e, "OpenH264 复用帧编码失败"),
+                                    },
+                                }
                             } else {
+                                // 首帧桌面尚未产生 DXGI 更新时，用 GDI 立刻抓第一帧实现秒开
                                 if gdi.is_none() {
                                     gdi = GdiCapturer::new(opts.grab_x, opts.grab_y, opts.width, opts.height, ew, eh).ok();
                                 }
@@ -652,7 +670,7 @@ pub fn spawn_windows_source(
                 if idle_skip || encoded_chunks.is_empty() {
                     continue;
                 }
-                last_encoded = Instant::now();
+                has_encoded_any = true;
                 for raw in encoded_chunks {
                     if raw.is_empty() {
                         continue;

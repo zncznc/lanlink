@@ -175,6 +175,7 @@ pub struct DxgiCapturer {
     dst_w: usize,
     dst_h: usize,
     bgra_buf: Vec<u8>,
+    has_frame: bool,
 }
 
 unsafe impl Send for DxgiCapturer {}
@@ -348,6 +349,7 @@ impl DxgiCapturer {
                 dst_w: dst_w as usize,
                 dst_h: dst_h as usize,
                 bgra_buf: vec![0u8; dst_w as usize * dst_h as usize * 4],
+                has_frame: false,
             })
         }
     }
@@ -442,8 +444,12 @@ impl DxgiCapturer {
                 }
             }
             unmap_fn(self.context, self.staging, 0);
+            self.has_frame = true;
             Ok(DxgiFrame::Updated(&self.bgra_buf))
         }
+    }
+    pub fn has_frame(&self) -> bool {
+        self.has_frame
     }
 }
 
