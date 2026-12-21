@@ -512,7 +512,7 @@ pub fn spawn_windows_source(
             let mut fail_logged = false;
             let mut has_encoded_any = false;
             let mut dxgi_retry_at: Option<Instant> = if dxgi.is_none() {
-                Some(Instant::now() + Duration::from_secs(2))
+                Some(Instant::now() + Duration::from_secs(10))
             } else {
                 None
             };
@@ -650,7 +650,7 @@ pub fn spawn_windows_source(
                                     dxgi = Some(dc);
                                     dxgi_retry_at = None;
                                 } else {
-                                    dxgi_retry_at = Some(Instant::now() + Duration::from_secs(2));
+                                    dxgi_retry_at = Some(Instant::now() + Duration::from_secs(10));
                                 }
                             }
                         }

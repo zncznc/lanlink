@@ -46,6 +46,8 @@ const D3D11_USAGE_STAGING: u32 = 3;
 const D3D11_CPU_ACCESS_READ: u32 = 0x20000;
 const D3D11_MAP_READ: u32 = 1;
 const DXGI_FORMAT_B8G8R8A8_UNORM: u32 = 87;
+const DXGI_MODE_ROTATION_UNSPECIFIED: i32 = 0;
+const DXGI_MODE_ROTATION_IDENTITY: i32 = 1;
 
 const DXGI_ERROR_WAIT_TIMEOUT: i32 = 0x887A_0027u32 as i32;
 const DXGI_ERROR_ACCESS_LOST: i32 = 0x887A_0026u32 as i32;
@@ -158,6 +160,22 @@ unsafe fn com_qi(obj: *mut c_void, iid: &Guid) -> Result<*mut c_void, i32> {
     }
 }
 
+fn is_supported_dxgi_rotation(rotation: i32) -> bool {
+    matches!(rotation, DXGI_MODE_ROTATION_UNSPECIFIED | DXGI_MODE_ROTATION_IDENTITY)
+}
+
+fn is_compatible_dxgi_texture(
+    tex_w: u32,
+    tex_h: u32,
+    format: u32,
+    expect_w: usize,
+    expect_h: usize,
+) -> bool {
+    tex_w as usize == expect_w
+        && tex_h as usize == expect_h
+        && format == DXGI_FORMAT_B8G8R8A8_UNORM
+}
+
 pub enum DxgiFrame<'a> {
     /// 画面有更新，返回紧致排列的 `dst_w * dst_h * 4` BGRA 字节切片。
     Updated(&'a [u8]),
@@ -203,6 +221,7 @@ impl DxgiCapturer {
             let mut picked_output: *mut c_void = ptr::null_mut();
             let mut out_w = 0usize;
             let mut out_h = 0usize;
+            let mut out_rot = DXGI_MODE_ROTATION_IDENTITY;
 
             for ai in 0..8u32 {
                 let mut adapter: *mut c_void = ptr::null_mut();
@@ -233,6 +252,7 @@ impl DxgiCapturer {
                             picked_output = output;
                             out_w = w;
                             out_h = h;
+                            out_rot = desc.rotation;
                             break;
                         }
                         if picked_output.is_null() && w > 0 && h > 0 {
@@ -243,6 +263,7 @@ impl DxgiCapturer {
                             picked_output = output;
                             out_w = w;
                             out_h = h;
+                            out_rot = desc.rotation;
                             continue;
                         }
                     }
@@ -265,6 +286,13 @@ impl DxgiCapturer {
                 com_release(picked_adapter);
                 return Err(MediaError::Decoder(format!(
                     "DXGI 输出尺寸 ({out_w}x{out_h}) 与采集区域 ({src_w}x{src_h}) 不一致，回退 GDI"
+                )));
+            }
+            if !is_supported_dxgi_rotation(out_rot) {
+                com_release(picked_output);
+                com_release(picked_adapter);
+                return Err(MediaError::Decoder(format!(
+                    "DXGI 检测到旋转显示器 (rotation={out_rot})，自动回退 GDI 采集"
                 )));
             }
 
@@ -393,6 +421,25 @@ impl DxgiCapturer {
             };
             com_release(res);
 
+            let get_tex_desc: unsafe extern "system" fn(*mut c_void, *mut D3d11Texture2dDesc) =
+                vtbl_fn(tex, 10);
+            let mut tex_desc = D3d11Texture2dDesc::default();
+            get_tex_desc(tex, &mut tex_desc);
+            if !is_compatible_dxgi_texture(
+                tex_desc.width,
+                tex_desc.height,
+                tex_desc.format,
+                self.src_w,
+                self.src_h,
+            ) {
+                com_release(tex);
+                let _ = release_frame(self.dupl);
+                return Err(MediaError::Decoder(format!(
+                    "DXGI 桌面纹理尺寸/格式不兼容 ({}x{} fmt={})，回退 GDI 采集",
+                    tex_desc.width, tex_desc.height, tex_desc.format
+                )));
+            }
+
             let copy_res: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void) =
                 vtbl_fn(self.context, 47);
             copy_res(self.context, self.staging, tex);
@@ -467,6 +514,22 @@ impl Drop for DxgiCapturer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rotation_and_texture_compat_rejects_rotated_and_hdr_surfaces() {
+        assert!(is_supported_dxgi_rotation(DXGI_MODE_ROTATION_UNSPECIFIED));
+        assert!(is_supported_dxgi_rotation(DXGI_MODE_ROTATION_IDENTITY));
+        assert!(!is_supported_dxgi_rotation(2)); // 90°
+        assert!(!is_supported_dxgi_rotation(3)); // 180°
+        assert!(!is_supported_dxgi_rotation(4)); // 270°
+
+        assert!(is_compatible_dxgi_texture(1080, 1920, DXGI_FORMAT_B8G8R8A8_UNORM, 1080, 1920));
+        // 旋转屏物理面板尺寸与逻辑桌面坐标不一致 -> 必须拒绝以防 CopyResource 静默输出全黑
+        assert!(!is_compatible_dxgi_texture(1920, 1080, DXGI_FORMAT_B8G8R8A8_UNORM, 1080, 1920));
+        // HDR 16-bit float (10) / 10-bit R10G10B10A2 (24) -> 必须拒绝
+        assert!(!is_compatible_dxgi_texture(1080, 1920, 10, 1080, 1920));
+        assert!(!is_compatible_dxgi_texture(1080, 1920, 24, 1080, 1920));
+    }
 
     #[test]
     fn dxgi_capturer_smoke_on_interactive_desktop() {

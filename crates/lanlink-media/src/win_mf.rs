@@ -1171,6 +1171,7 @@ mod tests {
         let mut total_bytes = 0usize;
         let mut produced = 0usize;
         let mut first_au = Vec::new();
+        let mut all_aus: Vec<Vec<u8>> = Vec::new();
         for f in 0..frames {
             // 每帧移动色带，模拟动态 2K 画面
             let band = (f * 32) % (h as usize);
@@ -1191,8 +1192,9 @@ mod tests {
                     produced += 1;
                     total_bytes += out.len();
                     if first_au.is_empty() {
-                        first_au = out;
+                        first_au = out.clone();
                     }
+                    all_aus.push(out);
                 }
             }
         }
@@ -1211,16 +1213,77 @@ mod tests {
         assert!(!first_au.is_empty(), "首帧 Annex-B 不能为空");
         assert!(crate::annexb::is_keyframe_au(&first_au), "首帧应包含关键帧 IDR");
 
-        // 编码 → OpenH264 解码闭环验证，确保输出码流与控制端解码器 100% 兼容
+        // 编码 → OpenH264 连续多帧解码闭环验证（校验 IDR 与后续 P 帧均非黑且尺寸正确）
         let mut dec = openh264::decoder::Decoder::new().unwrap();
-        let mut decoded_ok = false;
-        for nal in openh264::nal_units(&first_au) {
-            if let Ok(Some(frame)) = dec.decode(nal) {
-                let (dw, dh) = openh264::formats::YUVSource::dimensions(&frame);
-                assert_eq!((dw as u32, dh as u32), (w, h));
-                decoded_ok = true;
+        let mut decoded_cnt = 0usize;
+        let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+        for (idx, au) in all_aus.iter().take(15).enumerate() {
+            for nal in openh264::nal_units(au) {
+                if let Ok(Some(frame)) = dec.decode(nal) {
+                    let (dw, dh) = openh264::formats::YUVSource::dimensions(&frame);
+                    assert_eq!((dw as u32, dh as u32), (w, h));
+                    frame.write_rgba8(&mut rgba);
+                    let bright = rgba
+                        .chunks_exact(4)
+                        .filter(|p| p[0] > 16 || p[1] > 16 || p[2] > 16)
+                        .count();
+                    assert!(bright > 1000, "第 {idx} 帧解码后不能为全黑 (bright={bright})");
+                    decoded_cnt += 1;
+                }
             }
         }
-        assert!(decoded_ok, "MF 编码出的首帧必须能被 OpenH264 正常解码");
+        eprintln!("OpenH264 2560x1440 multi-frame decode: {decoded_cnt}/15");
+        assert!(decoded_cnt >= 10, "OpenH264 必须连续解出后续 P 帧，实际 {decoded_cnt}");
+    }
+
+    #[test]
+    fn mf_h264_encodes_1080x1920_portrait_and_decodes_cleanly() {
+        let w = 1080u32;
+        let h = 1920u32;
+        let Ok(mut enc) = MfH264Encoder::new(w, h, 60, 12_000_000, 120) else {
+            eprintln!("当前环境无可用 Media Foundation H.264 编码器，跳过竖屏测试");
+            return;
+        };
+        let mut bgra = vec![0u8; (w * h * 4) as usize];
+        let mut aus = Vec::new();
+        for f in 0..10usize {
+            let band = (f * 64) % (h as usize);
+            let row_start = band * (w as usize) * 4;
+            let row_end = (band + 128).min(h as usize) * (w as usize) * 4;
+            for px in bgra[row_start..row_end].chunks_exact_mut(4) {
+                px[0] = (f * 20) as u8;
+                px[1] = 160;
+                px[2] = 255u8.wrapping_sub((f * 20) as u8);
+                px[3] = 255;
+            }
+            if f == 0 {
+                enc.force_keyframe();
+            }
+            let chunks = enc.encode_bgra(&bgra).expect("竖屏 MF 编码不能失败");
+            aus.extend(chunks.into_iter().filter(|c| !c.is_empty()));
+        }
+        assert!(aus.len() >= 8, "10 帧竖屏输入应产出足够编码帧，实际 {}", aus.len());
+        assert!(crate::annexb::is_keyframe_au(&aus[0]), "竖屏首帧应包含关键帧 IDR");
+
+        let mut dec = openh264::decoder::Decoder::new().unwrap();
+        let mut decoded_cnt = 0usize;
+        let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+        for (idx, au) in aus.iter().enumerate() {
+            for nal in openh264::nal_units(au) {
+                if let Ok(Some(frame)) = dec.decode(nal) {
+                    let (dw, dh) = openh264::formats::YUVSource::dimensions(&frame);
+                    assert_eq!((dw as u32, dh as u32), (w, h));
+                    frame.write_rgba8(&mut rgba);
+                    let bright = rgba
+                        .chunks_exact(4)
+                        .filter(|p| p[0] > 16 || p[1] > 16 || p[2] > 16)
+                        .count();
+                    assert!(bright > 1000, "竖屏第 {idx} 帧解码后不能为全黑 (bright={bright})");
+                    decoded_cnt += 1;
+                }
+            }
+        }
+        eprintln!("OpenH264 1080x1920 portrait decode: {decoded_cnt}/{}", aus.len());
+        assert!(decoded_cnt >= 8, "竖屏 OpenH264 必须连续解出后续 P 帧，实际 {decoded_cnt}");
     }
 }
