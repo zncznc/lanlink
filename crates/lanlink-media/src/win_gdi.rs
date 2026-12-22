@@ -386,6 +386,26 @@ extern "system" {
     fn timeEndPeriod(u_period: u32) -> u32;
 }
 
+#[link(name = "kernel32")]
+extern "system" {
+    fn CreateWaitableTimerExW(
+        lp_timer_attributes: *const c_void,
+        lp_timer_name: *const u16,
+        dw_flags: u32,
+        dw_desired_access: u32,
+    ) -> *mut c_void;
+    fn SetWaitableTimer(
+        h_timer: *mut c_void,
+        lp_due_time: *const i64,
+        l_period: i32,
+        pfn_completion_routine: *const c_void,
+        lp_arg_to_completion_routine: *const c_void,
+        f_resume: i32,
+    ) -> i32;
+    fn WaitForSingleObject(h_handle: *mut c_void, dw_milliseconds: u32) -> u32;
+    fn CloseHandle(h_object: *mut c_void) -> i32;
+}
+
 /// 将 Windows 系统定时器粒度提升到 1ms（默认 15.6ms 会把 60fps 的 sleep 锁死在 ~30fps），
 /// 线程退出时自动还原。
 struct WinTimerResolution;
@@ -403,6 +423,57 @@ impl Drop for WinTimerResolution {
     fn drop(&mut self) {
         unsafe {
             let _ = timeEndPeriod(1);
+        }
+    }
+}
+
+/// Windows 10/11 高精度等待定时器（绕开后台无窗口进程对 `timeBeginPeriod(1)` 的节流忽略）。
+struct WinHighResPacer {
+    _res: WinTimerResolution,
+    timer: *mut c_void,
+}
+
+impl WinHighResPacer {
+    fn new() -> Self {
+        const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 2;
+        const TIMER_ALL_ACCESS: u32 = 0x001F_0003;
+        let res = WinTimerResolution::acquire_1ms();
+        let timer = unsafe {
+            CreateWaitableTimerExW(
+                ptr::null(),
+                ptr::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS,
+            )
+        };
+        Self { _res: res, timer }
+    }
+
+    fn sleep(&self, dur: Duration) {
+        if dur <= Duration::from_micros(500) {
+            std::thread::yield_now();
+            return;
+        }
+        if !self.timer.is_null() {
+            let due_100ns = -((dur.as_nanos() / 100).max(1) as i64);
+            unsafe {
+                if SetWaitableTimer(self.timer, &due_100ns, 0, ptr::null(), ptr::null(), 0) != 0 {
+                    let wait_ms = (dur.as_millis() as u32).saturating_add(50);
+                    let _ = WaitForSingleObject(self.timer, wait_ms);
+                    return;
+                }
+            }
+        }
+        std::thread::sleep(dur);
+    }
+}
+
+impl Drop for WinHighResPacer {
+    fn drop(&mut self) {
+        if !self.timer.is_null() {
+            unsafe {
+                let _ = CloseHandle(self.timer);
+            }
         }
     }
 }
@@ -431,11 +502,13 @@ pub fn spawn_windows_source(
     };
 
     let gop = (fps * 2).max(15);
-    let mut encoder = match crate::win_mf::MfH264Encoder::new(ew, eh, fps, bps, gop) {
+    let quality_mode = opts.max_bitrate_kbps == 0;
+    let mut encoder = match crate::win_mf::MfH264Encoder::new_with_mode(ew, eh, fps, bps, gop, quality_mode) {
         Ok(mf) => {
             tracing::info!(
                 encoder = mf.name(),
                 hw = mf.is_hardware(),
+                quality_mode,
                 ew,
                 eh,
                 fps,
@@ -470,14 +543,149 @@ pub fn spawn_windows_source(
         }
     };
 
-    let (tx, rx) = mpsc::channel::<Au>(2);
+    let (tx, rx) = mpsc::channel::<Au>(4);
     let stop = Arc::new(AtomicBool::new(false));
-    let stop_bg = stop.clone();
+    let stop_cap = stop.clone();
+    let stop_enc = stop.clone();
+    let use_mf = matches!(encoder, WinEncoder::Mf(_));
+    let ew_usize = ew as usize;
+    let eh_usize = eh as usize;
+    let buf_bytes = if use_mf {
+        ew_usize * eh_usize * 3 / 2
+    } else {
+        ew_usize * eh_usize * 4
+    };
 
-    let worker = std::thread::Builder::new()
+    enum EncJob {
+        Nv12(Vec<u8>),
+        Bgra(Vec<u8>),
+        Repeat,
+    }
+
+    let (job_tx, job_rx) = std::sync::mpsc::sync_channel::<EncJob>(1);
+    let (free_tx, free_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(2);
+    for _ in 0..2 {
+        let _ = free_tx.try_send(vec![0u8; buf_bytes]);
+    }
+
+    let enc_worker = std::thread::Builder::new()
         .name("lanlink-win-enc".to_string())
         .spawn(move || {
-            let _timer_guard = WinTimerResolution::acquire_1ms();
+            let started = Instant::now();
+            let mut first = true;
+            let mut stat_frames = 0u32;
+            let mut stat_updated = 0u32;
+            let mut stat_repeat = 0u32;
+            let mut stat_enc_us = 0u64;
+            let mut stat_bytes = 0u64;
+            while !stop_enc.load(Ordering::Relaxed) {
+                let Ok(job) = job_rx.recv() else {
+                    break;
+                };
+                if stop_enc.load(Ordering::Relaxed) {
+                    break;
+                }
+                let t_enc = Instant::now();
+                let mut encoded_chunks: Vec<Vec<u8>> = Vec::new();
+                match job {
+                    EncJob::Nv12(buf) => {
+                        stat_updated += 1;
+                        if let WinEncoder::Mf(ref mut mf) = encoder {
+                            if first {
+                                mf.force_keyframe();
+                                first = false;
+                            }
+                            match mf.encode_nv12(&buf) {
+                                Ok(v) => encoded_chunks.extend(v),
+                                Err(e) => tracing::warn!(error = %e, "MF 编码单帧失败"),
+                            }
+                        }
+                        let _ = free_tx.try_send(buf);
+                    }
+                    EncJob::Bgra(buf) => {
+                        stat_updated += 1;
+                        if let WinEncoder::OpenH264 { ref mut enc, ref mut yuv } = encoder {
+                            yuv.fill_from_bgra(&buf);
+                            if first {
+                                enc.force_intra_frame();
+                                first = false;
+                            }
+                            match enc.encode(yuv) {
+                                Ok(bs) => {
+                                    let mut raw = Vec::with_capacity(16 * 1024);
+                                    bs.write_vec(&mut raw);
+                                    if !raw.is_empty() {
+                                        encoded_chunks.push(raw);
+                                    }
+                                }
+                                Err(e) => tracing::warn!(error = %e, "OpenH264 编码单帧失败"),
+                            }
+                        }
+                        let _ = free_tx.try_send(buf);
+                    }
+                    EncJob::Repeat => {
+                        stat_repeat += 1;
+                        match &mut encoder {
+                            WinEncoder::Mf(mf) => match mf.encode_repeat_last() {
+                                Ok(v) => encoded_chunks.extend(v),
+                                Err(e) => tracing::warn!(error = %e, "MF 复用帧编码失败"),
+                            },
+                            WinEncoder::OpenH264 { enc, yuv } => match enc.encode(yuv) {
+                                Ok(bs) => {
+                                    let mut raw = Vec::with_capacity(4 * 1024);
+                                    bs.write_vec(&mut raw);
+                                    if !raw.is_empty() {
+                                        encoded_chunks.push(raw);
+                                    }
+                                }
+                                Err(e) => tracing::warn!(error = %e, "OpenH264 复用帧编码失败"),
+                            },
+                        }
+                    }
+                }
+                stat_enc_us += t_enc.elapsed().as_micros() as u64;
+                for raw in encoded_chunks {
+                    if raw.is_empty() {
+                        continue;
+                    }
+                    stat_frames += 1;
+                    stat_bytes += raw.len() as u64;
+                    let mut data = Vec::with_capacity(6 + raw.len());
+                    data.extend_from_slice(&[0, 0, 0, 1, 0x09, 0x10]);
+                    data.extend_from_slice(&raw);
+                    let keyframe = annexb::is_keyframe_au(&data);
+                    let ts_us = started.elapsed().as_micros() as u64;
+                    if tx.blocking_send(Au { ts_us, data, keyframe }).is_err() {
+                        return;
+                    }
+                }
+                if stat_frames >= 120 {
+                    let avg_enc_ms = (stat_enc_us as f64) / (stat_frames as f64) / 1000.0;
+                    let avg_au_bytes = stat_bytes / (stat_frames as u64);
+                    tracing::info!(
+                        frames = stat_frames,
+                        updated = stat_updated,
+                        repeat = stat_repeat,
+                        avg_enc_ms = format_args!("{avg_enc_ms:.2}"),
+                        avg_au_bytes,
+                        "Windows 编码流水线统计"
+                    );
+                    stat_frames = 0;
+                    stat_updated = 0;
+                    stat_repeat = 0;
+                    stat_enc_us = 0;
+                    stat_bytes = 0;
+                }
+            }
+        })
+        .map_err(MediaError::Io)?;
+
+    let worker = std::thread::Builder::new()
+        .name("lanlink-win-cap".to_string())
+        .spawn(move || {
+            set_dpi_aware();
+            sync_capture_desktop();
+            let pacer = WinHighResPacer::new();
             let mut dxgi = match crate::win_dxgi::DxgiCapturer::new(
                 opts.grab_x,
                 opts.grab_y,
@@ -501,113 +709,75 @@ pub fn spawn_windows_source(
                     Ok(c) => Some(c),
                     Err(e) => {
                         tracing::warn!(error = %e, "Windows GDI 抓屏初始化失败");
+                        drop(job_tx);
+                        let _ = enc_worker.join();
                         return;
                     }
                 };
             }
-            let started = Instant::now();
             let frame_interval = Duration::from_secs_f64(1.0 / fps as f64);
             let mut next_tick = Instant::now();
-            let mut first = true;
             let mut fail_logged = false;
-            let mut has_encoded_any = false;
+            let mut has_sent_any = false;
             let mut dxgi_retry_at: Option<Instant> = if dxgi.is_none() {
                 Some(Instant::now() + Duration::from_secs(10))
             } else {
                 None
             };
 
-            while !stop_bg.load(Ordering::Relaxed) {
+            let send_frame = |b: &[u8]| -> bool {
+                let mut buf = free_rx.try_recv().unwrap_or_else(|_| vec![0u8; buf_bytes]);
+                if buf.len() != buf_bytes {
+                    buf.resize(buf_bytes, 0);
+                }
+                let job = if use_mf {
+                    crate::win_mf::bgra_to_nv12_into(b, &mut buf, ew_usize, eh_usize);
+                    EncJob::Nv12(buf)
+                } else {
+                    buf.copy_from_slice(&b[..buf_bytes]);
+                    EncJob::Bgra(buf)
+                };
+                job_tx.send(job).is_ok()
+            };
+
+            while !stop_cap.load(Ordering::Relaxed) {
                 let now = Instant::now();
                 if now < next_tick {
-                    std::thread::sleep((next_tick - now).min(Duration::from_millis(16)));
+                    pacer.sleep((next_tick - now).min(Duration::from_millis(16)));
                     continue;
                 }
                 next_tick += frame_interval;
                 if next_tick + frame_interval < now {
                     next_tick = now;
                 }
-                // 网络发送拥塞时短暂让步，避免 60fps 下因长休眠掉帧同时防止陈旧帧堆积。
-                if tx.capacity() == 0 {
-                    std::thread::sleep(Duration::from_millis(1));
-                    continue;
-                }
-
-                let mut encoded_chunks: Vec<Vec<u8>> = Vec::new();
-                let mut idle_skip = false;
-                let mut encode_bgra = |bgra: &[u8], first_flag: &mut bool, chunks_out: &mut Vec<Vec<u8>>| {
-                    match &mut encoder {
-                        WinEncoder::Mf(mf) => {
-                            if *first_flag {
-                                mf.force_keyframe();
-                                *first_flag = false;
-                            }
-                            match mf.encode_bgra(bgra) {
-                                Ok(v) => chunks_out.extend(v),
-                                Err(e) => tracing::warn!(error = %e, "MF 编码单帧失败"),
-                            }
-                        }
-                        WinEncoder::OpenH264 { enc, yuv } => {
-                            yuv.fill_from_bgra(bgra);
-                            if *first_flag {
-                                enc.force_intra_frame();
-                                *first_flag = false;
-                            }
-                            match enc.encode(yuv) {
-                                Ok(bs) => {
-                                    let mut raw = Vec::with_capacity(16 * 1024);
-                                    bs.write_vec(&mut raw);
-                                    if !raw.is_empty() {
-                                        chunks_out.push(raw);
-                                    }
-                                }
-                                Err(e) => tracing::warn!(error = %e, "OpenH264 编码单帧失败"),
-                            }
-                        }
-                    }
-                };
 
                 if let Some(ref mut dc) = dxgi {
-                    // 非阻塞立即取最新桌面帧（timeout=0）：由 next_tick + 1ms 定时器统一精确控节奏，
-                    // 彻底消除 AcquireNextFrame(16ms) 带来的额外拖动延时；
-                    // 桌面静止时复用上一帧 NV12/I420 缓存按恒定帧率产出极小 skip P 帧，
-                    // 与麒麟 x11grab 体验一致：静止不掉 60fps、零 CPU 转换开销、一动零唤醒延迟。
+                    // 非阻塞立即取最新桌面帧（timeout=0）：由 next_tick + 高精度定时器控频；
+                    // 桌面静止时直接送 Repeat 给编码线程零拷贝复用 last_buf，恒定 60fps。
                     match dc.capture(0) {
                         Ok(crate::win_dxgi::DxgiFrame::Updated(b)) => {
                             fail_logged = false;
-                            encode_bgra(b, &mut first, &mut encoded_chunks);
+                            if !send_frame(b) {
+                                break;
+                            }
+                            has_sent_any = true;
                         }
                         Ok(crate::win_dxgi::DxgiFrame::Unchanged) => {
-                            if has_encoded_any {
-                                match &mut encoder {
-                                    WinEncoder::Mf(mf) => match mf.encode_repeat_last() {
-                                        Ok(v) => encoded_chunks.extend(v),
-                                        Err(e) => tracing::warn!(error = %e, "MF 复用帧编码失败"),
-                                    },
-                                    WinEncoder::OpenH264 { enc, yuv } => match enc.encode(yuv) {
-                                        Ok(bs) => {
-                                            let mut raw = Vec::with_capacity(4 * 1024);
-                                            bs.write_vec(&mut raw);
-                                            if !raw.is_empty() {
-                                                encoded_chunks.push(raw);
-                                            }
-                                        }
-                                        Err(e) => tracing::warn!(error = %e, "OpenH264 复用帧编码失败"),
-                                    },
+                            if has_sent_any {
+                                if job_tx.send(EncJob::Repeat).is_err() {
+                                    break;
                                 }
                             } else {
-                                // 首帧桌面尚未产生 DXGI 更新时，用 GDI 立刻抓第一帧实现秒开
                                 if gdi.is_none() {
                                     gdi = GdiCapturer::new(opts.grab_x, opts.grab_y, opts.width, opts.height, ew, eh).ok();
                                 }
                                 if let Some(ref gc) = gdi {
                                     if let Ok(b) = gc.capture() {
-                                        encode_bgra(b, &mut first, &mut encoded_chunks);
-                                    } else {
-                                        idle_skip = true;
+                                        if !send_frame(b) {
+                                            break;
+                                        }
+                                        has_sent_any = true;
                                     }
-                                } else {
-                                    idle_skip = true;
                                 }
                             }
                         }
@@ -619,7 +789,6 @@ pub fn spawn_windows_source(
                             if gdi.is_none() {
                                 gdi = GdiCapturer::new(opts.grab_x, opts.grab_y, opts.width, opts.height, ew, eh).ok();
                             }
-                            idle_skip = true;
                         }
                     }
                 } else if let Some(ref gc) = gdi {
@@ -636,7 +805,10 @@ pub fn spawn_windows_source(
                     match cap_res {
                         Ok(b) => {
                             fail_logged = false;
-                            encode_bgra(b, &mut first, &mut encoded_chunks);
+                            if !send_frame(b) {
+                                break;
+                            }
+                            has_sent_any = true;
                             if dxgi_retry_at.is_some_and(|t| Instant::now() >= t) {
                                 if let Ok(dc) = crate::win_dxgi::DxgiCapturer::new(
                                     opts.grab_x,
@@ -659,33 +831,16 @@ pub fn spawn_windows_source(
                                 tracing::warn!(error = %e, "Windows GDI 抓屏失败，等待桌面恢复");
                                 fail_logged = true;
                             }
-                            std::thread::sleep(Duration::from_millis(100));
+                            pacer.sleep(Duration::from_millis(100));
                             continue;
                         }
                     }
                 } else {
                     break;
                 }
-
-                if idle_skip || encoded_chunks.is_empty() {
-                    continue;
-                }
-                has_encoded_any = true;
-                for raw in encoded_chunks {
-                    if raw.is_empty() {
-                        continue;
-                    }
-                    // 拼出标准 Annex-B AU（带 AUD 头）
-                    let mut data = Vec::with_capacity(6 + raw.len());
-                    data.extend_from_slice(&[0, 0, 0, 1, 0x09, 0x10]);
-                    data.extend_from_slice(&raw);
-                    let keyframe = annexb::is_keyframe_au(&data);
-                    let ts_us = started.elapsed().as_micros() as u64;
-                    if tx.blocking_send(Au { ts_us, data, keyframe }).is_err() {
-                        return;
-                    }
-                }
             }
+            drop(job_tx);
+            let _ = enc_worker.join();
         })
         .map_err(MediaError::Io)?;
 

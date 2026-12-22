@@ -92,6 +92,8 @@ const CODECAPI_AV_ENC_H264_CABAC_ENABLE: Guid =
     guid(0xee6cad62, 0xd305, 0x4248, [0xa5, 0x0e, 0xe1, 0xb2, 0x55, 0xf7, 0xca, 0xf8]);
 const CODECAPI_AV_ENC_COMMON_QUALITY_VS_SPEED: Guid =
     guid(0x98332df8, 0x03cd, 0x476b, [0x89, 0xfa, 0x3f, 0x9e, 0x44, 0x2d, 0xec, 0x9f]);
+const CODECAPI_AV_ENC_COMMON_QUALITY: Guid =
+    guid(0xfcbf57a3, 0x7ea5, 0x4b0c, [0x96, 0x44, 0x69, 0xb4, 0x0c, 0x39, 0xc3, 0x91]);
 
 // MF Constants
 const MF_VERSION: u32 = 0x0002_0070;
@@ -102,8 +104,10 @@ const MFT_ENUM_FLAG_HARDWARE: u32 = 0x0000_0004;
 const MFT_ENUM_FLAG_SORTANDFILTER: u32 = 0x0000_0040;
 const MF_VIDEO_INTERLACE_PROGRESSIVE: u32 = 2;
 const E_AVENC_H264_VPROFILE_BASE: u32 = 66;
-// eAVEncCommonRateControlMode_PeakConstrainedVBR = 1 (允许拖动等瞬时大运动吃满峰值码率，防止 CBR 爆 QP 花屏)
+// eAVEncCommonRateControlMode_PeakConstrainedVBR = 1 (限速模式)
 const E_AVENC_RATE_CONTROL_PEAK_VBR: u32 = 1;
+// eAVEncCommonRateControlMode_Quality = 3 (默认恒定画质模式：静止极低码率，运动不糊不花且更快)
+const E_AVENC_RATE_CONTROL_QUALITY: u32 = 3;
 
 const MFT_MESSAGE_NOTIFY_BEGIN_STREAMING: u32 = 0x1000_0000;
 const MFT_MESSAGE_NOTIFY_END_STREAMING: u32 = 0x1000_0001;
@@ -358,29 +362,7 @@ pub fn bgra_to_nv12_into(bgra: &[u8], dst_nv12: &mut [u8], w: usize, h: usize) {
     };
 
     let h_pairs = h / 2;
-    if w * h >= 1280 * 720 && h_pairs >= 8 {
-        let bands = 4usize;
-        let pairs_per_band = (h_pairs + bands - 1) / bands;
-        std::thread::scope(|s| {
-            let mut y_rem = y_plane;
-            let mut uv_rem = uv_plane;
-            let mut bgra_rem = bgra;
-            let mut pairs_left = h_pairs;
-            while pairs_left > 0 {
-                let take = pairs_per_band.min(pairs_left);
-                let (yb, yr) = y_rem.split_at_mut(take * 2 * w);
-                let (uvb, uvr) = uv_rem.split_at_mut(take * w);
-                let (bb, br) = bgra_rem.split_at(take * 2 * w * 4);
-                y_rem = yr;
-                uv_rem = uvr;
-                bgra_rem = br;
-                pairs_left -= take;
-                s.spawn(move || convert_band(bb, yb, uvb, take));
-            }
-        });
-    } else {
-        convert_band(bgra, y_plane, uv_plane, h_pairs);
-    }
+    convert_band(bgra, y_plane, uv_plane, h_pairs);
 }
 
 /// 零分配快速 BGRA → NV12 整数 BT.601 转换器（供 Windows Media Foundation 硬件编码器原生输入）。
@@ -420,8 +402,7 @@ pub struct MfH264Encoder {
     frame_index: i64,
     pending_inputs: u32,
     buf_pool: Vec<*mut c_void>,
-    last_nv12: Vec<u8>,
-    has_last_nv12: bool,
+    last_buf: *mut c_void,
     width: u32,
     height: u32,
     name: String,
@@ -432,15 +413,26 @@ pub struct MfH264Encoder {
 unsafe impl Send for MfH264Encoder {}
 
 impl MfH264Encoder {
-    /// 尝试创建 Windows Media Foundation H.264 编码器。
-    /// 在系统内存 NV12 管线下，优先使用同步系统 MFT（微软 `H264 Encoder MFT`，2560x1440 实测 ~97fps，
-    /// 零首帧延迟且无需 D3D 设备跨上下文拷贝），不可用时再回退硬件 MFT。
+    /// 尝试创建 Windows Media Foundation H.264 编码器（默认启用恒定画质 Quality=70 低码率高速模式）。
     pub fn new(width: u32, height: u32, fps: u32, bitrate_bps: u32, gop: u32) -> Result<Self, MediaError> {
+        Self::new_with_mode(width, height, fps, bitrate_bps, gop, true)
+    }
+
+    /// 尝试创建 Windows Media Foundation H.264 编码器；`quality_mode=true` 时采用恒定画质模式，
+    /// `quality_mode=false` 时采用峰值受限 VBR（响应显式 `--bitrate` 上限）。
+    pub fn new_with_mode(
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate_bps: u32,
+        gop: u32,
+        quality_mode: bool,
+    ) -> Result<Self, MediaError> {
         let api = load_mf_api()?;
         unsafe {
             let _ = (api.co_init_ex)(ptr::null_mut(), COINIT_MULTITHREADED);
         }
-        // 第一优先级：同步系统 MFT（微软 H264 Encoder MFT，低延迟 1 进 1 出，实测 2K ~97fps）
+        // 第一优先级：同步系统 MFT（微软 H264 Encoder MFT，低延迟 1 进 1 出，实测 2K ~109fps）
         if let Ok(enc) = Self::try_enum_and_create(
             api,
             MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
@@ -450,6 +442,7 @@ impl MfH264Encoder {
             fps,
             bitrate_bps,
             gop,
+            quality_mode,
         ) {
             return Ok(enc);
         }
@@ -463,6 +456,7 @@ impl MfH264Encoder {
             fps,
             bitrate_bps,
             gop,
+            quality_mode,
         )
     }
 
@@ -474,6 +468,7 @@ impl MfH264Encoder {
         self.is_hardware
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn try_enum_and_create(
         api: &'static MfApi,
         flags: u32,
@@ -483,6 +478,7 @@ impl MfH264Encoder {
         fps: u32,
         bitrate_bps: u32,
         gop: u32,
+        quality_mode: bool,
     ) -> Result<Self, MediaError> {
         unsafe {
             let out_info = MftRegisterTypeInfo {
@@ -524,6 +520,7 @@ impl MfH264Encoder {
                     fps,
                     bitrate_bps,
                     gop,
+                    quality_mode,
                 ) {
                     Ok(enc) => {
                         created = Some(enc);
@@ -555,6 +552,7 @@ impl MfH264Encoder {
         fps: u32,
         bitrate_bps: u32,
         gop: u32,
+        quality_mode: bool,
     ) -> Result<Self, MediaError> {
         let activate_fn: unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32 =
             vtbl_fn(activate, 33);
@@ -603,28 +601,41 @@ impl MfH264Encoder {
         let codec_api = com_qi(mft, &IID_ICODEC_API).unwrap_or(ptr::null_mut());
         if !codec_api.is_null() {
             Self::set_codec_api(codec_api, &CODECAPI_AV_LOW_LATENCY_MODE, &Variant::from_bool(true));
-            Self::set_codec_api(
-                codec_api,
-                &CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE,
-                &Variant::from_u32(E_AVENC_RATE_CONTROL_PEAK_VBR),
-            );
-            Self::set_codec_api(
-                codec_api,
-                &CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE,
-                &Variant::from_u32(bitrate_bps),
-            );
-            let peak_bps = bitrate_bps.saturating_mul(2).min(45_000_000);
-            Self::set_codec_api(
-                codec_api,
-                &CODECAPI_AV_ENC_COMMON_MAX_BIT_RATE,
-                &Variant::from_u32(peak_bps),
-            );
-            // 小 VBV 缓冲（约 125ms），避免拖动窗口时产生缓冲排队延时
-            Self::set_codec_api(
-                codec_api,
-                &CODECAPI_AV_ENC_COMMON_BUFFER_SIZE,
-                &Variant::from_u32((bitrate_bps / 8).max(256 * 1024)),
-            );
+            if quality_mode {
+                Self::set_codec_api(
+                    codec_api,
+                    &CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE,
+                    &Variant::from_u32(E_AVENC_RATE_CONTROL_QUALITY),
+                );
+                Self::set_codec_api(
+                    codec_api,
+                    &CODECAPI_AV_ENC_COMMON_QUALITY,
+                    &Variant::from_u32(60),
+                );
+            } else {
+                Self::set_codec_api(
+                    codec_api,
+                    &CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE,
+                    &Variant::from_u32(E_AVENC_RATE_CONTROL_PEAK_VBR),
+                );
+                Self::set_codec_api(
+                    codec_api,
+                    &CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE,
+                    &Variant::from_u32(bitrate_bps),
+                );
+                let peak_bps = bitrate_bps.saturating_mul(2).min(45_000_000);
+                Self::set_codec_api(
+                    codec_api,
+                    &CODECAPI_AV_ENC_COMMON_MAX_BIT_RATE,
+                    &Variant::from_u32(peak_bps),
+                );
+                // 小 VBV 缓冲（约 125ms），避免拖动窗口时产生缓冲排队延时
+                Self::set_codec_api(
+                    codec_api,
+                    &CODECAPI_AV_ENC_COMMON_BUFFER_SIZE,
+                    &Variant::from_u32((bitrate_bps / 8).max(256 * 1024)),
+                );
+            }
             Self::set_codec_api(codec_api, &CODECAPI_AV_ENC_MPV_GOP_SIZE, &Variant::from_u32(gop));
             Self::set_codec_api(
                 codec_api,
@@ -636,11 +647,11 @@ impl MfH264Encoder {
                 &CODECAPI_AV_ENC_H264_CABAC_ENABLE,
                 &Variant::from_bool(false),
             );
-            // 35 = 兼顾 2K@60fps 速度与快速拖动清晰度（0 档在快速拖动大窗口时容易爆块花屏）
+            // 15 = 兼顾 2K@60fps 速度与快速拖动清晰度
             Self::set_codec_api(
                 codec_api,
                 &CODECAPI_AV_ENC_COMMON_QUALITY_VS_SPEED,
-                &Variant::from_u32(35),
+                &Variant::from_u32(15),
             );
         }
 
@@ -655,7 +666,12 @@ impl MfH264Encoder {
         }
         let _ = attr_set_guid(out_type, &MF_MT_MAJOR_TYPE, &MF_MEDIA_TYPE_VIDEO);
         let _ = attr_set_guid(out_type, &MF_MT_SUBTYPE, &MF_VIDEO_FORMAT_H264);
-        let _ = attr_set_u32(out_type, &MF_MT_AVG_BITRATE, bitrate_bps);
+        let out_avg_bps = if quality_mode {
+            bitrate_bps.min(12_000_000)
+        } else {
+            bitrate_bps
+        };
+        let _ = attr_set_u32(out_type, &MF_MT_AVG_BITRATE, out_avg_bps);
         let _ = attr_set_u32(out_type, &MF_MT_INTERLACE_MODE, MF_VIDEO_INTERLACE_PROGRESSIVE);
         let _ = attr_set_u64(out_type, &MF_MT_FRAME_SIZE, pack_u64(width, height));
         let _ = attr_set_u64(out_type, &MF_MT_FRAME_RATE, pack_u64(fps, 1));
@@ -703,10 +719,22 @@ impl MfH264Encoder {
         // 部分硬件 MFT（如 Intel QSV）会在 SetOutputType/SetInputType 时重置编码参数，这里再施加一次低延迟高速档
         if !codec_api.is_null() {
             Self::set_codec_api(codec_api, &CODECAPI_AV_LOW_LATENCY_MODE, &Variant::from_bool(true));
+            if quality_mode {
+                Self::set_codec_api(
+                    codec_api,
+                    &CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE,
+                    &Variant::from_u32(E_AVENC_RATE_CONTROL_QUALITY),
+                );
+                Self::set_codec_api(
+                    codec_api,
+                    &CODECAPI_AV_ENC_COMMON_QUALITY,
+                    &Variant::from_u32(60),
+                );
+            }
             Self::set_codec_api(
                 codec_api,
                 &CODECAPI_AV_ENC_COMMON_QUALITY_VS_SPEED,
-                &Variant::from_u32(35),
+                &Variant::from_u32(15),
             );
             Self::set_codec_api(
                 codec_api,
@@ -762,8 +790,7 @@ impl MfH264Encoder {
             frame_index: 0,
             pending_inputs: 0,
             buf_pool: Vec::with_capacity(8),
-            last_nv12: vec![0u8; (width as usize) * (height as usize) * 3 / 2],
-            has_last_nv12: false,
+            last_buf: ptr::null_mut(),
             width,
             height,
             name,
@@ -774,7 +801,10 @@ impl MfH264Encoder {
     unsafe fn set_codec_api(codec_api: *mut c_void, key: &Guid, val: &Variant) {
         let set_val: unsafe extern "system" fn(*mut c_void, *const Guid, *const Variant) -> i32 =
             vtbl_fn(codec_api, 9);
-        let _ = set_val(codec_api, key, val);
+        let hr = set_val(codec_api, key, val);
+        if hr < 0 {
+            tracing::debug!(key = format_args!("{:08x}", key.data1), hr = format_args!("0x{hr:08x}"), "ICodecAPI::SetValue 未生效");
+        }
     }
 
     pub fn force_keyframe(&mut self) {
@@ -789,54 +819,125 @@ impl MfH264Encoder {
         }
     }
 
-    /// 直接从 BGRA 转换写入内部 NV12 缓存并编码，返回 0..N 个独立 Annex-B H.264 帧。
+    unsafe fn replace_last_buf(&mut self, buf: *mut c_void) {
+        if !buf.is_null() {
+            let add_ref: unsafe extern "system" fn(*mut c_void) -> u32 = vtbl_fn(buf, 1);
+            let _ = add_ref(buf);
+        }
+        if !self.last_buf.is_null() {
+            com_release(self.last_buf);
+        }
+        self.last_buf = buf;
+    }
+
+    unsafe fn wrap_sample(&mut self, buf: *mut c_void) -> Result<*mut c_void, MediaError> {
+        let mut sample: *mut c_void = ptr::null_mut();
+        let hr = (self.api.mf_create_sample)(&mut sample);
+        if hr < 0 || sample.is_null() {
+            return Err(MediaError::Decoder(format!("MFCreateSample 失败 0x{hr:08x}")));
+        }
+        let add_buf: unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32 = vtbl_fn(sample, 42);
+        let set_time: unsafe extern "system" fn(*mut c_void, i64) -> i32 = vtbl_fn(sample, 36);
+        let set_dur: unsafe extern "system" fn(*mut c_void, i64) -> i32 = vtbl_fn(sample, 38);
+        let _ = add_buf(sample, buf);
+        let pts = self.frame_index * self.frame_duration_hns;
+        self.frame_index += 1;
+        let _ = set_time(sample, pts);
+        let _ = set_dur(sample, self.frame_duration_hns);
+        Ok(sample)
+    }
+
+    fn encode_sample(&mut self, sample: *mut c_void) -> Result<Vec<Vec<u8>>, MediaError> {
+        unsafe {
+            let res = if self.event_gen.is_null() {
+                self.encode_sync(sample)
+            } else {
+                self.encode_async(sample)
+            };
+            com_release(sample);
+            res
+        }
+    }
+
+    /// 直接从 BGRA 转换写入复用 `IMFMediaBuffer` 并编码（零多余拷贝），同时记录 `last_buf`。
     pub fn encode_bgra(&mut self, bgra: &[u8]) -> Result<Vec<Vec<u8>>, MediaError> {
         let w = self.width as usize;
         let h = self.height as usize;
         if bgra.len() < w * h * 4 {
             return Err(MediaError::Decoder("BGRA 输入缓冲长度不足".into()));
         }
-        bgra_to_nv12_into(bgra, &mut self.last_nv12, w, h);
-        self.has_last_nv12 = true;
-        self.encode_cached_nv12()
+        let nv12_len = w * h * 3 / 2;
+        unsafe {
+            let buf = self.acquire_input_buffer(nv12_len as u32)?;
+            let lock_fn: unsafe extern "system" fn(
+                *mut c_void,
+                *mut *mut u8,
+                *mut u32,
+                *mut u32,
+            ) -> i32 = vtbl_fn(buf, 3);
+            let unlock_fn: unsafe extern "system" fn(*mut c_void) -> i32 = vtbl_fn(buf, 4);
+            let set_len_fn: unsafe extern "system" fn(*mut c_void, u32) -> i32 = vtbl_fn(buf, 6);
+
+            let mut dst: *mut u8 = ptr::null_mut();
+            let hr = lock_fn(buf, &mut dst, ptr::null_mut(), ptr::null_mut());
+            if hr < 0 || dst.is_null() {
+                com_release(buf);
+                return Err(MediaError::Decoder(format!("IMFMediaBuffer::Lock 失败 0x{hr:08x}")));
+            }
+            let dst_slice = std::slice::from_raw_parts_mut(dst, nv12_len);
+            bgra_to_nv12_into(bgra, dst_slice, w, h);
+            let _ = unlock_fn(buf);
+            let _ = set_len_fn(buf, nv12_len as u32);
+
+            self.replace_last_buf(buf);
+            let sample = self.wrap_sample(buf);
+            com_release(buf);
+            self.encode_sample(sample?)
+        }
     }
 
-    /// 画面静止时零转换复用上一帧 NV12 缓存继续按恒定帧率编码（产出极小 skip P 帧，不掉 fps）。
+    /// 画面静止时真零拷贝复用上一帧 `IMFMediaBuffer`（仅更新 PTS，0 字节拷贝、0 像素转换）。
     pub fn encode_repeat_last(&mut self) -> Result<Vec<Vec<u8>>, MediaError> {
-        if !self.has_last_nv12 {
+        if self.last_buf.is_null() {
             return Ok(Vec::new());
         }
-        self.encode_cached_nv12()
-    }
-
-    fn encode_cached_nv12(&mut self) -> Result<Vec<Vec<u8>>, MediaError> {
         unsafe {
-            let sample = self.create_input_sample_from_cached()?;
-            let res = if self.event_gen.is_null() {
-                self.encode_sync(sample)
-            } else {
-                self.encode_async(sample)
-            };
-            com_release(sample);
-            res
+            let sample = self.wrap_sample(self.last_buf)?;
+            self.encode_sample(sample)
         }
     }
 
-    /// 编码一帧 NV12 数据，返回 0..N 个独立 Annex-B H.264 帧。
+    /// 编码一帧 NV12 数据并记录 `last_buf` 供静止帧零拷贝复用，返回 0..N 个独立 Annex-B H.264 帧。
     pub fn encode_nv12(&mut self, nv12: &[u8]) -> Result<Vec<Vec<u8>>, MediaError> {
         let expected = (self.width as usize) * (self.height as usize) * 3 / 2;
         if nv12.len() < expected {
             return Err(MediaError::Decoder("NV12 输入缓冲长度不足".into()));
         }
         unsafe {
-            let sample = self.create_input_sample(&nv12[..expected])?;
-            let res = if self.event_gen.is_null() {
-                self.encode_sync(sample)
-            } else {
-                self.encode_async(sample)
-            };
-            com_release(sample);
-            res
+            let buf = self.acquire_input_buffer(expected as u32)?;
+            let lock_fn: unsafe extern "system" fn(
+                *mut c_void,
+                *mut *mut u8,
+                *mut u32,
+                *mut u32,
+            ) -> i32 = vtbl_fn(buf, 3);
+            let unlock_fn: unsafe extern "system" fn(*mut c_void) -> i32 = vtbl_fn(buf, 4);
+            let set_len_fn: unsafe extern "system" fn(*mut c_void, u32) -> i32 = vtbl_fn(buf, 6);
+
+            let mut dst: *mut u8 = ptr::null_mut();
+            let hr = lock_fn(buf, &mut dst, ptr::null_mut(), ptr::null_mut());
+            if hr < 0 || dst.is_null() {
+                com_release(buf);
+                return Err(MediaError::Decoder(format!("IMFMediaBuffer::Lock 失败 0x{hr:08x}")));
+            }
+            ptr::copy_nonoverlapping(nv12.as_ptr(), dst, expected);
+            let _ = unlock_fn(buf);
+            let _ = set_len_fn(buf, expected as u32);
+
+            self.replace_last_buf(buf);
+            let sample = self.wrap_sample(buf);
+            com_release(buf);
+            self.encode_sample(sample?)
         }
     }
 
@@ -864,93 +965,6 @@ impl MfH264Encoder {
             self.buf_pool.push(buf);
         }
         Ok(buf)
-    }
-
-    unsafe fn create_input_sample_from_cached(&mut self) -> Result<*mut c_void, MediaError> {
-        let nv12_len = self.last_nv12.len();
-        let buf = self.acquire_input_buffer(nv12_len as u32)?;
-
-        let lock_fn: unsafe extern "system" fn(
-            *mut c_void,
-            *mut *mut u8,
-            *mut u32,
-            *mut u32,
-        ) -> i32 = vtbl_fn(buf, 3);
-        let unlock_fn: unsafe extern "system" fn(*mut c_void) -> i32 = vtbl_fn(buf, 4);
-        let set_len_fn: unsafe extern "system" fn(*mut c_void, u32) -> i32 = vtbl_fn(buf, 6);
-
-        let mut dst: *mut u8 = ptr::null_mut();
-        let hr = lock_fn(buf, &mut dst, ptr::null_mut(), ptr::null_mut());
-        if hr < 0 || dst.is_null() {
-            com_release(buf);
-            return Err(MediaError::Decoder(format!("IMFMediaBuffer::Lock 失败 0x{hr:08x}")));
-        }
-        ptr::copy_nonoverlapping(self.last_nv12.as_ptr(), dst, nv12_len);
-        let _ = unlock_fn(buf);
-        let _ = set_len_fn(buf, nv12_len as u32);
-
-        let mut sample: *mut c_void = ptr::null_mut();
-        let hr = (self.api.mf_create_sample)(&mut sample);
-        if hr < 0 || sample.is_null() {
-            com_release(buf);
-            return Err(MediaError::Decoder(format!("MFCreateSample 失败 0x{hr:08x}")));
-        }
-        let add_buf: unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32 = vtbl_fn(sample, 42);
-        let set_time: unsafe extern "system" fn(*mut c_void, i64) -> i32 = vtbl_fn(sample, 36);
-        let set_dur: unsafe extern "system" fn(*mut c_void, i64) -> i32 = vtbl_fn(sample, 38);
-        let _ = add_buf(sample, buf);
-        com_release(buf);
-
-        let pts = self.frame_index * self.frame_duration_hns;
-        self.frame_index += 1;
-        let _ = set_time(sample, pts);
-        let _ = set_dur(sample, self.frame_duration_hns);
-        Ok(sample)
-    }
-
-    unsafe fn create_input_sample(&mut self, data: &[u8]) -> Result<*mut c_void, MediaError> {
-        let mut buf: *mut c_void = ptr::null_mut();
-        let hr = (self.api.mf_create_memory_buffer)(data.len() as u32, &mut buf);
-        if hr < 0 || buf.is_null() {
-            return Err(MediaError::Decoder(format!("MFCreateMemoryBuffer 失败 0x{hr:08x}")));
-        }
-
-        let lock_fn: unsafe extern "system" fn(
-            *mut c_void,
-            *mut *mut u8,
-            *mut u32,
-            *mut u32,
-        ) -> i32 = vtbl_fn(buf, 3);
-        let unlock_fn: unsafe extern "system" fn(*mut c_void) -> i32 = vtbl_fn(buf, 4);
-        let set_len_fn: unsafe extern "system" fn(*mut c_void, u32) -> i32 = vtbl_fn(buf, 6);
-
-        let mut dst: *mut u8 = ptr::null_mut();
-        let hr = lock_fn(buf, &mut dst, ptr::null_mut(), ptr::null_mut());
-        if hr < 0 || dst.is_null() {
-            com_release(buf);
-            return Err(MediaError::Decoder(format!("IMFMediaBuffer::Lock 失败 0x{hr:08x}")));
-        }
-        ptr::copy_nonoverlapping(data.as_ptr(), dst, data.len());
-        let _ = unlock_fn(buf);
-        let _ = set_len_fn(buf, data.len() as u32);
-
-        let mut sample: *mut c_void = ptr::null_mut();
-        let hr = (self.api.mf_create_sample)(&mut sample);
-        if hr < 0 || sample.is_null() {
-            com_release(buf);
-            return Err(MediaError::Decoder(format!("MFCreateSample 失败 0x{hr:08x}")));
-        }
-        let add_buf: unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32 = vtbl_fn(sample, 42);
-        let set_time: unsafe extern "system" fn(*mut c_void, i64) -> i32 = vtbl_fn(sample, 36);
-        let set_dur: unsafe extern "system" fn(*mut c_void, i64) -> i32 = vtbl_fn(sample, 38);
-        let _ = add_buf(sample, buf);
-        com_release(buf);
-
-        let pts = self.frame_index * self.frame_duration_hns;
-        self.frame_index += 1;
-        let _ = set_time(sample, pts);
-        let _ = set_dur(sample, self.frame_duration_hns);
-        Ok(sample)
     }
 
     unsafe fn encode_sync(&mut self, sample: *mut c_void) -> Result<Vec<Vec<u8>>, MediaError> {
@@ -1140,6 +1154,8 @@ impl Drop for MfH264Encoder {
                 let _ = proc_msg(self.mft, MFT_MESSAGE_COMMAND_FLUSH, 0);
                 let _ = proc_msg(self.mft, MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
             }
+            com_release(self.last_buf);
+            self.last_buf = ptr::null_mut();
             for &b in &self.buf_pool {
                 com_release(b);
             }

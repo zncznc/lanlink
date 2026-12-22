@@ -48,6 +48,9 @@ const D3D11_MAP_READ: u32 = 1;
 const DXGI_FORMAT_B8G8R8A8_UNORM: u32 = 87;
 const DXGI_MODE_ROTATION_UNSPECIFIED: i32 = 0;
 const DXGI_MODE_ROTATION_IDENTITY: i32 = 1;
+const DXGI_MODE_ROTATION_ROTATE90: i32 = 2;
+const DXGI_MODE_ROTATION_ROTATE180: i32 = 3;
+const DXGI_MODE_ROTATION_ROTATE270: i32 = 4;
 
 const DXGI_ERROR_WAIT_TIMEOUT: i32 = 0x887A_0027u32 as i32;
 const DXGI_ERROR_ACCESS_LOST: i32 = 0x887A_0026u32 as i32;
@@ -161,7 +164,14 @@ unsafe fn com_qi(obj: *mut c_void, iid: &Guid) -> Result<*mut c_void, i32> {
 }
 
 fn is_supported_dxgi_rotation(rotation: i32) -> bool {
-    matches!(rotation, DXGI_MODE_ROTATION_UNSPECIFIED | DXGI_MODE_ROTATION_IDENTITY)
+    matches!(
+        rotation,
+        DXGI_MODE_ROTATION_UNSPECIFIED
+            | DXGI_MODE_ROTATION_IDENTITY
+            | DXGI_MODE_ROTATION_ROTATE90
+            | DXGI_MODE_ROTATION_ROTATE180
+            | DXGI_MODE_ROTATION_ROTATE270
+    )
 }
 
 fn is_compatible_dxgi_texture(
@@ -170,10 +180,79 @@ fn is_compatible_dxgi_texture(
     format: u32,
     expect_w: usize,
     expect_h: usize,
+    rotation: i32,
 ) -> bool {
-    tex_w as usize == expect_w
-        && tex_h as usize == expect_h
-        && format == DXGI_FORMAT_B8G8R8A8_UNORM
+    if format != DXGI_FORMAT_B8G8R8A8_UNORM {
+        return false;
+    }
+    let tw = tex_w as usize;
+    let th = tex_h as usize;
+    if tw == expect_w && th == expect_h {
+        return true;
+    }
+    matches!(rotation, DXGI_MODE_ROTATION_ROTATE90 | DXGI_MODE_ROTATION_ROTATE270)
+        && tw == expect_h
+        && th == expect_w
+}
+
+fn map_rotated_pixel(
+    lx: usize,
+    ly: usize,
+    tex_w: usize,
+    tex_h: usize,
+    src_w: usize,
+    src_h: usize,
+    rotation: i32,
+) -> (usize, usize) {
+    if tex_w == src_h && tex_h == src_w {
+        match rotation {
+            DXGI_MODE_ROTATION_ROTATE90 => {
+                (ly.min(tex_w.saturating_sub(1)), tex_h.saturating_sub(1).saturating_sub(lx))
+            }
+            DXGI_MODE_ROTATION_ROTATE270 => {
+                (tex_w.saturating_sub(1).saturating_sub(ly), lx.min(tex_h.saturating_sub(1)))
+            }
+            _ => (lx.min(tex_w.saturating_sub(1)), ly.min(tex_h.saturating_sub(1))),
+        }
+    } else if rotation == DXGI_MODE_ROTATION_ROTATE180 {
+        (
+            tex_w.saturating_sub(1).saturating_sub(lx),
+            tex_h.saturating_sub(1).saturating_sub(ly),
+        )
+    } else {
+        (lx.min(tex_w.saturating_sub(1)), ly.min(tex_h.saturating_sub(1)))
+    }
+}
+
+unsafe fn create_staging_texture(
+    device: *mut c_void,
+    w: u32,
+    h: u32,
+) -> Result<*mut c_void, MediaError> {
+    let tex_desc = D3d11Texture2dDesc {
+        width: w,
+        height: h,
+        mip_levels: 1,
+        array_size: 1,
+        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        sample_desc: DxgiSampleDesc { count: 1, quality: 0 },
+        usage: D3D11_USAGE_STAGING,
+        bind_flags: 0,
+        cpu_access_flags: D3D11_CPU_ACCESS_READ,
+        misc_flags: 0,
+    };
+    let create_tex: unsafe extern "system" fn(
+        *mut c_void,
+        *const D3d11Texture2dDesc,
+        *const c_void,
+        *mut *mut c_void,
+    ) -> i32 = vtbl_fn(device, 5);
+    let mut staging: *mut c_void = ptr::null_mut();
+    let thr = create_tex(device, &tex_desc, ptr::null(), &mut staging);
+    if thr < 0 || staging.is_null() {
+        return Err(MediaError::Decoder(format!("创建 D3D11 Staging 纹理失败: 0x{thr:08x}")));
+    }
+    Ok(staging)
 }
 
 pub enum DxgiFrame<'a> {
@@ -188,6 +267,9 @@ pub struct DxgiCapturer {
     context: *mut c_void,
     dupl: *mut c_void,
     staging: *mut c_void,
+    staging_w: usize,
+    staging_h: usize,
+    rotation: i32,
     src_w: usize,
     src_h: usize,
     dst_w: usize,
@@ -340,38 +422,32 @@ impl DxgiCapturer {
                 return Err(MediaError::Decoder(format!("DuplicateOutput 失败: 0x{dupl_hr:08x}")));
             }
 
-            let tex_desc = D3d11Texture2dDesc {
-                width: out_w as u32,
-                height: out_h as u32,
-                mip_levels: 1,
-                array_size: 1,
-                format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                sample_desc: DxgiSampleDesc { count: 1, quality: 0 },
-                usage: D3D11_USAGE_STAGING,
-                bind_flags: 0,
-                cpu_access_flags: D3D11_CPU_ACCESS_READ,
-                misc_flags: 0,
+            let (staging_w, staging_h) = if matches!(
+                out_rot,
+                DXGI_MODE_ROTATION_ROTATE90 | DXGI_MODE_ROTATION_ROTATE270
+            ) {
+                (out_h, out_w)
+            } else {
+                (out_w, out_h)
             };
-            let create_tex: unsafe extern "system" fn(
-                *mut c_void,
-                *const D3d11Texture2dDesc,
-                *const c_void,
-                *mut *mut c_void,
-            ) -> i32 = vtbl_fn(device, 5);
-            let mut staging: *mut c_void = ptr::null_mut();
-            let thr = create_tex(device, &tex_desc, ptr::null(), &mut staging);
-            if thr < 0 || staging.is_null() {
-                com_release(dupl);
-                com_release(context);
-                com_release(device);
-                return Err(MediaError::Decoder(format!("创建 D3D11 Staging 纹理失败: 0x{thr:08x}")));
-            }
+            let staging = match create_staging_texture(device, staging_w as u32, staging_h as u32) {
+                Ok(s) => s,
+                Err(e) => {
+                    com_release(dupl);
+                    com_release(context);
+                    com_release(device);
+                    return Err(e);
+                }
+            };
 
             Ok(Self {
                 device,
                 context,
                 dupl,
                 staging,
+                staging_w,
+                staging_h,
+                rotation: out_rot,
                 src_w: out_w,
                 src_h: out_h,
                 dst_w: dst_w as usize,
@@ -431,13 +507,31 @@ impl DxgiCapturer {
                 tex_desc.format,
                 self.src_w,
                 self.src_h,
+                self.rotation,
             ) {
                 com_release(tex);
                 let _ = release_frame(self.dupl);
                 return Err(MediaError::Decoder(format!(
-                    "DXGI 桌面纹理尺寸/格式不兼容 ({}x{} fmt={})，回退 GDI 采集",
-                    tex_desc.width, tex_desc.height, tex_desc.format
+                    "DXGI 桌面纹理尺寸/格式不兼容 ({}x{} fmt={} rot={})，回退 GDI 采集",
+                    tex_desc.width, tex_desc.height, tex_desc.format, self.rotation
                 )));
+            }
+            if tex_desc.width as usize != self.staging_w
+                || tex_desc.height as usize != self.staging_h
+            {
+                let new_staging =
+                    match create_staging_texture(self.device, tex_desc.width, tex_desc.height) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            com_release(tex);
+                            let _ = release_frame(self.dupl);
+                            return Err(e);
+                        }
+                    };
+                com_release(self.staging);
+                self.staging = new_staging;
+                self.staging_w = tex_desc.width as usize;
+                self.staging_h = tex_desc.height as usize;
             }
 
             let copy_res: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void) =
@@ -467,7 +561,10 @@ impl DxgiCapturer {
             }
 
             let pitch = mapped.row_pitch as usize;
-            if self.src_w == self.dst_w && self.src_h == self.dst_h {
+            if self.staging_w == self.dst_w
+                && self.staging_h == self.dst_h
+                && self.rotation != DXGI_MODE_ROTATION_ROTATE180
+            {
                 let row_bytes = self.dst_w * 4;
                 for y in 0..self.dst_h {
                     let src_row = mapped.p_data.add(y * pitch);
@@ -475,18 +572,38 @@ impl DxgiCapturer {
                     ptr::copy_nonoverlapping(src_row, dst_row, row_bytes);
                 }
             } else {
-                // 快速最近邻缩放，保持零额外分配
+                // 支持 90°/180°/270° 旋转与快速最近邻缩放，按 u32 像素拷贝零额外分配
+                let tex_w = self.staging_w;
+                let tex_h = self.staging_h;
+                let pitch_u32 = pitch / 4;
+                let src_u32 = mapped.p_data as *const u32;
+                let dst_u32 = self.bgra_buf.as_mut_ptr() as *mut u32;
+                let exact_size = self.src_w == self.dst_w && self.src_h == self.dst_h;
                 let x_ratio = (self.src_w << 16) / self.dst_w.max(1);
                 let y_ratio = (self.src_h << 16) / self.dst_h.max(1);
                 for dy in 0..self.dst_h {
-                    let sy = ((dy * y_ratio) >> 16).min(self.src_h - 1);
-                    let src_row = std::slice::from_raw_parts(mapped.p_data.add(sy * pitch), self.src_w * 4);
-                    let dst_row = &mut self.bgra_buf[dy * self.dst_w * 4..(dy + 1) * self.dst_w * 4];
+                    let ly = if exact_size {
+                        dy
+                    } else {
+                        ((dy * y_ratio) >> 16).min(self.src_h - 1)
+                    };
+                    let drow = dst_u32.add(dy * self.dst_w);
                     for dx in 0..self.dst_w {
-                        let sx = ((dx * x_ratio) >> 16).min(self.src_w - 1);
-                        let s4 = &src_row[sx * 4..sx * 4 + 4];
-                        let d4 = &mut dst_row[dx * 4..dx * 4 + 4];
-                        d4.copy_from_slice(s4);
+                        let lx = if exact_size {
+                            dx
+                        } else {
+                            ((dx * x_ratio) >> 16).min(self.src_w - 1)
+                        };
+                        let (sx, sy) = map_rotated_pixel(
+                            lx,
+                            ly,
+                            tex_w,
+                            tex_h,
+                            self.src_w,
+                            self.src_h,
+                            self.rotation,
+                        );
+                        *drow.add(dx) = *src_u32.add(sy * pitch_u32 + sx);
                     }
                 }
             }
@@ -519,16 +636,77 @@ mod tests {
     fn rotation_and_texture_compat_rejects_rotated_and_hdr_surfaces() {
         assert!(is_supported_dxgi_rotation(DXGI_MODE_ROTATION_UNSPECIFIED));
         assert!(is_supported_dxgi_rotation(DXGI_MODE_ROTATION_IDENTITY));
-        assert!(!is_supported_dxgi_rotation(2)); // 90°
-        assert!(!is_supported_dxgi_rotation(3)); // 180°
-        assert!(!is_supported_dxgi_rotation(4)); // 270°
+        assert!(is_supported_dxgi_rotation(DXGI_MODE_ROTATION_ROTATE90));
+        assert!(is_supported_dxgi_rotation(DXGI_MODE_ROTATION_ROTATE180));
+        assert!(is_supported_dxgi_rotation(DXGI_MODE_ROTATION_ROTATE270));
+        assert!(!is_supported_dxgi_rotation(5));
 
-        assert!(is_compatible_dxgi_texture(1080, 1920, DXGI_FORMAT_B8G8R8A8_UNORM, 1080, 1920));
-        // 旋转屏物理面板尺寸与逻辑桌面坐标不一致 -> 必须拒绝以防 CopyResource 静默输出全黑
-        assert!(!is_compatible_dxgi_texture(1920, 1080, DXGI_FORMAT_B8G8R8A8_UNORM, 1080, 1920));
+        assert!(is_compatible_dxgi_texture(
+            1080,
+            1920,
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            1080,
+            1920,
+            DXGI_MODE_ROTATION_IDENTITY
+        ));
+        // 旋转屏物理面板纹理 1920x1080 匹配 ROTATE90/270 逻辑 1080x1920，但不匹配 IDENTITY
+        assert!(is_compatible_dxgi_texture(
+            1920,
+            1080,
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            1080,
+            1920,
+            DXGI_MODE_ROTATION_ROTATE90
+        ));
+        assert!(is_compatible_dxgi_texture(
+            1920,
+            1080,
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            1080,
+            1920,
+            DXGI_MODE_ROTATION_ROTATE270
+        ));
+        assert!(!is_compatible_dxgi_texture(
+            1920,
+            1080,
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            1080,
+            1920,
+            DXGI_MODE_ROTATION_IDENTITY
+        ));
         // HDR 16-bit float (10) / 10-bit R10G10B10A2 (24) -> 必须拒绝
-        assert!(!is_compatible_dxgi_texture(1080, 1920, 10, 1080, 1920));
-        assert!(!is_compatible_dxgi_texture(1080, 1920, 24, 1080, 1920));
+        assert!(!is_compatible_dxgi_texture(
+            1080,
+            1920,
+            10,
+            1080,
+            1920,
+            DXGI_MODE_ROTATION_IDENTITY
+        ));
+        assert!(!is_compatible_dxgi_texture(
+            1080,
+            1920,
+            24,
+            1080,
+            1920,
+            DXGI_MODE_ROTATION_ROTATE90
+        ));
+
+        // 四角坐标旋转映射校验（物理 1920x1080 ↔ 逻辑 1080x1920）
+        assert_eq!(map_rotated_pixel(0, 0, 1920, 1080, 1080, 1920, DXGI_MODE_ROTATION_ROTATE90), (0, 1079));
+        assert_eq!(map_rotated_pixel(1079, 0, 1920, 1080, 1080, 1920, DXGI_MODE_ROTATION_ROTATE90), (0, 0));
+        assert_eq!(map_rotated_pixel(0, 1919, 1920, 1080, 1080, 1920, DXGI_MODE_ROTATION_ROTATE90), (1919, 1079));
+        assert_eq!(map_rotated_pixel(1079, 1919, 1920, 1080, 1080, 1920, DXGI_MODE_ROTATION_ROTATE90), (1919, 0));
+
+        assert_eq!(map_rotated_pixel(0, 0, 1920, 1080, 1080, 1920, DXGI_MODE_ROTATION_ROTATE270), (1919, 0));
+        assert_eq!(map_rotated_pixel(1079, 0, 1920, 1080, 1080, 1920, DXGI_MODE_ROTATION_ROTATE270), (1919, 1079));
+        assert_eq!(map_rotated_pixel(0, 1919, 1920, 1080, 1080, 1920, DXGI_MODE_ROTATION_ROTATE270), (0, 0));
+        assert_eq!(map_rotated_pixel(1079, 1919, 1920, 1080, 1080, 1920, DXGI_MODE_ROTATION_ROTATE270), (0, 1079));
+
+        assert_eq!(map_rotated_pixel(0, 0, 1920, 1080, 1920, 1080, DXGI_MODE_ROTATION_ROTATE180), (1919, 1079));
+        assert_eq!(map_rotated_pixel(1919, 1079, 1920, 1080, 1920, 1080, DXGI_MODE_ROTATION_ROTATE180), (0, 0));
+
+        assert_eq!(map_rotated_pixel(12, 34, 1920, 1080, 1920, 1080, DXGI_MODE_ROTATION_IDENTITY), (12, 34));
     }
 
     #[test]
