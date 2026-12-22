@@ -41,6 +41,8 @@ impl Shape for H2C {
             Self::VideoError { .. } => "VideoError",
             Self::Metrics(..) => "Metrics",
             Self::Clip { .. } => "Clip",
+            Self::ClipBulkOffer(..) => "ClipBulkOffer",
+            Self::ClipBulkAccept { .. } => "ClipBulkAccept",
             Self::SystemState { .. } => "SystemState",
             Self::InputError { .. } => "InputError",
             Self::FsResult { .. } => "FsResult",
@@ -137,6 +139,26 @@ mod tests {
         };
         assert_eq!(incoming.shape(), "Incoming");
         assert!(!incoming.shape().contains(CANARY_TICKET));
+
+        let offer = H2C::ClipBulkOffer(crate::msg::ClipBulkOffer {
+            id: 1,
+            kind: crate::msg::ClipBulkKind::Files,
+            total_bytes: 10,
+            entries: vec![crate::msg::ClipFileEntry {
+                rel_path: "secret/canary-file.txt".into(),
+                size: 10,
+                is_dir: false,
+            }],
+        });
+        assert_eq!(offer.shape(), "ClipBulkOffer");
+        assert!(!offer.shape().contains("canary-file"));
+        let accept = H2C::ClipBulkAccept {
+            id: 1,
+            accept: false,
+            reason: Some(CANARY_CLIP.into()),
+        };
+        assert_eq!(accept.shape(), "ClipBulkAccept");
+        assert!(!accept.shape().contains(CANARY_CLIP));
     }
 
     /// 类名必须是 ASCII 标识符 —— 排障时能 grep，也不会把中文原文混进字段值。

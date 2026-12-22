@@ -25,6 +25,7 @@
 
 use std::ffi::CString;
 use std::os::raw::{c_char, c_int, c_long, c_uchar, c_uint, c_ulong, c_void};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
@@ -32,7 +33,7 @@ use std::time::{Duration, Instant};
 
 use tracing::{debug, info};
 
-use super::{Clipboard, MAX_TEXT_BYTES};
+use super::{codec, ClipContent, Clipboard, MAX_IMAGE_BYTES, MAX_TEXT_BYTES, PNG_MAGIC};
 
 /// 读一次剪贴板最多等多久。所有者不回话（进程卡死）时必须能放弃，
 /// 否则一次轮询就把会话的主循环拖住。
@@ -203,6 +204,8 @@ extern "C" {
         prop: *mut *mut c_uchar,
     ) -> c_int;
     fn XDeleteProperty(dpy: *mut Display, w: Window, property: Atom) -> c_int;
+    fn XMaxRequestSize(dpy: *mut Display) -> c_long;
+    fn XExtendedMaxRequestSize(dpy: *mut Display) -> c_long;
 }
 
 fn intern(dpy: *mut Display, name: &str) -> Atom {
@@ -238,6 +241,9 @@ struct Atoms {
     targets: Atom,
     incr: Atom,
     prop: Atom,
+    image_png: Atom,
+    uri_list: Atom,
+    gnome_copied: Atom,
 }
 
 impl Atoms {
@@ -251,6 +257,9 @@ impl Atoms {
             incr: intern(dpy, "INCR"),
             // 我们自己的属性名：别用通用的 "SELECTION" 之类，免得和别人的窗口撞名。
             prop: intern(dpy, "LANLINK_CLIP"),
+            image_png: intern(dpy, "image/png"),
+            uri_list: intern(dpy, "text/uri-list"),
+            gnome_copied: intern(dpy, "x-special/gnome-copied-files"),
         }
     }
 }
@@ -259,9 +268,9 @@ pub struct X11Clipboard {
     dpy: *mut Display,
     win: Window,
     atoms: Atoms,
-    /// 本进程当前「应该」是剪贴板内容。读自己写的内容时直接返回它，
+    /// 本进程当前「应该」持有的剪贴板内容。读自己写的内容时直接返回它，
     /// 不去走一遍 X 协商（既快，也避免自己等自己）。
-    own_text: Arc<Mutex<Option<String>>>,
+    own_content: Arc<Mutex<Option<ClipContent>>>,
     /// service 线程当所有者用的窗口号。0 表示「现在不是我们持有」。
     owner_win: Arc<AtomicU64>,
     tx: Sender<OwnerCmd>,
@@ -271,7 +280,10 @@ pub struct X11Clipboard {
 
 enum OwnerCmd {
     /// 当上所有者，并用 ack 告诉调用方「已经生效」。
-    Own(Sender<()>),
+    Own {
+        include_primary: bool,
+        ack: Sender<()>,
+    },
 }
 
 // Xlib 的 `Display*` 不是线程安全的，但这个结构体**只被一个任务使用**（会话主循环），
@@ -319,19 +331,19 @@ impl X11Clipboard {
             XFlush(dpy);
         }
 
-        let own_text: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let own_content: Arc<Mutex<Option<ClipContent>>> = Arc::new(Mutex::new(None));
         let owner_win = Arc::new(AtomicU64::new(0));
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel::<OwnerCmd>();
 
         let thread = {
-            let own_text = own_text.clone();
+            let own_content = own_content.clone();
             let owner_win = owner_win.clone();
             let stop = stop.clone();
             let name = display.unwrap_or("$DISPLAY").to_string();
             std::thread::Builder::new()
                 .name("lanlink-x11-clip".to_string())
-                .spawn(move || service_thread(name, own_text, owner_win, stop, rx))
+                .spawn(move || service_thread(name, own_content, owner_win, stop, rx))
                 .map_err(|e| format!("起剪贴板 service 线程失败：{e}"))?
         };
 
@@ -341,7 +353,7 @@ impl X11Clipboard {
             dpy,
             win,
             atoms,
-            own_text,
+            own_content,
             owner_win,
             tx,
             stop,
@@ -388,8 +400,13 @@ impl X11Clipboard {
         if rc != 0 || prop.is_null() {
             return None;
         }
-        // format 8/16/32 都是「每单元位数」，字节数 = nitems * format / 8。
-        let unit = (actual_format.max(0) as usize) / 8;
+        // format 8/16/32 在 Xlib 64 位上是「每单元 1 / 2 / sizeof(c_long) 字节」。
+        let unit = match actual_format {
+            8 => 1usize,
+            16 => 2usize,
+            32 => std::mem::size_of::<c_long>(),
+            _ => 0usize,
+        };
         let n = if unit == 0 { 0 } else { (nitems as usize) * unit };
         let data = if n == 0 {
             Vec::new()
@@ -398,6 +415,41 @@ impl X11Clipboard {
         };
         unsafe { XFree(prop as *mut c_void) };
         Some((actual_type, data))
+    }
+
+    fn take_atoms(&self, delete: bool) -> Option<Vec<Atom>> {
+        let mut actual_type: Atom = 0;
+        let mut actual_format: c_int = 0;
+        let mut nitems: c_ulong = 0;
+        let mut bytes_after: c_ulong = 0;
+        let mut prop: *mut c_uchar = std::ptr::null_mut();
+        let rc = unsafe {
+            XGetWindowProperty(
+                self.dpy,
+                self.win,
+                self.atoms.prop,
+                0,
+                0x1fff_ffff,
+                if delete { 1 } else { 0 },
+                0,
+                &mut actual_type,
+                &mut actual_format,
+                &mut nitems,
+                &mut bytes_after,
+                &mut prop,
+            )
+        };
+        if rc != 0 || prop.is_null() {
+            return None;
+        }
+        let atoms = if actual_format == 32 && nitems > 0 {
+            let slice = unsafe { std::slice::from_raw_parts(prop as *const c_ulong, nitems as usize) };
+            slice.to_vec()
+        } else {
+            Vec::new()
+        };
+        unsafe { XFree(prop as *mut c_void) };
+        Some(atoms)
     }
 
     /// 等一个针对我们窗口、属性为 `prop` 的 `PropertyNotify`（INCR 分段用）。
@@ -422,20 +474,28 @@ impl X11Clipboard {
         false
     }
 
-    /// 把 `SelectionNotify` 之后的数据读完（含 INCR 分段）。
-    fn read_selection_data(&mut self) -> Option<String> {
+    /// 把 `SelectionNotify` 之后的数据读完（含 INCR 分段），按 `max_bytes` 限额。
+    fn read_selection_bytes(&mut self, max_bytes: usize) -> Option<Vec<u8>> {
         let (ty, data) = self.take_property(false)?;
         if ty != self.atoms.incr {
-            return String::from_utf8(data).ok().filter(|s| !s.is_empty());
+            if data.is_empty() || data.len() > max_bytes {
+                return None;
+            }
+            return Some(data);
         }
 
         // INCR：先删掉属性表示「收到了，继续发」，然后一段段收，收到空段为止。
         unsafe { XDeleteProperty(self.dpy, self.win, self.atoms.prop) };
-        let deadline = Instant::now() + INCR_TIMEOUT;
+        let timeout = if max_bytes > MAX_TEXT_BYTES {
+            Duration::from_millis(5000)
+        } else {
+            INCR_TIMEOUT
+        };
+        let deadline = Instant::now() + timeout;
         let mut all: Vec<u8> = Vec::new();
         loop {
             if !self.wait_property_new_value(deadline) {
-                debug!("INCR 分段接收超时，返回已收到的部分");
+                debug!("INCR 分段接收超时");
                 break;
             }
             let Some((_ty, chunk)) = self.take_property(true) else { break };
@@ -443,41 +503,24 @@ impl X11Clipboard {
                 break;
             }
             all.extend_from_slice(&chunk);
-            if all.len() > MAX_TEXT_BYTES {
-                // 超限就地停：上层 ClipSync 还会再判一次，这里只是别把内存吃光。
-                debug!(bytes = all.len(), "剪贴板内容超过上限，停止接收");
-                break;
+            if all.len() > max_bytes {
+                debug!(bytes = all.len(), cap = max_bytes, "剪贴板内容超过上限，停止接收");
+                return None;
             }
         }
         if all.is_empty() {
             return None;
         }
-        String::from_utf8_lossy(&all).into_owned().into()
-    }
-}
-
-impl Clipboard for X11Clipboard {
-    fn name(&self) -> &'static str {
-        "x11"
+        Some(all)
     }
 
-    fn available(&self) -> bool {
-        true
-    }
-
-    fn get_text(&mut self) -> Option<String> {
-        // 自己刚写进去的：直接给，不必绕 X 一圈。
-        if self.owns_clipboard() {
-            if let Some(t) = self.own_text.lock().unwrap().clone() {
-                return Some(t);
-            }
-        }
-
+    fn convert_and_wait(&mut self, target: Atom) -> bool {
         unsafe {
+            XDeleteProperty(self.dpy, self.win, self.atoms.prop);
             XConvertSelection(
                 self.dpy,
                 self.atoms.clipboard,
-                self.atoms.utf8,
+                target,
                 self.atoms.prop,
                 self.win,
                 CURRENT_TIME,
@@ -486,7 +529,6 @@ impl Clipboard for X11Clipboard {
         }
 
         let deadline = Instant::now() + READ_TIMEOUT;
-        let mut notified = false;
         while Instant::now() < deadline {
             if unsafe { XPending(self.dpy) } <= 0 {
                 std::thread::sleep(Duration::from_millis(2));
@@ -500,41 +542,134 @@ impl Clipboard for X11Clipboard {
                 continue;
             }
             let se = unsafe { &*(ev.0.as_ptr() as *const SelectionNotifyEvent) };
-            // 不是我们要的那次转换（可能是 PRIMARY 或别的 target）就继续等。
-            if se.selection != self.atoms.clipboard {
+            if se.selection != self.atoms.clipboard || se.target != target {
                 continue;
             }
-            if se.property == 0 {
-                // 所有者拒绝了这个 target（比如它只有 text/html）。
-                debug!("剪贴板所有者拒绝提供 UTF8_STRING");
-                return None;
-            }
-            notified = true;
-            break;
+            return se.property != 0;
         }
-        if !notified {
-            // 超时。**绝不能当成「剪贴板空了」** —— 上层正是靠 None 区分「没读到」。
-            debug!("读剪贴板超时（所有者未响应）");
-            return None;
-        }
-        self.read_selection_data()
+        false
     }
 
-    fn set_text(&mut self, text: &str) -> Result<(), String> {
+    fn query_targets(&mut self) -> Option<Vec<Atom>> {
+        if !self.convert_and_wait(self.atoms.targets) {
+            return None;
+        }
+        self.take_atoms(true)
+    }
+
+    fn read_target_bytes(&mut self, target: Atom, max_bytes: usize) -> Option<Vec<u8>> {
+        if !self.convert_and_wait(target) {
+            return None;
+        }
+        self.read_selection_bytes(max_bytes)
+    }
+
+    fn set_own_content(&mut self, content: ClipContent, include_primary: bool) -> Result<(), String> {
         {
-            let mut own = self.own_text.lock().unwrap();
-            *own = Some(text.to_string());
+            let mut own = self.own_content.lock().unwrap();
+            *own = Some(content);
         }
         let (ack_tx, ack_rx) = mpsc::channel();
-        if self.tx.send(OwnerCmd::Own(ack_tx)).is_err() {
+        if self.tx.send(OwnerCmd::Own { include_primary, ack: ack_tx }).is_err() {
             return Err("剪贴板 service 线程已退出".to_string());
         }
-        // 等 service 线程真的当上所有者：不等的话紧接着的 get_text 可能读到旧内容，
-        // 于是「刚同步过来的文字」又被当成新内容发回去。
         match ack_rx.recv_timeout(Duration::from_millis(500)) {
             Ok(()) => Ok(()),
             Err(_) => Err("剪贴板 service 线程未在 500ms 内接管 selection".to_string()),
         }
+    }
+}
+
+impl Clipboard for X11Clipboard {
+    fn name(&self) -> &'static str {
+        "x11"
+    }
+
+    fn available(&self) -> bool {
+        true
+    }
+
+    fn get_text(&mut self) -> Option<String> {
+        if self.owns_clipboard() {
+            if let Some(ClipContent::Text(t)) = self.own_content.lock().unwrap().clone() {
+                return Some(t);
+            }
+            return None;
+        }
+        let data = self.read_target_bytes(self.atoms.utf8, MAX_TEXT_BYTES)?;
+        String::from_utf8(data).ok().filter(|s| !s.is_empty())
+    }
+
+    fn set_text(&mut self, text: &str) -> Result<(), String> {
+        self.set_own_content(ClipContent::Text(text.to_string()), true)
+    }
+
+    fn get_content(&mut self) -> Option<ClipContent> {
+        if self.owns_clipboard() {
+            if let Some(c) = self.own_content.lock().unwrap().clone() {
+                return Some(c);
+            }
+        }
+        if let Some(targets) = self.query_targets() {
+            if targets.contains(&self.atoms.gnome_copied) {
+                if let Some(data) = self.read_target_bytes(self.atoms.gnome_copied, MAX_TEXT_BYTES) {
+                    if let Ok(s) = String::from_utf8(data) {
+                        let paths: Vec<PathBuf> = codec::decode_uri_list(&s)
+                            .into_iter()
+                            .filter(|p| p.exists())
+                            .collect();
+                        if !paths.is_empty() {
+                            return Some(ClipContent::Files(paths));
+                        }
+                    }
+                }
+            }
+            if targets.contains(&self.atoms.uri_list) {
+                if let Some(data) = self.read_target_bytes(self.atoms.uri_list, MAX_TEXT_BYTES) {
+                    if let Ok(s) = String::from_utf8(data) {
+                        let paths: Vec<PathBuf> = codec::decode_uri_list(&s)
+                            .into_iter()
+                            .filter(|p| p.exists())
+                            .collect();
+                        if !paths.is_empty() {
+                            return Some(ClipContent::Files(paths));
+                        }
+                    }
+                }
+            }
+            if targets.contains(&self.atoms.image_png) {
+                if let Some(png) = self.read_target_bytes(self.atoms.image_png, MAX_IMAGE_BYTES) {
+                    if png.starts_with(PNG_MAGIC) {
+                        return Some(ClipContent::ImagePng(png));
+                    }
+                }
+            }
+            if targets.contains(&self.atoms.utf8) {
+                if let Some(data) = self.read_target_bytes(self.atoms.utf8, MAX_TEXT_BYTES) {
+                    if let Ok(s) = String::from_utf8(data) {
+                        if !s.is_empty() {
+                            return Some(ClipContent::Text(s));
+                        }
+                    }
+                }
+            }
+            return None;
+        }
+        self.get_text().map(ClipContent::Text)
+    }
+
+    fn set_image_png(&mut self, png: &[u8]) -> Result<(), String> {
+        if !png.starts_with(PNG_MAGIC) {
+            return Err("不是有效的 PNG 图片".to_string());
+        }
+        self.set_own_content(ClipContent::ImagePng(png.to_vec()), false)
+    }
+
+    fn set_files(&mut self, paths: &[PathBuf]) -> Result<(), String> {
+        if paths.is_empty() {
+            return Err("文件列表为空".to_string());
+        }
+        self.set_own_content(ClipContent::Files(paths.to_vec()), false)
     }
 }
 
@@ -558,7 +693,7 @@ impl Drop for X11Clipboard {
 /// service 线程：独占一条 X 连接，当 owner，回答 `SelectionRequest`。
 fn service_thread(
     display_name: String,
-    own_text: Arc<Mutex<Option<String>>>,
+    own_content: Arc<Mutex<Option<ClipContent>>>,
     owner_win: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
     rx: mpsc::Receiver<OwnerCmd>,
@@ -588,17 +723,16 @@ fn service_thread(
 
     while !stop.load(Ordering::Relaxed) {
         // ① 处理「当上所有者」的请求
-        while let Ok(OwnerCmd::Own(ack)) = rx.try_recv() {
-            let text = own_text.lock().unwrap().clone().unwrap_or_default();
+        while let Ok(OwnerCmd::Own { include_primary, ack }) = rx.try_recv() {
             unsafe {
                 XSetSelectionOwner(dpy, atoms.clipboard, win, CURRENT_TIME);
-                // PRIMARY 也一起拿下：X11 下鼠标中键粘贴用的是它，
-                // 只同步 CLIPBOARD 会出现「Ctrl+V 可以、中键不行」的怪现象。
-                XSetSelectionOwner(dpy, atoms.primary, win, CURRENT_TIME);
+                if include_primary {
+                    XSetSelectionOwner(dpy, atoms.primary, win, CURRENT_TIME);
+                }
                 XFlush(dpy);
             }
             owner_win.store(win, Ordering::Relaxed);
-            debug!(bytes = text.len(), "已接管 X 剪贴板 selection");
+            debug!(include_primary, "已接管 X 剪贴板 selection");
             let _ = ack.send(());
         }
 
@@ -613,16 +747,13 @@ fn service_thread(
             match ev.kind() {
                 EV_SELECTION_REQUEST => {
                     let req = unsafe { &*(ev.0.as_ptr() as *const SelectionRequestEvent) };
-                    let text = own_text.lock().unwrap().clone().unwrap_or_default();
-                    serve_request(dpy, &atoms, req, &text);
+                    let content = own_content.lock().unwrap().clone();
+                    serve_request(dpy, &atoms, req, content.as_ref());
                 }
                 EV_SELECTION_CLEAR => {
-                    // 别的程序把剪贴板抢走了：我们手上的 own_text 已经过期，
-                    // 必须清掉，否则 get_text 会永远返回旧内容（而且还会把它再发一遍）。
                     let se = unsafe { &*(ev.0.as_ptr() as *const SelectionClearEvent) };
-                    // CLIPBOARD 和 PRIMARY 我们是一起拿的，哪个被抢都要让位。
-                    if se.selection == atoms.clipboard || se.selection == atoms.primary {
-                        *own_text.lock().unwrap() = None;
+                    if se.selection == atoms.clipboard {
+                        *own_content.lock().unwrap() = None;
                         owner_win.store(0, Ordering::Relaxed);
                         debug!("剪贴板 selection 被其他程序接管");
                     }
@@ -640,13 +771,25 @@ fn service_thread(
     }
 }
 
+fn max_x_prop_bytes(dpy: *mut Display) -> usize {
+    let ext = unsafe { XExtendedMaxRequestSize(dpy) };
+    let words = if ext > 0 {
+        ext
+    } else {
+        unsafe { XMaxRequestSize(dpy) }
+    };
+    let bytes = words.saturating_mul(4).saturating_sub(256);
+    bytes.max(16 * 1024) as usize
+}
+
 /// 回答一次 `SelectionRequest`。
-fn serve_request(dpy: *mut Display, atoms: &Atoms, req: &SelectionRequestEvent, text: &str) {
-    // 老客户端可能不发 property，那就按 target 的名字写。
+fn serve_request(
+    dpy: *mut Display,
+    atoms: &Atoms,
+    req: &SelectionRequestEvent,
+    content: Option<&ClipContent>,
+) {
     let prop = if req.property != 0 { req.property } else { req.target };
-    // 注意这里是 SelectionNotifyEvent（**没有 owner 字段**）：
-    // 以前用带 owner 的那个结构体填，发出去的 notify 里 selection 是窗口号，
-    // 对方一概不理 —— 表现是「对面读我们的剪贴板永远卡住」。
     let mut reply = SelectionNotifyEvent {
         type_: EV_SELECTION_NOTIFY,
         serial: 0,
@@ -659,42 +802,82 @@ fn serve_request(dpy: *mut Display, atoms: &Atoms, req: &SelectionRequestEvent, 
         time: req.time,
     };
 
-    if req.target == atoms.targets {
-        let list: [c_long; 4] = [
-            atoms.targets as c_long,
-            atoms.utf8 as c_long,
-            atoms.text as c_long,
-            XA_STRING as c_long,
-        ];
-        unsafe {
-            XChangeProperty(
-                dpy,
-                req.requestor,
-                prop,
-                XA_ATOM,
-                32,
-                PROP_MODE_REPLACE,
-                list.as_ptr() as *const c_uchar,
-                list.len() as c_int,
-            );
+    let mut set_atoms = |list: &[c_long]| unsafe {
+        XChangeProperty(
+            dpy,
+            req.requestor,
+            prop,
+            XA_ATOM,
+            32,
+            PROP_MODE_REPLACE,
+            list.as_ptr() as *const c_uchar,
+            list.len() as c_int,
+        );
+    };
+    let mut set_bytes = |ty: Atom, bytes: &[u8]| unsafe {
+        XChangeProperty(
+            dpy,
+            req.requestor,
+            prop,
+            ty,
+            8,
+            PROP_MODE_REPLACE,
+            bytes.as_ptr(),
+            bytes.len() as c_int,
+        );
+    };
+
+    match content {
+        Some(ClipContent::Text(text)) => {
+            if req.target == atoms.targets {
+                let list: [c_long; 4] = [
+                    atoms.targets as c_long,
+                    atoms.utf8 as c_long,
+                    atoms.text as c_long,
+                    XA_STRING as c_long,
+                ];
+                set_atoms(&list);
+            } else if req.target == atoms.utf8 || req.target == atoms.text || req.target == XA_STRING {
+                set_bytes(atoms.utf8, text.as_bytes());
+            } else {
+                reply.property = 0;
+            }
         }
-    } else if req.target == atoms.utf8 || req.target == atoms.text || req.target == XA_STRING {
-        // 单个 X 请求能写的数据约 256KB，我们自己的上限 192KB，一定一次写得完。
-        unsafe {
-            XChangeProperty(
-                dpy,
-                req.requestor,
-                prop,
-                atoms.utf8,
-                8,
-                PROP_MODE_REPLACE,
-                text.as_ptr(),
-                text.len() as c_int,
-            );
+        Some(ClipContent::ImagePng(png)) => {
+            if req.target == atoms.targets {
+                let list: [c_long; 2] = [atoms.targets as c_long, atoms.image_png as c_long];
+                set_atoms(&list);
+            } else if req.target == atoms.image_png && png.len() <= max_x_prop_bytes(dpy) {
+                set_bytes(atoms.image_png, png);
+            } else {
+                reply.property = 0;
+            }
         }
-    } else {
-        // 明确拒绝：property = 0，请求方据此判定失败（而不是傻等）。
-        reply.property = 0;
+        Some(ClipContent::Files(paths)) => {
+            if req.target == atoms.targets {
+                let list: [c_long; 4] = [
+                    atoms.targets as c_long,
+                    atoms.gnome_copied as c_long,
+                    atoms.uri_list as c_long,
+                    atoms.utf8 as c_long,
+                ];
+                set_atoms(&list);
+            } else if req.target == atoms.gnome_copied {
+                let s = codec::encode_gnome_copied_files(paths);
+                set_bytes(atoms.gnome_copied, s.as_bytes());
+            } else if req.target == atoms.uri_list {
+                let s = codec::encode_uri_list(paths);
+                set_bytes(atoms.uri_list, s.as_bytes());
+            } else if req.target == atoms.utf8 || req.target == atoms.text || req.target == XA_STRING {
+                let s = codec::encode_uri_list(paths);
+                set_bytes(atoms.utf8, s.as_bytes());
+            } else {
+                reply.property = 0;
+            }
+        }
+        None => {
+            reply.property = 0;
+        }
     }
 
     unsafe {

@@ -17,12 +17,17 @@
 //!   失败才要自己释放，否则每粘一次就漏一块。
 
 use std::os::raw::c_void;
+use std::path::PathBuf;
 use std::time::Duration;
 
-use super::Clipboard;
+use super::{codec, ClipContent, Clipboard, MAX_IMAGE_BYTES, PNG_MAGIC};
 
+const CF_DIB: u32 = 8;
 const CF_UNICODETEXT: u32 = 13;
+const CF_HDROP: u32 = 15;
 const GMEM_MOVEABLE: u32 = 0x0002;
+const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+const DROPEFFECT_COPY: u32 = 1;
 
 #[link(name = "user32")]
 extern "system" {
@@ -32,6 +37,69 @@ extern "system" {
     fn SetClipboardData(format: u32, mem: *mut c_void) -> *mut c_void;
     fn GetClipboardData(format: u32) -> *mut c_void;
     fn IsClipboardFormatAvailable(format: u32) -> i32;
+    fn GetClipboardSequenceNumber() -> u32;
+    fn RegisterClipboardFormatW(name: *const u16) -> u32;
+    fn OpenInputDesktop(dw_flags: u32, f_inherit: i32, dw_desired_access: u32) -> *mut c_void;
+    fn SetThreadDesktop(h_desktop: *mut c_void) -> i32;
+    fn CloseDesktop(h_desktop: *mut c_void) -> i32;
+}
+
+/// 将当前线程切到系统活跃的输入桌面（例如 `WinSta0\Default` 或锁屏桌面），
+/// 否则 `LanlinkService`（`LocalSystem`）后台工作线程可能打不开交互式用户剪贴板。
+fn sync_thread_to_input_desktop() {
+    unsafe {
+        let h = OpenInputDesktop(0, 0, MAXIMUM_ALLOWED);
+        if !h.is_null() {
+            let _ = SetThreadDesktop(h);
+            CloseDesktop(h);
+        }
+    }
+}
+
+fn wide_nul(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn register_format(name: &str) -> u32 {
+    let w = wide_nul(name);
+    unsafe { RegisterClipboardFormatW(w.as_ptr()) }
+}
+
+unsafe fn set_global_bytes(format: u32, data: &[u8]) -> Result<(), String> {
+    let h = GlobalAlloc(GMEM_MOVEABLE, data.len());
+    if h.is_null() {
+        return Err("GlobalAlloc 失败".to_string());
+    }
+    let p = GlobalLock(h) as *mut u8;
+    if p.is_null() {
+        GlobalFree(h);
+        return Err("GlobalLock 失败".to_string());
+    }
+    std::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len());
+    GlobalUnlock(h);
+    if SetClipboardData(format, h).is_null() {
+        GlobalFree(h);
+        return Err(format!("SetClipboardData(format={format}) 失败（可能被其他程序占用）"));
+    }
+    Ok(())
+}
+
+unsafe fn read_global_bytes(format: u32, max_bytes: usize) -> Option<Vec<u8>> {
+    let h = GetClipboardData(format);
+    if h.is_null() {
+        return None;
+    }
+    let bytes = GlobalSize(h);
+    if bytes == 0 || bytes > max_bytes {
+        return None;
+    }
+    let p = GlobalLock(h) as *const u8;
+    if p.is_null() {
+        return None;
+    }
+    let data = std::slice::from_raw_parts(p, bytes).to_vec();
+    GlobalUnlock(h);
+    Some(data)
 }
 
 #[link(name = "kernel32")]
@@ -66,11 +134,20 @@ fn err_hint(code: u32) -> &'static str {
 pub struct WinClipboard {
     /// 最近一次失败的完整描述；成功一次就清空。
     last_error: Option<String>,
+    /// 最近一次成功读/写后观测到的剪贴板序号，用于零锁跳过无变化轮询。
+    last_seq: Option<u32>,
+    png_fmt: u32,
+    drop_effect_fmt: u32,
 }
 
 impl WinClipboard {
     pub fn new() -> Self {
-        Self { last_error: None }
+        Self {
+            last_error: None,
+            last_seq: None,
+            png_fmt: register_format("PNG"),
+            drop_effect_fmt: register_format("Preferred DropEffect"),
+        }
     }
 
     /// 记下 Win32 错误码并翻译成一句话。
@@ -84,6 +161,7 @@ impl WinClipboard {
 
     /// 反复试 `OpenClipboard`，成功就执行 `f` 并关掉。失败回传最后一次的错误码。
     fn open_and<T>(f: impl FnOnce() -> T) -> Result<T, u32> {
+        sync_thread_to_input_desktop();
         let mut last = 0u32;
         for i in 0..OPEN_RETRIES {
             if unsafe { OpenClipboard(std::ptr::null_mut()) } != 0 {
@@ -112,6 +190,73 @@ impl WinClipboard {
                 None
             }
         }
+    }
+
+    fn update_seq(&mut self) {
+        let seq = unsafe { GetClipboardSequenceNumber() };
+        if seq != 0 {
+            self.last_seq = Some(seq);
+        }
+    }
+
+    fn read_content_locked(png_fmt: u32) -> Option<ClipContent> {
+        unsafe {
+            // 优先级：文件列表 > PNG 图片 > DIB 位图 > Unicode 文本。
+            if IsClipboardFormatAvailable(CF_HDROP) != 0 {
+                if let Some(raw) = read_global_bytes(CF_HDROP, 16 * 1024 * 1024) {
+                    let paths: Vec<PathBuf> = codec::decode_dropfiles(&raw)
+                        .into_iter()
+                        .filter(|p| p.exists())
+                        .collect();
+                    if !paths.is_empty() {
+                        return Some(ClipContent::Files(paths));
+                    }
+                }
+            }
+            if png_fmt != 0 && IsClipboardFormatAvailable(png_fmt) != 0 {
+                if let Some(png) = read_global_bytes(png_fmt, MAX_IMAGE_BYTES) {
+                    if png.starts_with(PNG_MAGIC) {
+                        return Some(ClipContent::ImagePng(png));
+                    }
+                }
+            }
+            if IsClipboardFormatAvailable(CF_DIB) != 0 {
+                if let Some(dib) = read_global_bytes(CF_DIB, MAX_IMAGE_BYTES * 4) {
+                    if let Ok(png) = codec::dib_to_png(&dib) {
+                        if png.len() <= MAX_IMAGE_BYTES {
+                            return Some(ClipContent::ImagePng(png));
+                        }
+                    }
+                }
+            }
+            if IsClipboardFormatAvailable(CF_UNICODETEXT) != 0 {
+                let h = GetClipboardData(CF_UNICODETEXT);
+                if !h.is_null() {
+                    let p = GlobalLock(h) as *const u16;
+                    if !p.is_null() {
+                        let bytes = GlobalSize(h);
+                        let cap = bytes / std::mem::size_of::<u16>();
+                        let mut len = 0usize;
+                        while len < cap {
+                            if *p.add(len) == 0 {
+                                break;
+                            }
+                            len += 1;
+                        }
+                        let out = if len > 0 {
+                            String::from_utf16_lossy(std::slice::from_raw_parts(p, len))
+                        } else {
+                            String::new()
+                        };
+                        GlobalUnlock(h);
+                        if !out.is_empty() {
+                            return Some(ClipContent::Text(out));
+                        }
+                    }
+                }
+            }
+        }
+        None
     }
 }
 
@@ -189,36 +334,113 @@ impl Clipboard for WinClipboard {
 
     fn set_text(&mut self, text: &str) -> Result<(), String> {
         // 结尾那个 NUL 是 CF_UNICODETEXT 的硬性要求。
-        let units: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-        let bytes = units.len() * std::mem::size_of::<u16>();
+        let units = wide_nul(text);
+        let bytes = unsafe {
+            std::slice::from_raw_parts(
+                units.as_ptr() as *const u8,
+                units.len() * std::mem::size_of::<u16>(),
+            )
+        };
 
         let ok = self.with_open(|| {
             if unsafe { EmptyClipboard() } == 0 {
                 return Err("EmptyClipboard 失败".to_string());
             }
-            let h = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes) };
-            if h.is_null() {
-                return Err("GlobalAlloc 失败".to_string());
-            }
-            let p = unsafe { GlobalLock(h) } as *mut u16;
-            if p.is_null() {
-                unsafe { GlobalFree(h) };
-                return Err("GlobalLock 失败".to_string());
-            }
-            unsafe {
-                std::ptr::copy_nonoverlapping(units.as_ptr(), p, units.len());
-                GlobalUnlock(h);
-            }
-            if unsafe { SetClipboardData(CF_UNICODETEXT, h) }.is_null() {
-                // 失败时内存仍归我们，必须自己释放。
-                unsafe { GlobalFree(h) };
-                return Err("SetClipboardData 失败（可能被其他程序占用）".to_string());
-            }
-            Ok(())
+            unsafe { set_global_bytes(CF_UNICODETEXT, bytes) }
         });
 
         match ok {
-            Some(r) => r,
+            Some(Ok(())) => {
+                self.update_seq();
+                Ok(())
+            }
+            Some(Err(e)) => Err(e),
+            None => Err(self
+                .last_error
+                .clone()
+                .unwrap_or_else(|| "打不开剪贴板（原因未知）".to_string())),
+        }
+    }
+
+    fn get_content(&mut self) -> Option<ClipContent> {
+        let png_fmt = self.png_fmt;
+        let res = self.with_open(|| Self::read_content_locked(png_fmt));
+        if res.is_some() {
+            self.update_seq();
+        }
+        res.flatten()
+    }
+
+    fn poll_content(&mut self, force: bool) -> Option<ClipContent> {
+        sync_thread_to_input_desktop();
+        let seq = unsafe { GetClipboardSequenceNumber() };
+        if !force && seq != 0 && self.last_seq == Some(seq) {
+            return None;
+        }
+        let png_fmt = self.png_fmt;
+        let res = self.with_open(|| Self::read_content_locked(png_fmt));
+        if res.is_some() {
+            self.update_seq();
+        }
+        res.flatten()
+    }
+
+    fn set_image_png(&mut self, png: &[u8]) -> Result<(), String> {
+        if !png.starts_with(PNG_MAGIC) {
+            return Err("不是有效的 PNG 图片".to_string());
+        }
+        let dib = codec::png_to_dib(png)?;
+        let png_fmt = self.png_fmt;
+        let ok = self.with_open(|| {
+            if unsafe { EmptyClipboard() } == 0 {
+                return Err("EmptyClipboard 失败".to_string());
+            }
+            unsafe {
+                set_global_bytes(CF_DIB, &dib)?;
+                if png_fmt != 0 {
+                    // 同时提供原始 PNG 格式，支持透明度与无损粘贴。
+                    let _ = set_global_bytes(png_fmt, png);
+                }
+            }
+            Ok(())
+        });
+        match ok {
+            Some(Ok(())) => {
+                self.update_seq();
+                Ok(())
+            }
+            Some(Err(e)) => Err(e),
+            None => Err(self
+                .last_error
+                .clone()
+                .unwrap_or_else(|| "打不开剪贴板（原因未知）".to_string())),
+        }
+    }
+
+    fn set_files(&mut self, paths: &[PathBuf]) -> Result<(), String> {
+        if paths.is_empty() {
+            return Err("文件列表为空".to_string());
+        }
+        let drop = codec::encode_dropfiles(paths);
+        let drop_effect_fmt = self.drop_effect_fmt;
+        let ok = self.with_open(|| {
+            if unsafe { EmptyClipboard() } == 0 {
+                return Err("EmptyClipboard 失败".to_string());
+            }
+            unsafe {
+                set_global_bytes(CF_HDROP, &drop)?;
+                if drop_effect_fmt != 0 {
+                    let _ = set_global_bytes(drop_effect_fmt, &DROPEFFECT_COPY.to_le_bytes());
+                }
+            }
+            Ok(())
+        });
+        match ok {
+            Some(Ok(())) => {
+                self.update_seq();
+                Ok(())
+            }
+            Some(Err(e)) => Err(e),
             None => Err(self
                 .last_error
                 .clone()

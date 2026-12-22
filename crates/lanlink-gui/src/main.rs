@@ -190,6 +190,9 @@ struct GuiConfig {
     /// 启动程序时自动开启本机被控端服务。
     #[serde(default = "default_true")]
     auto_start_host: bool,
+    /// 在会话间同步剪贴板（文字/图片/文件）。
+    #[serde(default = "default_true")]
+    clipboard: bool,
 }
 
 impl Default for GuiConfig {
@@ -222,6 +225,7 @@ impl Default for GuiConfig {
             lock_on_end: false,
             direct_only: false,
             auto_start_host: true,
+            clipboard: true,
         }
     }
 }
@@ -354,7 +358,7 @@ impl App {
             audio: false,
             mic: false,
             capture: false,
-            clipboard: true,
+            clipboard: cfg.clipboard,
             quality: 0,
             fps: String::new(),
             scale: String::new(),
@@ -489,6 +493,7 @@ impl App {
             lock_on_end: self.lock_on_end,
             direct_only: self.direct_only,
             auto_start_host: self.auto_start_host,
+            clipboard: self.clipboard,
         };
         let _ = std::fs::create_dir_all(Self::cfg_dir());
         let _ = std::fs::write(&self.cfg_path, serde_json::to_string_pretty(&cfg).unwrap_or_default());
@@ -2018,7 +2023,7 @@ impl App {
                             let mut c = false;
                             c |= ui.checkbox(&mut self.adaptive_bitrate, "自适应码率").changed();
                             c |= ui.checkbox(&mut self.show_hud, "显示远程桌面右下角质量监测 (F9 开关)").changed();
-                            c |= ui.checkbox(&mut self.clipboard, "在会话间同步剪贴板").changed();
+                            c |= ui.checkbox(&mut self.clipboard, "在会话间同步剪贴板（文字/图片/文件）").changed();
                             c |= ui.checkbox(&mut self.capture, "默认捕获指针 (F8 开关)").changed();
                             c |= ui.checkbox(&mut self.true_color_444, "真彩模式 (4:4:4)").changed();
                             c |= ui.checkbox(&mut self.reverse_scroll, "鼠标滚轮反向").changed();
@@ -2206,7 +2211,7 @@ fn main() {
         ..Default::default()
     };
     if let Err(e) = eframe::run_native(
-        "lanlink 远程控制 v0.31.0",
+        "lanlink 远程控制 v0.32.0",
         opts,
         Box::new(move |cc| {
             if let Ok(mut guard) = ui_ctx.lock() {

@@ -11,6 +11,7 @@ path = "src/lib.rs"
 
 [dependencies]
 tracing = { workspace = true }
+png = "0.18"
 
 [dev-dependencies]
 tracing-subscriber = { workspace = true }

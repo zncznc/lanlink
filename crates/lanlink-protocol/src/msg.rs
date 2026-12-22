@@ -54,6 +54,9 @@ pub struct ClientHello {
     /// 是否支持经中继信令协商后建立 P2P UDP 视频直连通道。
     #[serde(default)]
     pub p2p_udp: bool,
+    /// 是否支持经 bulk 通道同步富剪贴板（图片/文件及文件夹）。
+    #[serde(default)]
+    pub clip_bulk: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -84,6 +87,9 @@ pub struct HostHelloOk {
     /// 是否支持经中继信令协商后建立 P2P UDP 视频直连通道。
     #[serde(default)]
     pub p2p_udp: bool,
+    /// 是否支持经 bulk 通道同步富剪贴板（图片/文件及文件夹）。
+    #[serde(default)]
+    pub clip_bulk: bool,
 }
 
 // ───────────────────────────── 控制端 → 被控端 ─────────────────────────────
@@ -171,6 +177,15 @@ pub enum C2H {
 
     // ── 剪贴板 ──
     Clip { text: String },
+    /// 通过 bulk 多路复用通道传输富剪贴板（PNG 图片或文件/文件夹）。
+    ClipBulkOffer(ClipBulkOffer),
+    /// 对端是否接受该条富剪贴板 bulk 流。
+    ClipBulkAccept {
+        id: u32,
+        accept: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
     // `ClipOffer`（先声明、再按需拉正文）2026-11-16 **删除**，H2C 侧同步删除：
     // 两端从来没人收发它，而且「拉取」消息压根没定义过 —— 声明了也无法取正文。
     // 真正工作的机制是直接带正文：`lanlink-clip` 有 `MAX_TEXT_BYTES = 192 KiB` 上限，
@@ -375,6 +390,30 @@ pub enum PortMapOp {
     Close { id: u32 },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClipBulkKind {
+    ImagePng,
+    Files,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipFileEntry {
+    pub rel_path: String,
+    pub size: u64,
+    #[serde(default)]
+    pub is_dir: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipBulkOffer {
+    pub id: u32,
+    pub kind: ClipBulkKind,
+    pub total_bytes: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entries: Vec<ClipFileEntry>,
+}
+
 // ───────────────────────────── 被控端 → 控制端 ─────────────────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -425,6 +464,15 @@ pub enum H2C {
 
     /// 被控端剪贴板变化。
     Clip { text: String },
+    /// 被控端发起富剪贴板（图片/文件及文件夹）bulk 流。
+    ClipBulkOffer(ClipBulkOffer),
+    /// 被控端回应控制端的富剪贴板 bulk 流请求。
+    ClipBulkAccept {
+        id: u32,
+        accept: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
     // `ClipOffer` 已删除（拉取消息从未定义，见 C2H::Clip 处的记录）。
 
     /// 锁屏状态变化。锁屏后控制端应停止发送输入并提示用户。
@@ -803,6 +851,7 @@ let f = H2C::AuthFail { reason: AuthFailReason::BadPassword, retry_after_ms: 100
             bulk_window: true,
             bulk_window_frames: 64,
             p2p_udp: true,
+            clip_bulk: true,
         }));
         rt_c2h(C2H::Auth { proofs: vec!["ab12".into(), "cd34".into()] });
         rt_c2h(C2H::MouseMoveAbs { x: 1.0, y: 0.0 });
@@ -813,6 +862,27 @@ let f = H2C::AuthFail { reason: AuthFailReason::BadPassword, retry_after_ms: 100
         rt_c2h(C2H::KeyChar(KeyInput { target: KeyTarget::plain(0x61), down: false }));
         rt_c2h(C2H::VideoSet(VideoSet { fps: 60, max_bitrate_kbps: 8000, quality: Quality::Hd, scale: 0.5, ..Default::default() }));
         rt_c2h(C2H::Clip { text: "中文 clipboard\n".into() });
+        rt_c2h(C2H::ClipBulkOffer(ClipBulkOffer {
+            id: 0x8000_0001,
+            kind: ClipBulkKind::ImagePng,
+            total_bytes: 128,
+            entries: vec![],
+        }));
+        rt_c2h(C2H::ClipBulkOffer(ClipBulkOffer {
+            id: 0x8000_0002,
+            kind: ClipBulkKind::Files,
+            total_bytes: 42,
+            entries: vec![
+                ClipFileEntry { rel_path: "dir".into(), size: 0, is_dir: true },
+                ClipFileEntry { rel_path: "dir/中文.txt".into(), size: 42, is_dir: false },
+            ],
+        }));
+        rt_c2h(C2H::ClipBulkAccept { id: 0xC000_0001, accept: true, reason: None });
+        rt_c2h(C2H::ClipBulkAccept {
+            id: 0xC000_0002,
+            accept: false,
+            reason: Some("超限".into()),
+        });
         rt_c2h(C2H::Fs(FsOp::List { id: 1, path: ":/".into() }));
         rt_c2h(C2H::Fs(FsOp::Put { id: 2, path: "~/a.bin".into(), size: 1 << 40 }));
         rt_c2h(C2H::Term(TermOp::Open { id: 1, cols: 120, rows: 30, shell: None }));
@@ -838,6 +908,7 @@ let f = H2C::AuthFail { reason: AuthFailReason::BadPassword, retry_after_ms: 100
             has_desktop: true,
             pam_required: false,
             p2p_udp: true,
+            clip_bulk: true,
         }));
         rt_h2c(H2C::AuthOk { idx: 1, proof: "cd34".into() });
         rt_h2c(H2C::AuthFail { reason: AuthFailReason::Busy, retry_after_ms: 60000 });
@@ -858,6 +929,18 @@ let f = H2C::AuthFail { reason: AuthFailReason::BadPassword, retry_after_ms: 100
         });
         rt_h2c(H2C::Metrics(Metrics { cpu: 12.5, mem_used: 1 << 30, mem_total: 1 << 32, net_rx: 1, net_tx: 2, rtt_ms: 8 }));
         rt_h2c(H2C::Clip { text: "x".into() });
+        rt_h2c(H2C::ClipBulkOffer(ClipBulkOffer {
+            id: 0xC000_0001,
+            kind: ClipBulkKind::Files,
+            total_bytes: 9,
+            entries: vec![ClipFileEntry { rel_path: "a.bin".into(), size: 9, is_dir: false }],
+        }));
+        rt_h2c(H2C::ClipBulkAccept { id: 0x8000_0001, accept: true, reason: None });
+        rt_h2c(H2C::ClipBulkAccept {
+            id: 0x8000_0002,
+            accept: false,
+            reason: Some("拒绝".into()),
+        });
         rt_h2c(H2C::SystemState { locked: false, has_desktop: true });
         rt_h2c(H2C::InputError { message: "XTest 被拒绝".into() });
         rt_h2c(H2C::FsResult {
@@ -898,6 +981,20 @@ let f = H2C::AuthFail { reason: AuthFailReason::BadPassword, retry_after_ms: 100
         let m = H2C::FsStream { id: 1, stage: FsStreamStage::Begin, total: None, done: 0 };
         let s = serde_json::to_string(&m).unwrap();
         assert_eq!(s, r#"{"type":"fs_stream","id":1,"stage":"begin"}"#);
+    }
+
+    #[test]
+    fn clip_bulk_defaults_false_for_legacy_hellos() {
+        let ch: ClientHello = serde_json::from_str(
+            r#"{"os":"windows","version":"0.32.0","name":"old","caps":["clipboard"]}"#,
+        )
+        .unwrap();
+        assert!(!ch.clip_bulk);
+        let hh: HostHelloOk = serde_json::from_str(
+            r#"{"device_id":"1","os":"kylin","version":"0.32.0","name":"old","screen":{"w":1,"h":1},"caps":["clipboard"],"has_desktop":true}"#,
+        )
+        .unwrap();
+        assert!(!hh.clip_bulk);
     }
 }
 

@@ -268,3 +268,242 @@ async fn session_start_does_not_push_pre_existing_clipboard() {
 
     link.close("测试结束").await;
 }
+
+#[derive(Clone, Default)]
+struct RichCell {
+    content: Arc<Mutex<Option<lanlink_clip::ClipContent>>>,
+    writes: Arc<Mutex<u32>>,
+}
+
+impl RichCell {
+    fn set_user(&self, c: lanlink_clip::ClipContent) {
+        *self.content.lock().unwrap() = Some(c);
+    }
+
+    fn get(&self) -> Option<lanlink_clip::ClipContent> {
+        self.content.lock().unwrap().clone()
+    }
+
+    fn writes(&self) -> u32 {
+        *self.writes.lock().unwrap()
+    }
+}
+
+struct RichFakeClipboard {
+    cell: RichCell,
+}
+
+impl Clipboard for RichFakeClipboard {
+    fn name(&self) -> &'static str {
+        "rich-fake"
+    }
+
+    fn available(&self) -> bool {
+        true
+    }
+
+    fn get_text(&mut self) -> Option<String> {
+        match self.cell.get() {
+            Some(lanlink_clip::ClipContent::Text(t)) => Some(t),
+            _ => None,
+        }
+    }
+
+    fn set_text(&mut self, text: &str) -> Result<(), String> {
+        *self.cell.writes.lock().unwrap() += 1;
+        *self.cell.content.lock().unwrap() = Some(lanlink_clip::ClipContent::Text(text.to_string()));
+        Ok(())
+    }
+
+    fn get_content(&mut self) -> Option<lanlink_clip::ClipContent> {
+        self.cell.get()
+    }
+
+    fn set_image_png(&mut self, png: &[u8]) -> Result<(), String> {
+        *self.cell.writes.lock().unwrap() += 1;
+        *self.cell.content.lock().unwrap() = Some(lanlink_clip::ClipContent::ImagePng(png.to_vec()));
+        Ok(())
+    }
+
+    fn set_files(&mut self, paths: &[std::path::PathBuf]) -> Result<(), String> {
+        *self.cell.writes.lock().unwrap() += 1;
+        *self.cell.content.lock().unwrap() = Some(lanlink_clip::ClipContent::Files(paths.to_vec()));
+        Ok(())
+    }
+}
+
+async fn spawn_rich_host(server: &str, cfg: HostConfig, cell: RichCell) -> String {
+    let mut conn = RvConn::connect(server).await.expect("被控端连不上中继");
+    let (device_id, _) = conn
+        .host_register(None, cfg.name.clone(), None)
+        .await
+        .expect("注册失败");
+
+    let state = Arc::new(HostState::new(cfg.clone(), None));
+    let screen = session::resolve_region(&cfg.capture, &cfg).await;
+    let settings = VideoSettings::from_config(&cfg);
+    let addr = conn.server_addr().to_string();
+    let ffmpeg = ffmpeg::find_ffmpeg(None).unwrap_or_else(|| std::path::PathBuf::from("ffmpeg"));
+
+    tokio::spawn(async move {
+        loop {
+            let msg = match conn.recv().await {
+                Ok(m) => m,
+                Err(_) => break,
+            };
+            if let ToEndpoint::Incoming { session: sid, client_addr, .. } = msg {
+                let params = SessionParams {
+                    pam_check: None,
+                    mic_sink: lanlink_host::mic::MicSink::Speaker,
+                    state: state.clone(),
+                    ffmpeg: ffmpeg.clone(),
+                    capture: cfg.capture.clone(),
+                    screen,
+                    encoder: Encoder::X264,
+                    settings,
+                    clipboard: Some(Box::new(RichFakeClipboard { cell: cell.clone() })),
+                    screen_probe: None,
+                    pty: None,
+                    fs_roots: None,
+                    sys_source: None,
+                    lock_probe: None,
+                };
+                let a = addr.clone();
+                tokio::spawn(async move {
+                    if let Ok(c) = RvConn::connect(&a).await {
+                        if let Ok(relays) = c.relay_open_all(&sid, Role::Host).await {
+                            let _ = session::run(params, relays, client_addr).await;
+                        }
+                    }
+                });
+            }
+        }
+    });
+
+    device_id
+}
+
+#[tokio::test]
+async fn rich_clipboard_syncs_images_and_files_both_ways_over_bulk() {
+    use lanlink_clip::{ClipContent, PNG_MAGIC};
+
+    let addr = spawn_server().await;
+    let cfg = test_config(&addr);
+    let host_cell = RichCell::default();
+    let client_cell = RichCell::default();
+    let device_id = spawn_rich_host(&addr, cfg.clone(), host_cell.clone()).await;
+
+    let c = timeout(
+        Duration::from_secs(20),
+        connect::connect(&addr, &device_id, &cfg.password, "富剪贴板测试端", vec![], None),
+    )
+    .await
+    .expect("连接超时")
+    .expect("连接失败");
+    assert!(c.host.clip_bulk, "host 应声明 clip_bulk=true");
+    drop(c.video);
+
+    let (br, bw) = c.bulk.into_split();
+    let mux = lanlink_bulk::spawn_windowed(br, bw, c.bulk_window);
+    let link = ControlLink::start_full_with_bulk(
+        c.control,
+        Some(Box::new(RichFakeClipboard { cell: client_cell.clone() })),
+        Some(mux),
+        Arc::new(lanlink_client::control::InputStats::default()),
+        Arc::new(lanlink_client::audioin::AudioWatch::default()),
+        Arc::new(lanlink_client::audioin::AudioWatch::default()),
+    );
+    let _input = link.input();
+
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // 1) Client -> Host PNG image
+    let mut img_c2h = PNG_MAGIC.to_vec();
+    img_c2h.extend(vec![0x55; 90_000]);
+    client_cell.set_user(ClipContent::ImagePng(img_c2h.clone()));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if host_cell.get() == Some(ClipContent::ImagePng(img_c2h.clone())) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "控制端 → 被控端图片同步超时");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // 2) Host -> Client PNG image
+    let mut img_h2c = PNG_MAGIC.to_vec();
+    img_h2c.extend(vec![0x33; 70_000]);
+    host_cell.set_user(ClipContent::ImagePng(img_h2c.clone()));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if client_cell.get() == Some(ClipContent::ImagePng(img_h2c.clone())) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "被控端 → 控制端图片同步超时");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // 3) Client -> Host file + nested folder
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let src_root = std::env::temp_dir().join(format!("lanlink_clip_e2e_{ts}"));
+    let nested = src_root.join("目录A").join("子目录");
+    std::fs::create_dir_all(&nested).unwrap();
+    let f_single = src_root.join("示例.txt");
+    let f_nested = nested.join("data.bin");
+    std::fs::write(&f_single, b"rich clip file c2h").unwrap();
+    std::fs::write(&f_nested, vec![0x9A; 120_000]).unwrap();
+    client_cell.set_user(ClipContent::Files(vec![f_single.clone(), src_root.join("目录A")]));
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let host_paths = loop {
+        if let Some(ClipContent::Files(ps)) = host_cell.get() {
+            break ps;
+        }
+        assert!(Instant::now() < deadline, "控制端 → 被控端文件同步超时");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    assert_eq!(host_paths.len(), 2);
+    assert_eq!(std::fs::read(&host_paths[0]).unwrap(), b"rich clip file c2h");
+    assert_eq!(
+        std::fs::read(host_paths[1].join("子目录").join("data.bin")).unwrap(),
+        vec![0x9A; 120_000]
+    );
+
+    // 4) Host -> Client file
+    let f_back = src_root.join("back.txt");
+    std::fs::write(&f_back, b"rich clip file h2c").unwrap();
+    host_cell.set_user(ClipContent::Files(vec![f_back.clone()]));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let client_paths = loop {
+        if let Some(ClipContent::Files(ps)) = client_cell.get() {
+            if ps.len() == 1 && ps[0].file_name().and_then(|n| n.to_str()) == Some("back.txt") {
+                break ps;
+            }
+        }
+        assert!(Instant::now() < deadline, "被控端 → 控制端文件同步超时");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    assert_eq!(client_paths.len(), 1);
+    assert_eq!(std::fs::read(&client_paths[0]).unwrap(), b"rich clip file h2c");
+
+    // 5) Ensure no echo loop
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert_eq!(host_cell.writes(), 2, "被控端只应写入图片+文件各 1 次");
+    assert_eq!(client_cell.writes(), 2, "控制端只应写入图片+文件各 1 次");
+
+    let s = link.stats().snapshot();
+    assert_eq!(s.clips_sent, 2, "控制端应发送图片+文件各 1 次: {s:?}");
+    assert_eq!(s.clips_recv, 2, "控制端应接收图片+文件各 1 次: {s:?}");
+    assert_eq!(s.clip_errors, 0, "不应有写入/传输错误: {s:?}");
+
+    link.close("富剪贴板测试结束").await;
+    let _ = std::fs::remove_dir_all(&src_root);
+    for p in host_paths.into_iter().chain(client_paths) {
+        if let Some(parent) = p.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+    }
+}

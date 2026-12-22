@@ -58,6 +58,8 @@ use tracing::{debug, warn};
 use lanlink_protocol::bulk::{BulkFrame, BulkKind};
 use lanlink_protocol::frame::{read_frame, write_frame, FrameError, FrameKind};
 
+pub mod clip_xfer;
+
 /// 写队列容量（帧）。够吸收一次文件传输的突发，又不至于在断线时攒几百 KB。
 pub const OUT_QUEUE: usize = 64;
 

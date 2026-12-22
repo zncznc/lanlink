@@ -473,17 +473,25 @@ pub async fn open(
     } else {
         None
     };
+    let clip_bulk_mux = if plan.clipboard && c.host.clip_bulk {
+        let (bulk_rd, bulk_wr) = c.bulk.into_split();
+        Some(lanlink_bulk::spawn_windowed(bulk_rd, bulk_wr, c.bulk_window))
+    } else {
+        None
+    };
     let link = match live {
-        Some(l) => ControlLink::start_full(
+        Some(l) => ControlLink::start_full_with_bulk(
             c.control,
             clip,
+            clip_bulk_mux,
             l.input_stats(),
             plan.audio_watch.clone(),
             plan.mic_watch.clone(),
         ),
-        None => ControlLink::start_full(
+        None => ControlLink::start_full_with_bulk(
             c.control,
             clip,
+            clip_bulk_mux,
             Arc::new(InputStats::default()),
             plan.audio_watch.clone(),
             plan.mic_watch.clone(),
@@ -971,6 +979,7 @@ mod tests {
             bulk_window_frames: 0,
             has_desktop: true,
             p2p_udp: false,
+            clip_bulk: false,
         };
         let stats = Arc::new(WatchStats::default());
         let status = Arc::new(HostStatus::default());

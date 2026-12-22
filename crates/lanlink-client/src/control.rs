@@ -12,6 +12,8 @@
 //! 而**丢一个松开事件就会让被控端的键卡住**。宁可多占几十 KB，也不能丢。
 
 use lanlink_protocol::crypto::SecControl;
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,9 +21,15 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
-use lanlink_clip::{poll_outbound, ClipSync, Clipboard, POLL_INTERVAL};
+use lanlink_bulk::clip_xfer::{
+    cleanup_old_staging, default_staging_root, prepare_files_offer, recv_files_stream,
+    recv_image_stream, send_files_stream, send_image_stream, validate_offer, LocalSourceFile,
+    CLIENT_CLIP_ID_START, MAX_CLIP_FILES_BYTES, MAX_CLIP_FILES_COUNT, MAX_CLIP_IMAGE_BYTES,
+};
+use lanlink_bulk::Mux;
+use lanlink_clip::{poll_outbound_content, ClipContent, ClipSync, Clipboard, POLL_INTERVAL};
 use lanlink_protocol::frame::{read_frame, write_frame, FrameKind};
-use lanlink_protocol::msg::{C2H, H2C, Metrics};
+use lanlink_protocol::msg::{ClipBulkKind, ClipBulkOffer, C2H, H2C, Metrics};
 use lanlink_protocol::shape::Shape;
 
 use crate::audioin::{AudioPhase, AudioWatch};
@@ -354,6 +362,18 @@ impl ControlLink {
         audio: Arc<AudioWatch>,
         mic: Arc<AudioWatch>,
     ) -> Self {
+        Self::start_full_with_bulk(control, clipboard, None, stats, audio, mic)
+    }
+
+    /// 同上，并附带可选的 `bulk::Mux` 以启用图片/文件（含文件夹）富剪贴板同步。
+    pub fn start_full_with_bulk(
+        control: SecControl,
+        clipboard: Option<Box<dyn Clipboard>>,
+        clip_bulk: Option<Mux>,
+        stats: Arc<InputStats>,
+        audio: Arc<AudioWatch>,
+        mic: Arc<AudioWatch>,
+    ) -> Self {
         let (tx, mut rx) = mpsc::unbounded_channel::<C2H>();
         let status = Arc::new(HostStatus::default());
         let (p2p_offer_tx, _) = tokio::sync::watch::channel::<Option<std::net::SocketAddr>>(None);
@@ -366,11 +386,28 @@ impl ControlLink {
             let mut clip = clipboard;
             let status = status_rx;
             let mut clip_sync = ClipSync::new();
+            let staging_root = default_staging_root();
+            if clip_bulk.is_some() {
+                cleanup_old_staging(&staging_root, Duration::from_secs(7200));
+            }
+            let mut next_clip_id = CLIENT_CLIP_ID_START;
+            enum PendingClipOut {
+                Image(Vec<u8>),
+                Files(Vec<LocalSourceFile>),
+            }
+            enum ReadyClipIn {
+                Image(Vec<u8>),
+                Files(Vec<PathBuf>),
+                Err(String),
+            }
+            let mut pending_out: HashMap<u32, PendingClipOut> = HashMap::new();
+            let (prepared_tx, mut prepared_rx) =
+                mpsc::channel::<Result<(ClipBulkOffer, Vec<LocalSourceFile>), String>>(4);
+            let (ready_tx, mut ready_rx) = mpsc::channel::<ReadyClipIn>(4);
             // 基线：连接这一刻本机剪贴板里已有的内容不算「新内容」，不推给对面。
-            // 在任务开头就读一次（而不是等第一拍轮询），把「刚连上就复制」的窗口压到最小。
             let mut clip_armed = false;
-            let baseline = clip.as_mut().and_then(|c| c.get_text());
-            let _ = poll_outbound(&mut clip_sync, baseline.as_deref(), &mut clip_armed);
+            let baseline = clip.as_mut().and_then(|c| c.poll_content(true));
+            let _ = poll_outbound_content(&mut clip_sync, baseline, &mut clip_armed);
 
             let mut tick = tokio::time::interval(POLL_INTERVAL);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -392,6 +429,66 @@ impl ControlLink {
                         if write_frame(&mut wr, FrameKind::Json, &bytes).await.is_err() {
                             debug!("控制通道写入失败，输入上报结束");
                             break;
+                        }
+                    }
+                    prep = prepared_rx.recv() => {
+                        if let Some(res) = prep {
+                            match res {
+                                Ok((offer, sources)) => {
+                                    let id = offer.id;
+                                    pending_out.insert(id, PendingClipOut::Files(sources));
+                                    let m = C2H::ClipBulkOffer(offer);
+                                    if let Ok(bytes) = serde_json::to_vec(&m) {
+                                        if write_frame(&mut wr, FrameKind::Json, &bytes).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    st.clip_read_errors.fetch_add(1, Ordering::Relaxed);
+                                    warn!(error = %e, "准备本地剪贴板文件失败");
+                                }
+                            }
+                        }
+                    }
+                    ready = ready_rx.recv() => {
+                        if let Some(item) = ready {
+                            match item {
+                                ReadyClipIn::Image(png) => {
+                                    if let Some(c) = clip.as_mut() {
+                                        clip_sync.note_image(&png);
+                                        match c.set_image_png(&png) {
+                                            Ok(()) => {
+                                                st.clips_recv.fetch_add(1, Ordering::Relaxed);
+                                                info!(bytes = png.len(), "已写入远端图片到本机剪贴板");
+                                            }
+                                            Err(e) => {
+                                                st.clip_errors.fetch_add(1, Ordering::Relaxed);
+                                                warn!(error = %e, "写远端图片到本机剪贴板失败");
+                                            }
+                                        }
+                                    }
+                                }
+                                ReadyClipIn::Files(paths) => {
+                                    if let Some(c) = clip.as_mut() {
+                                        clip_sync.note_files(&paths);
+                                        match c.set_files(&paths) {
+                                            Ok(()) => {
+                                                st.clips_recv.fetch_add(1, Ordering::Relaxed);
+                                                info!(count = paths.len(), "已写入远端文件列表到本机剪贴板");
+                                            }
+                                            Err(e) => {
+                                                st.clip_errors.fetch_add(1, Ordering::Relaxed);
+                                                warn!(error = %e, "写远端文件列表到本机剪贴板失败");
+                                            }
+                                        }
+                                    }
+                                }
+                                ReadyClipIn::Err(e) => {
+                                    st.clip_errors.fetch_add(1, Ordering::Relaxed);
+                                    warn!(error = %e, "接收远端富剪贴板失败");
+                                }
+                            }
                         }
                     }
                     frame = read_frame(&mut rd) => {
@@ -441,6 +538,112 @@ impl ControlLink {
                                                 }
                                             },
                                         },
+                                    }
+                                }
+                                Ok(H2C::ClipBulkOffer(offer)) => {
+                                    let id = offer.id;
+                                    let check = if clip.is_none() {
+                                        Err("控制端未启用剪贴板".to_string())
+                                    } else if clip_bulk.is_none() {
+                                        Err("控制端未启用富剪贴板通道".to_string())
+                                    } else {
+                                        validate_offer(
+                                            &offer,
+                                            MAX_CLIP_IMAGE_BYTES,
+                                            MAX_CLIP_FILES_BYTES,
+                                            MAX_CLIP_FILES_COUNT,
+                                        )
+                                    };
+                                    let reply = match check {
+                                        Err(reason) => C2H::ClipBulkAccept {
+                                            id,
+                                            accept: false,
+                                            reason: Some(reason),
+                                        },
+                                        Ok(()) => {
+                                            let mux = clip_bulk.as_ref().unwrap();
+                                            match mux.register(id) {
+                                                Some(stream) => {
+                                                    let ready_tx = ready_tx.clone();
+                                                    let staging = staging_root.clone();
+                                                    tokio::spawn(async move {
+                                                        let res = match offer.kind {
+                                                            ClipBulkKind::ImagePng => {
+                                                                recv_image_stream(
+                                                                    stream,
+                                                                    offer.total_bytes,
+                                                                    MAX_CLIP_IMAGE_BYTES,
+                                                                )
+                                                                .await
+                                                                .map(ReadyClipIn::Image)
+                                                            }
+                                                            ClipBulkKind::Files => {
+                                                                recv_files_stream(
+                                                                    stream,
+                                                                    &offer,
+                                                                    &staging,
+                                                                    MAX_CLIP_FILES_BYTES,
+                                                                    MAX_CLIP_FILES_COUNT,
+                                                                )
+                                                                .await
+                                                                .map(ReadyClipIn::Files)
+                                                            }
+                                                        };
+                                                        let _ = ready_tx
+                                                            .send(res.unwrap_or_else(ReadyClipIn::Err))
+                                                            .await;
+                                                    });
+                                                    C2H::ClipBulkAccept {
+                                                        id,
+                                                        accept: true,
+                                                        reason: None,
+                                                    }
+                                                }
+                                                None => C2H::ClipBulkAccept {
+                                                    id,
+                                                    accept: false,
+                                                    reason: Some("bulk 流已关闭或 ID 冲突".into()),
+                                                },
+                                            }
+                                        }
+                                    };
+                                    if let Ok(bytes) = serde_json::to_vec(&reply) {
+                                        if write_frame(&mut wr, FrameKind::Json, &bytes).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                                Ok(H2C::ClipBulkAccept { id, accept, reason }) => {
+                                    if let Some(pending) = pending_out.remove(&id) {
+                                        if !accept {
+                                            warn!(id, reason = ?reason, "被控端拒绝了富剪贴板传输");
+                                        } else if let Some(mux) = clip_bulk.as_ref() {
+                                            if let Some(stream) = mux.register(id) {
+                                                let st_tx = st.clone();
+                                                tokio::spawn(async move {
+                                                    let res = match pending {
+                                                        PendingClipOut::Image(png) => {
+                                                            send_image_stream(stream, png).await
+                                                        }
+                                                        PendingClipOut::Files(files) => {
+                                                            send_files_stream(stream, files).await
+                                                        }
+                                                    };
+                                                    match res {
+                                                        Ok(()) => {
+                                                            st_tx.clips_sent.fetch_add(1, Ordering::Relaxed);
+                                                        }
+                                                        Err(e) => {
+                                                            st_tx.clip_errors.fetch_add(1, Ordering::Relaxed);
+                                                            warn!(id, error = %e, "发送富剪贴板失败");
+                                                        }
+                                                    }
+                                                });
+                                            } else {
+                                                st.clip_errors.fetch_add(1, Ordering::Relaxed);
+                                                warn!(id, "注册富剪贴板发送流失败");
+                                            }
+                                        }
                                     }
                                 }
                                 // H2C::ClipOffer 已于 2026-11-16 从协议删除（见 lanlink-protocol 的 msg.rs）。
@@ -543,13 +746,10 @@ impl ControlLink {
                     }
                     _ = tick.tick() => {
                         let Some(c) = clip.as_mut() else { continue };
-                        let cur = c.get_text();
-                        // 读失败与「内容没变」必须分开：`None` 本身两者都可能，
-                        // 后端能给出原因时才算「读失败」并计数。
+                        let cur = c.poll_content(false);
                         if cur.is_none() {
                             if let Some(why) = c.last_error() {
                                 let n = st.clip_read_errors.fetch_add(1, Ordering::Relaxed) + 1;
-                                // 每 100 次才再打一条，否则 2Hz 会把日志刷满。
                                 if n == 1 || n % 100 == 0 {
                                     warn!(
                                         error = %why,
@@ -559,15 +759,56 @@ impl ControlLink {
                                 }
                             }
                         }
-                        let Some(text) = clip_sync.outbound(cur.as_deref()) else {
+                        let Some(content) = poll_outbound_content(&mut clip_sync, cur, &mut clip_armed) else {
                             continue;
                         };
-                        let m = C2H::Clip { text };
-                        let Ok(bytes) = serde_json::to_vec(&m) else { continue };
-                        if write_frame(&mut wr, FrameKind::Json, &bytes).await.is_err() {
-                            break;
+                        match content {
+                            ClipContent::Text(text) => {
+                                let m = C2H::Clip { text };
+                                let Ok(bytes) = serde_json::to_vec(&m) else { continue };
+                                if write_frame(&mut wr, FrameKind::Json, &bytes).await.is_err() {
+                                    break;
+                                }
+                                st.clips_sent.fetch_add(1, Ordering::Relaxed);
+                            }
+                            ClipContent::ImagePng(png) => {
+                                if clip_bulk.is_none() {
+                                    debug!(bytes = png.len(), "对端不支持富剪贴板通道，跳过图片");
+                                    continue;
+                                }
+                                let id = next_clip_id;
+                                next_clip_id = next_clip_id.wrapping_add(1);
+                                let offer = ClipBulkOffer {
+                                    id,
+                                    kind: ClipBulkKind::ImagePng,
+                                    total_bytes: png.len() as u64,
+                                    entries: Vec::new(),
+                                };
+                                pending_out.insert(id, PendingClipOut::Image(png));
+                                let Ok(bytes) = serde_json::to_vec(&C2H::ClipBulkOffer(offer)) else { continue };
+                                if write_frame(&mut wr, FrameKind::Json, &bytes).await.is_err() {
+                                    break;
+                                }
+                            }
+                            ClipContent::Files(paths) => {
+                                if clip_bulk.is_none() {
+                                    debug!(count = paths.len(), "对端不支持富剪贴板通道，跳过文件列表");
+                                    continue;
+                                }
+                                let id = next_clip_id;
+                                next_clip_id = next_clip_id.wrapping_add(1);
+                                let tx = prepared_tx.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    let res = prepare_files_offer(
+                                        id,
+                                        &paths,
+                                        MAX_CLIP_FILES_BYTES,
+                                        MAX_CLIP_FILES_COUNT,
+                                    );
+                                    let _ = tx.blocking_send(res);
+                                });
+                            }
                         }
-                        st.clips_sent.fetch_add(1, Ordering::Relaxed);
                     }
                 }
             }
