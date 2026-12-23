@@ -1454,6 +1454,14 @@ fn production_probe(capture: &CaptureInput, cfg: &HostConfig) -> Option<ScreenPr
     if cfg.screen_width > 0 && cfg.screen_height > 0 {
         return None;
     }
+    #[cfg(windows)]
+    {
+        if matches!(capture, CaptureInput::X11 { display: None, .. }) {
+            return Some(Arc::new(|| {
+                lanlink_media::win_gdi::primary_screen_size().map(|(w, h)| Region::full(w, h))
+            }));
+        }
+    }
     let disp = capture.display()?;
     let mon = capture.monitor_idx();
     Some(Arc::new(move || {
@@ -3735,6 +3743,17 @@ mod tests {
             AuthResult::Ok { who, .. } => assert_eq!(who, "主人"),
             AuthResult::Bad => panic!("吊销别人不该把主人挡在门外"),
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_production_probe_enabled_unless_size_pinned() {
+        let cap = CaptureInput::X11 { display: None, monitor: None };
+        let mut cfg = HostConfig::default();
+        assert!(production_probe(&cap, &cfg).is_some(), "Windows 默认应启用热分辨率探针");
+        cfg.screen_width = 1920;
+        cfg.screen_height = 1080;
+        assert!(production_probe(&cap, &cfg).is_none(), "钉死尺寸后不应启用热分辨率探针");
     }
 
 }

@@ -54,10 +54,51 @@ struct BitmapInfo {
     bmi_colors: [u32; 1],
 }
 
+const ENUM_CURRENT_SETTINGS: u32 = u32::MAX;
+
+#[repr(C)]
+struct DevModeW {
+    dm_device_name: [u16; 32],
+    dm_spec_version: u16,
+    dm_driver_version: u16,
+    dm_size: u16,
+    dm_driver_extra: u16,
+    dm_fields: u32,
+    dm_position_x: i32,
+    dm_position_y: i32,
+    dm_display_orientation: u32,
+    dm_display_fixed_output: u32,
+    dm_color: i16,
+    dm_duplex: i16,
+    dm_y_resolution: i16,
+    dm_tt_option: i16,
+    dm_collate: i16,
+    dm_form_name: [u16; 32],
+    dm_log_pixels: u16,
+    dm_bits_per_pel: u32,
+    dm_pels_width: u32,
+    dm_pels_height: u32,
+    dm_display_flags: u32,
+    dm_display_frequency: u32,
+    dm_icm_method: u32,
+    dm_icm_intent: u32,
+    dm_media_type: u32,
+    dm_dither_type: u32,
+    dm_reserved1: u32,
+    dm_reserved2: u32,
+    dm_panning_width: u32,
+    dm_panning_height: u32,
+}
+
 #[link(name = "user32")]
 extern "system" {
     fn SetProcessDPIAware() -> i32;
     fn GetSystemMetrics(index: i32) -> i32;
+    fn EnumDisplaySettingsW(
+        lpsz_device_name: *const u16,
+        i_mode_num: u32,
+        lp_dev_mode: *mut DevModeW,
+    ) -> i32;
     fn GetDC(hwnd: *mut c_void) -> *mut c_void;
     fn ReleaseDC(hwnd: *mut c_void, hdc: *mut c_void) -> i32;
     fn OpenInputDesktop(dw_flags: u32, f_inherit: i32, dw_desired_access: u32) -> *mut c_void;
@@ -128,8 +169,21 @@ pub fn set_dpi_aware() {
 }
 
 /// 探测 Windows 主显示器物理尺寸（宽、高）。
+/// 优先切至当前活跃输入桌面并用 `EnumDisplaySettingsW(ENUM_CURRENT_SETTINGS)` 读取物理模式，
+/// 避免服务进程或 DPI 缩放导致拿错/卡在旧分辨率；失败再回退 `GetSystemMetrics`。
 pub fn primary_screen_size() -> Option<(u32, u32)> {
     set_dpi_aware();
+    let _ = sync_capture_desktop();
+    unsafe {
+        let mut dm: DevModeW = std::mem::zeroed();
+        dm.dm_size = std::mem::size_of::<DevModeW>() as u16;
+        if EnumDisplaySettingsW(ptr::null(), ENUM_CURRENT_SETTINGS, &mut dm) != 0
+            && dm.dm_pels_width >= 2
+            && dm.dm_pels_height >= 2
+        {
+            return Some((dm.dm_pels_width, dm.dm_pels_height));
+        }
+    }
     let w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
     let h = unsafe { GetSystemMetrics(SM_CYSCREEN) };
     if w >= 2 && h >= 2 {
@@ -906,6 +960,14 @@ mod tests {
         let bot = ((h * 3 / 4) * w + w / 2) * 4;
         assert!(rgba[top] > 200 && rgba[top + 2] < 50, "上半屏应为红色，实际 RGBA={:?}", &rgba[top..top + 4]);
         assert!(rgba[bot + 2] > 200 && rgba[bot] < 50, "下半屏应为蓝色，实际 RGBA={:?}", &rgba[bot..bot + 4]);
+    }
+
+    #[test]
+    fn devmode_layout_and_primary_screen_size() {
+        assert_eq!(std::mem::size_of::<DevModeW>(), 220);
+        if let Some((w, h)) = primary_screen_size() {
+            assert!(w >= 640 && h >= 480, "意外的屏幕尺寸: {w}x{h}");
+        }
     }
 
     #[test]

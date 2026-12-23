@@ -629,6 +629,10 @@ impl App {
             self.overlay.host_name = format!("{}({})", h.name, h.os);
             self.overlay.screen = (h.screen.w, h.screen.h);
         }
+        let (sw, sh) = self.live.stats().size();
+        if sw > 0 && sh > 0 {
+            self.overlay.screen = (sw, sh);
+        }
         self.overlay.phase = self.live.phase();
         self.overlay.note = self.live.note();
         let s = self.live.stats().snapshot();
