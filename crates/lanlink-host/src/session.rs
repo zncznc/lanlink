@@ -1806,6 +1806,12 @@ async fn control_loop(
                     match res {
                         Ok((offer, sources)) => {
                             let id = offer.id;
+                            info!(
+                                id,
+                                files = offer.entries.len(),
+                                bytes = offer.total_bytes,
+                                "已向控制端发起富剪贴板文件同步"
+                            );
                             pending_out.insert(id, PendingClipOut::Files(sources));
                             if send_out(out, H2C::ClipBulkOffer(offer)).is_err() {
                                 return Ok(Closed::Eof);
@@ -1821,7 +1827,10 @@ async fn control_loop(
             sent = sent_rx.recv() => {
                 if let Some(res) = sent {
                     match res {
-                        Ok(()) => clip_stats.sent += 1,
+                        Ok(()) => {
+                            clip_stats.sent += 1;
+                            info!("被控端富剪贴板发送完成");
+                        }
                         Err(e) => {
                             clip_stats.errors += 1;
                             warn!(error = %e, "发送被控端富剪贴板失败");
@@ -2197,7 +2206,7 @@ async fn control_loop(
                         }
                         ClipContent::ImagePng(png) => {
                             if clip_bulk.is_none() {
-                                debug!(bytes = png.len(), "控制端不支持富剪贴板通道，跳过图片");
+                                warn!(bytes = png.len(), "控制端不支持富剪贴板通道，跳过图片");
                                 continue;
                             }
                             let id = next_clip_id;
@@ -2208,26 +2217,33 @@ async fn control_loop(
                                 total_bytes: png.len() as u64,
                                 entries: Vec::new(),
                             };
+                            info!(id, bytes = png.len(), "已向控制端发起富剪贴板图片同步");
                             pending_out.insert(id, PendingClipOut::Image(png));
                             if send_out(out, H2C::ClipBulkOffer(offer)).is_err() {
                                 return Ok(Closed::Eof);
                             }
                         }
                         ClipContent::Files(paths) => {
+                            if is_all_in_clip_cache(&paths, &staging_root) {
+                                debug!(count = paths.len(), "跳过来自剪贴板缓存目录的文件回声");
+                                continue;
+                            }
                             if clip_bulk.is_none() {
-                                debug!(count = paths.len(), "控制端不支持富剪贴板通道，跳过文件列表");
+                                warn!(count = paths.len(), "控制端不支持富剪贴板通道，跳过文件列表");
                                 continue;
                             }
                             let id = next_clip_id;
                             next_clip_id = next_clip_id.wrapping_add(1);
                             let tx = prepared_tx.clone();
                             tokio::task::spawn_blocking(move || {
-                                let res = prepare_files_offer(
-                                    id,
-                                    &paths,
-                                    MAX_CLIP_FILES_BYTES,
-                                    MAX_CLIP_FILES_COUNT,
-                                );
+                                let res = lanlink_clip::with_active_user_impersonation(|| {
+                                    prepare_files_offer(
+                                        id,
+                                        &paths,
+                                        MAX_CLIP_FILES_BYTES,
+                                        MAX_CLIP_FILES_COUNT,
+                                    )
+                                });
                                 let _ = tx.blocking_send(res);
                             });
                         }
@@ -2236,6 +2252,34 @@ async fn control_loop(
             }
         }
     }
+}
+
+/// 判断文件列表是否全部位于剪贴板接收缓存目录内（防止同机回环或误把缓存文件回发）。
+fn is_all_in_clip_cache(paths: &[std::path::PathBuf], staging_root: &std::path::Path) -> bool {
+    if paths.is_empty() {
+        return false;
+    }
+    #[cfg(windows)]
+    let shared_cache = std::path::Path::new(r"C:\ProgramData\lanlink\clip-cache");
+    paths.iter().all(|p| {
+        if p.starts_with(staging_root) {
+            return true;
+        }
+        #[cfg(windows)]
+        {
+            if p.starts_with(shared_cache) {
+                return true;
+            }
+            let lower = p.to_string_lossy().to_ascii_lowercase();
+            let root_lower = staging_root.to_string_lossy().to_ascii_lowercase();
+            return lower.starts_with(&root_lower)
+                || lower.starts_with(r"c:\programdata\lanlink\clip-cache");
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    })
 }
 
 /// 控制通道的出站消息。

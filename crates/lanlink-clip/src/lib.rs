@@ -859,6 +859,19 @@ pub mod win;
 #[cfg(target_os = "linux")]
 pub mod x11;
 
+/// 在 Windows 服务态（`LocalSystem`）下临时模拟活动控制台用户令牌执行闭包；
+/// 普通用户进程或其他平台直接执行 `f()`。
+pub fn with_active_user_impersonation<R>(f: impl FnOnce() -> R) -> R {
+    #[cfg(windows)]
+    {
+        win::with_active_user_impersonation(f)
+    }
+    #[cfg(not(windows))]
+    {
+        f()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

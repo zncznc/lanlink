@@ -436,6 +436,12 @@ impl ControlLink {
                             match res {
                                 Ok((offer, sources)) => {
                                     let id = offer.id;
+                                    info!(
+                                        id,
+                                        files = offer.entries.len(),
+                                        bytes = offer.total_bytes,
+                                        "已向被控端发起富剪贴板文件同步"
+                                    );
                                     pending_out.insert(id, PendingClipOut::Files(sources));
                                     let m = C2H::ClipBulkOffer(offer);
                                     if let Ok(bytes) = serde_json::to_vec(&m) {
@@ -542,6 +548,13 @@ impl ControlLink {
                                 }
                                 Ok(H2C::ClipBulkOffer(offer)) => {
                                     let id = offer.id;
+                                    info!(
+                                        id,
+                                        kind = ?offer.kind,
+                                        bytes = offer.total_bytes,
+                                        entries = offer.entries.len(),
+                                        "收到被控端富剪贴板同步请求"
+                                    );
                                     let check = if clip.is_none() {
                                         Err("控制端未启用剪贴板".to_string())
                                     } else if clip_bulk.is_none() {
@@ -632,6 +645,7 @@ impl ControlLink {
                                                     match res {
                                                         Ok(()) => {
                                                             st_tx.clips_sent.fetch_add(1, Ordering::Relaxed);
+                                                            info!(id, "控制端富剪贴板发送完成");
                                                         }
                                                         Err(e) => {
                                                             st_tx.clip_errors.fetch_add(1, Ordering::Relaxed);
@@ -773,7 +787,7 @@ impl ControlLink {
                             }
                             ClipContent::ImagePng(png) => {
                                 if clip_bulk.is_none() {
-                                    debug!(bytes = png.len(), "对端不支持富剪贴板通道，跳过图片");
+                                    warn!(bytes = png.len(), "对端不支持富剪贴板通道，跳过图片");
                                     continue;
                                 }
                                 let id = next_clip_id;
@@ -784,6 +798,7 @@ impl ControlLink {
                                     total_bytes: png.len() as u64,
                                     entries: Vec::new(),
                                 };
+                                info!(id, bytes = png.len(), "已向被控端发起富剪贴板图片同步");
                                 pending_out.insert(id, PendingClipOut::Image(png));
                                 let Ok(bytes) = serde_json::to_vec(&C2H::ClipBulkOffer(offer)) else { continue };
                                 if write_frame(&mut wr, FrameKind::Json, &bytes).await.is_err() {
@@ -791,8 +806,12 @@ impl ControlLink {
                                 }
                             }
                             ClipContent::Files(paths) => {
+                                if is_all_in_clip_cache(&paths, &staging_root) {
+                                    debug!(count = paths.len(), "跳过来自剪贴板缓存目录的文件回声");
+                                    continue;
+                                }
                                 if clip_bulk.is_none() {
-                                    debug!(count = paths.len(), "对端不支持富剪贴板通道，跳过文件列表");
+                                    warn!(count = paths.len(), "对端不支持富剪贴板通道，跳过文件列表");
                                     continue;
                                 }
                                 let id = next_clip_id;
@@ -846,6 +865,34 @@ impl ControlLink {
         let _ = tokio::time::timeout(Duration::from_millis(500), &mut self.handle).await;
         self.handle.abort();
     }
+}
+
+/// 判断文件列表是否全部位于剪贴板接收缓存目录内（防止同机回环回声）。
+fn is_all_in_clip_cache(paths: &[PathBuf], staging_root: &std::path::Path) -> bool {
+    if paths.is_empty() {
+        return false;
+    }
+    #[cfg(windows)]
+    let shared_cache = std::path::Path::new(r"C:\ProgramData\lanlink\clip-cache");
+    paths.iter().all(|p| {
+        if p.starts_with(staging_root) {
+            return true;
+        }
+        #[cfg(windows)]
+        {
+            if p.starts_with(shared_cache) {
+                return true;
+            }
+            let lower = p.to_string_lossy().to_ascii_lowercase();
+            let root_lower = staging_root.to_string_lossy().to_ascii_lowercase();
+            return lower.starts_with(&root_lower)
+                || lower.starts_with(r"c:\programdata\lanlink\clip-cache");
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    })
 }
 
 impl Drop for ControlLink {

@@ -653,6 +653,14 @@ impl Clipboard for X11Clipboard {
                     }
                 }
             }
+            if targets.contains(&XA_STRING) {
+                if let Some(data) = self.read_target_bytes(XA_STRING, MAX_TEXT_BYTES) {
+                    let s = String::from_utf8_lossy(&data).into_owned();
+                    if !s.is_empty() {
+                        return Some(ClipContent::Text(s));
+                    }
+                }
+            }
             return None;
         }
         self.get_text().map(ClipContent::Text)

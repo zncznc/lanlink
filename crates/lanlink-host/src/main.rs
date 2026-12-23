@@ -171,11 +171,22 @@ fn parse_args() -> Result<Args> {
     Ok(a)
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    #[cfg(windows)]
+    if std::env::args().any(|a| a == "--clip-read-helper") {
+        std::process::exit(lanlink_clip::win::run_clip_read_helper());
+    }
     if std::env::args().any(|a| a == "--service") {
         return lanlink_host::win_service::run_service().map_err(|e| anyhow::anyhow!(e));
     }
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("创建 tokio 运行时失败")?
+        .block_on(async_main())
+}
+
+async fn async_main() -> Result<()> {
     tracing_subscriber::fmt()
         // 日志走 stderr，stdout 留给凭据横幅这类「给人看的数据」。
         .with_writer(std::io::stderr)
