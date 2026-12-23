@@ -802,7 +802,7 @@ fn serve_request(
         time: req.time,
     };
 
-    let mut set_atoms = |list: &[c_long]| unsafe {
+    let set_atoms = |list: &[c_long]| unsafe {
         XChangeProperty(
             dpy,
             req.requestor,
@@ -814,7 +814,7 @@ fn serve_request(
             list.len() as c_int,
         );
     };
-    let mut set_bytes = |ty: Atom, bytes: &[u8]| unsafe {
+    let set_bytes = |ty: Atom, bytes: &[u8]| unsafe {
         XChangeProperty(
             dpy,
             req.requestor,

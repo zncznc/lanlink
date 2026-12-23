@@ -167,7 +167,8 @@ struct App {
     /// 上报了多少条键鼠消息（收工时的证据数字）。
     input_sent: u64,
     /// 最近邻缩放 X 坐标源字节偏移查表缓存（键为 `(dw, sx0, vw)`）。
-    x_lut: Vec<usize>,
+    /// 缩放水平采样查找表：`(sx0_byte_off, sx1_byte_off, wx_0_256)`。
+    x_lut: Vec<(usize, usize, u32)>,
     x_lut_key: (u32, u32, u32),
     /// 本地视口缩放倍率（1.0 = 完整画面，>1.0 = 局部放大便于看清高分屏文字）。
     zoom: f32,
@@ -476,31 +477,65 @@ impl App {
                 }
             }
         } else {
+            // 像素中心对齐的定点双线性插值（256 级权重），消除非 1:1 缩放时的字体断笔/锯齿。
             if self.x_lut_key != (dw, sx0, vw) {
                 self.x_lut.clear();
                 self.x_lut.reserve(dw_usize);
-                let dw_u64 = dw as u64;
-                let vw_u64 = vw as u64;
-                let sx0_u64 = sx0 as u64;
-                let max_x = (fw - 1) as u64;
+                let vw_f = vw as f64;
+                let dw_f = dw as f64;
+                let sx0_f = sx0 as f64;
+                let max_x = (fw - 1) as f64;
+                let max_xi = fw - 1;
                 for x in 0..dw {
-                    let sx = (sx0_u64 + (x as u64 * vw_u64) / dw_u64).min(max_x) as usize;
-                    self.x_lut.push(sx * 4);
+                    let pos = (sx0_f + (x as f64 + 0.5) * vw_f / dw_f - 0.5).clamp(0.0, max_x);
+                    let x0 = pos.floor() as usize;
+                    let x1 = (x0 + 1).min(max_xi);
+                    let wx = ((pos - x0 as f64) * 256.0).round() as u32;
+                    self.x_lut.push((x0 * 4, x1 * 4, wx));
                 }
                 self.x_lut_key = (dw, sx0, vw);
             }
-            let dh_u64 = dh as u64;
-            let vh_u64 = vh as u64;
-            let sy0_u64 = sy0 as u64;
-            let max_y = (fh - 1) as u64;
+            let vh_f = vh as f64;
+            let dh_f = dh as f64;
+            let sy0_f = sy0 as f64;
+            let max_y = (fh - 1) as f64;
+            let max_yi = fh - 1;
+            let row_bytes = fw * 4;
             for y in 0..dh {
-                let sy = (sy0_u64 + (y as u64 * vh_u64) / dh_u64).min(max_y) as usize;
-                let srow = sy * fw * 4;
+                let pos = (sy0_f + (y as f64 + 0.5) * vh_f / dh_f - 0.5).clamp(0.0, max_y);
+                let y0 = pos.floor() as usize;
+                let y1 = (y0 + 1).min(max_yi);
+                let wy = ((pos - y0 as f64) * 256.0).round() as u32;
+                let iwy = 256 - wy;
+                let srow0 = &frame.pixels[y0 * row_bytes..(y0 + 1) * row_bytes];
+                let srow1 = &frame.pixels[y1 * row_bytes..(y1 + 1) * row_bytes];
                 let drow = (oy_usize + y as usize) * ww_usize + ox_usize;
-                let src = &frame.pixels[srow..srow + fw * 4];
                 let dst = &mut self.buf[drow..drow + dw_usize];
-                for (&sx_off, out) in self.x_lut.iter().zip(dst.iter_mut()) {
-                    *out = u32::from_le_bytes([src[sx_off], src[sx_off + 1], src[sx_off + 2], 0]);
+                for (&(o0, o1, wx), out) in self.x_lut.iter().zip(dst.iter_mut()) {
+                    let iwx = 256 - wx;
+                    let w00 = iwx * iwy;
+                    let w01 = wx * iwy;
+                    let w10 = iwx * wy;
+                    let w11 = wx * wy;
+                    let b = (srow0[o0] as u32 * w00
+                        + srow0[o1] as u32 * w01
+                        + srow1[o0] as u32 * w10
+                        + srow1[o1] as u32 * w11
+                        + 32_768)
+                        >> 16;
+                    let g = (srow0[o0 + 1] as u32 * w00
+                        + srow0[o1 + 1] as u32 * w01
+                        + srow1[o0 + 1] as u32 * w10
+                        + srow1[o1 + 1] as u32 * w11
+                        + 32_768)
+                        >> 16;
+                    let r = (srow0[o0 + 2] as u32 * w00
+                        + srow0[o1 + 2] as u32 * w01
+                        + srow1[o0 + 2] as u32 * w10
+                        + srow1[o1 + 2] as u32 * w11
+                        + 32_768)
+                        >> 16;
+                    *out = (r << 16) | (g << 8) | b;
                 }
             }
         }
@@ -1025,37 +1060,59 @@ mod tests {
     #[test]
     fn blit_downscales_full_frame_so_cursor_never_drifts() {
         // 画面比窗口大时等比缩小整屏显示（不再按 1x 裁切，否则鼠标落点与画面错位）。
-        // 在 100x200 竖屏底部第 190 行放一条蓝色标记线，缩到 100x100 窗口里应居中占 x=25..75、底部仍可见蓝线。
+        // 在 100x200 竖屏底部第 190..=191 行（2:1 缩放后对应整 1 行）放蓝色标记线，缩到 100x100 窗口里应居中占 x=25..75、底部仍可见蓝线。
         let mut app = app_with(None);
         let mut f = frame(100, 200, (0, 255, 0));
-        for x in 0..100 {
-            let o = (190 * 100 + x) * 4;
-            f.pixels[o] = 255;     // B
-            f.pixels[o + 1] = 0;   // G
-            f.pixels[o + 2] = 0;   // R
+        for y in 190..=191 {
+            for x in 0..100 {
+                let o = (y * 100 + x) * 4;
+                f.pixels[o] = 255;     // B
+                f.pixels[o + 1] = 0;   // G
+                f.pixels[o + 2] = 0;   // R
+            }
         }
         app.blit(&f, 100, 100);
         assert_eq!(app.buf.len(), 10000);
-        // 左右是黑边，中间 x=50 的第 95 行（对应 190/200）必须是蓝色
+        // 左右是黑边，中间 x=50 的第 95 行（对应 190..=191/200）必须是蓝色
         assert_eq!(app.buf[95 * 100 + 0], 0x0010_1010, "左侧应为黑边");
         assert_eq!(app.buf[95 * 100 + 50], 0x0000_00FF, "底部蓝线应完整缩进窗口且位置对齐");
     }
 
     #[test]
-    fn blit_fast_paths_match_reference_nearest_neighbor() {
+    fn blit_fast_paths_match_reference_bilinear() {
         fn ref_blit(f: &Frame, ww: u32, wh: u32) -> Vec<u32> {
             let mut out = vec![0x0010_1010; (ww * wh) as usize];
             let r = fit_rect(f.width, f.height, ww, wh);
             let (fw, fh) = (f.width as usize, f.height as usize);
             for y in 0..r.h {
-                let sy = ((y as u64 * fh as u64) / r.h as u64).min(fh as u64 - 1) as usize;
+                let py = ((y as f64 + 0.5) * fh as f64 / r.h as f64 - 0.5).clamp(0.0, (fh - 1) as f64);
+                let y0 = py.floor() as usize;
+                let y1 = (y0 + 1).min(fh - 1);
+                let wy = ((py - y0 as f64) * 256.0).round() as u32;
+                let iwy = 256 - wy;
                 for x in 0..r.w {
-                    let sx = ((x as u64 * fw as u64) / r.w as u64).min(fw as u64 - 1) as usize;
-                    let o = (sy * fw + sx) * 4;
-                    let b = f.pixels[o] as u32;
-                    let g = f.pixels[o + 1] as u32;
-                    let rd = f.pixels[o + 2] as u32;
-                    out[((r.oy + y) * ww + r.ox + x) as usize] = (rd << 16) | (g << 8) | b;
+                    let px = ((x as f64 + 0.5) * fw as f64 / r.w as f64 - 0.5).clamp(0.0, (fw - 1) as f64);
+                    let x0 = px.floor() as usize;
+                    let x1 = (x0 + 1).min(fw - 1);
+                    let wx = ((px - x0 as f64) * 256.0).round() as u32;
+                    let iwx = 256 - wx;
+                    let o00 = (y0 * fw + x0) * 4;
+                    let o01 = (y0 * fw + x1) * 4;
+                    let o10 = (y1 * fw + x0) * 4;
+                    let o11 = (y1 * fw + x1) * 4;
+                    let w00 = iwx * iwy;
+                    let w01 = wx * iwy;
+                    let w10 = iwx * wy;
+                    let w11 = wx * wy;
+                    let ch = |c: usize| {
+                        (f.pixels[o00 + c] as u32 * w00
+                            + f.pixels[o01 + c] as u32 * w01
+                            + f.pixels[o10 + c] as u32 * w10
+                            + f.pixels[o11 + c] as u32 * w11
+                            + 32_768)
+                            >> 16
+                    };
+                    out[((r.oy + y) * ww + r.ox + x) as usize] = (ch(2) << 16) | (ch(1) << 8) | ch(0);
                 }
             }
             out
@@ -1080,6 +1137,18 @@ mod tests {
         // 放大 + 留边（同时覆盖 x_lut 重建）
         app.blit(&f, 14, 10);
         assert_eq!(app.buf, ref_blit(&f, 14, 10));
+
+        // 1px 细竖线在 100 -> 67 缩小后不应完全消失（双线性保留笔画能量）
+        let mut stroke = frame(100, 40, (0, 0, 0));
+        for y in 0..40usize {
+            let o = (y * 100 + 50) * 4;
+            stroke.pixels[o] = 255;
+            stroke.pixels[o + 1] = 255;
+            stroke.pixels[o + 2] = 255;
+        }
+        app.blit(&stroke, 67, 27);
+        let lit = app.buf.iter().filter(|&&p| p != 0x0010_1010 && p != 0).count();
+        assert!(lit > 0, "细竖线在非整数缩小后不应断笔消失");
     }
 
     #[test]

@@ -599,7 +599,7 @@ impl App {
         }
         match self.quality {
             1 => a.extend(["--quality".into(), "fast".into()]),
-            2 => a.extend(["--quality".into(), "best".into()]),
+            2 => a.extend(["--quality".into(), "bluray".into()]),
             _ => {}
         }
         let fps = self.fps.trim();

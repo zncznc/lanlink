@@ -626,7 +626,7 @@ fn parse_quality(v: &str) -> Result<Quality> {
         "fast" => Quality::Fast,
         "high" => Quality::High,
         "hd" => Quality::Hd,
-        "bluray" | "original" => Quality::Bluray,
+        "bluray" | "original" | "best" => Quality::Bluray,
         _ => bail!("不认识的画质档位 {v}（可用：auto|fast|high|hd|bluray）"),
     })
 }

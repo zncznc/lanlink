@@ -104,6 +104,9 @@ const MFT_ENUM_FLAG_HARDWARE: u32 = 0x0000_0004;
 const MFT_ENUM_FLAG_SORTANDFILTER: u32 = 0x0000_0040;
 const MF_VIDEO_INTERLACE_PROGRESSIVE: u32 = 2;
 const E_AVENC_H264_VPROFILE_BASE: u32 = 66;
+#[allow(dead_code)]
+const E_AVENC_H264_VPROFILE_MAIN: u32 = 77;
+const E_AVENC_H264_VPROFILE_HIGH: u32 = 100;
 // eAVEncCommonRateControlMode_PeakConstrainedVBR = 1 (限速模式)
 const E_AVENC_RATE_CONTROL_PEAK_VBR: u32 = 1;
 // eAVEncCommonRateControlMode_Quality = 3 (默认恒定画质模式：静止极低码率，运动不糊不花且更快)
@@ -610,7 +613,7 @@ impl MfH264Encoder {
                 Self::set_codec_api(
                     codec_api,
                     &CODECAPI_AV_ENC_COMMON_QUALITY,
-                    &Variant::from_u32(60),
+                    &Variant::from_u32(88),
                 );
             } else {
                 Self::set_codec_api(
@@ -645,17 +648,17 @@ impl MfH264Encoder {
             Self::set_codec_api(
                 codec_api,
                 &CODECAPI_AV_ENC_H264_CABAC_ENABLE,
-                &Variant::from_bool(false),
+                &Variant::from_bool(true),
             );
-            // 15 = 兼顾 2K@60fps 速度与快速拖动清晰度
+            // 40 = 明显提升桌面小字清晰度，同时保持 2K@60fps 硬件实时编码
             Self::set_codec_api(
                 codec_api,
                 &CODECAPI_AV_ENC_COMMON_QUALITY_VS_SPEED,
-                &Variant::from_u32(15),
+                &Variant::from_u32(40),
             );
         }
 
-        // 先设输出媒体类型（H.264）
+        // 先设输出媒体类型（H.264）：优先 High Profile，失败回退 Baseline
         let mut out_type: *mut c_void = ptr::null_mut();
         let hr = (api.mf_create_media_type)(&mut out_type);
         if hr < 0 || out_type.is_null() {
@@ -667,7 +670,7 @@ impl MfH264Encoder {
         let _ = attr_set_guid(out_type, &MF_MT_MAJOR_TYPE, &MF_MEDIA_TYPE_VIDEO);
         let _ = attr_set_guid(out_type, &MF_MT_SUBTYPE, &MF_VIDEO_FORMAT_H264);
         let out_avg_bps = if quality_mode {
-            bitrate_bps.min(12_000_000)
+            bitrate_bps.min(28_000_000)
         } else {
             bitrate_bps
         };
@@ -676,11 +679,22 @@ impl MfH264Encoder {
         let _ = attr_set_u64(out_type, &MF_MT_FRAME_SIZE, pack_u64(width, height));
         let _ = attr_set_u64(out_type, &MF_MT_FRAME_RATE, pack_u64(fps, 1));
         let _ = attr_set_u64(out_type, &MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1));
-        let _ = attr_set_u32(out_type, &MF_MT_MPEG2_PROFILE, E_AVENC_H264_VPROFILE_BASE);
+        let _ = attr_set_u32(out_type, &MF_MT_MPEG2_PROFILE, E_AVENC_H264_VPROFILE_HIGH);
 
         let set_out: unsafe extern "system" fn(*mut c_void, u32, *mut c_void, u32) -> i32 =
             vtbl_fn(mft, 16);
-        let hr = set_out(mft, out_id, out_type, 0);
+        let mut hr = set_out(mft, out_id, out_type, 0);
+        if hr < 0 {
+            let _ = attr_set_u32(out_type, &MF_MT_MPEG2_PROFILE, E_AVENC_H264_VPROFILE_BASE);
+            if !codec_api.is_null() {
+                Self::set_codec_api(
+                    codec_api,
+                    &CODECAPI_AV_ENC_H264_CABAC_ENABLE,
+                    &Variant::from_bool(false),
+                );
+            }
+            hr = set_out(mft, out_id, out_type, 0);
+        }
         com_release(out_type);
         if hr < 0 {
             com_release(codec_api);
@@ -728,13 +742,13 @@ impl MfH264Encoder {
                 Self::set_codec_api(
                     codec_api,
                     &CODECAPI_AV_ENC_COMMON_QUALITY,
-                    &Variant::from_u32(60),
+                    &Variant::from_u32(88),
                 );
             }
             Self::set_codec_api(
                 codec_api,
                 &CODECAPI_AV_ENC_COMMON_QUALITY_VS_SPEED,
-                &Variant::from_u32(15),
+                &Variant::from_u32(40),
             );
             Self::set_codec_api(
                 codec_api,

@@ -377,7 +377,7 @@ pub fn recommended_bitrate_bps(width: u32, height: u32, fps: u32) -> u32 {
     let ref_pixels = 1920u64 * 1080u64;
     let base_bps = (8_000_000u64.saturating_mul(pixels) / ref_pixels).clamp(2_000_000, 16_000_000);
     let fps_scaled = base_bps.saturating_mul((fps as u64).max(15)) / 30;
-    fps_scaled.clamp(2_000_000, 30_000_000) as u32
+    fps_scaled.clamp(2_000_000, 36_000_000) as u32
 }
 
 #[link(name = "winmm")]
@@ -527,7 +527,7 @@ pub fn spawn_windows_source(
                 .max_frame_rate(FrameRate::from_hz(fps as f32))
                 .usage_type(UsageType::ScreenContentRealTime)
                 .rate_control_mode(RateControlMode::Bitrate)
-                .complexity(Complexity::Low)
+                .complexity(Complexity::Medium)
                 .num_threads(enc_threads)
                 .adaptive_quantization(false)
                 .background_detection(false)

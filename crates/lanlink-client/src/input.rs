@@ -277,6 +277,10 @@ pub const VK_TABLE: &[(KeyCode, u16)] = &[
 
 /// 查表：物理键 → VK。不在表里就返回 `None`（不猜）。
 pub fn vk_from_key(code: KeyCode) -> Option<u16> {
+    if code == KeyCode::NumpadEnter {
+        // 小键盘回车与主回车共用 VK_RETURN (0x0d)，作为别名处理以保持 VK_TABLE 一一映射。
+        return Some(0x0d);
+    }
     VK_TABLE.iter().find(|(c, _)| *c == code).map(|(_, vk)| *vk)
 }
 
@@ -431,8 +435,22 @@ mod tests {
         assert_eq!(vk_from_key(KeyCode::ControlRight), Some(0xa3));
         assert_eq!(vk_from_key(KeyCode::Numpad7), Some(0x67));
         assert_eq!(vk_from_key(KeyCode::Enter), Some(0x0d));
+        assert_eq!(vk_from_key(KeyCode::NumpadEnter), Some(0x0d));
         // 没映射的键返回 None，不猜
         assert_eq!(vk_from_key(KeyCode::Fn), None);
+    }
+
+    #[test]
+    fn numpad_enter_sends_vk_return_not_ignored_control_char() {
+        let m = Mods::default();
+        assert_eq!(
+            key_action(vk_from_key(KeyCode::NumpadEnter), Some("\r"), true, false, &m),
+            KeyAction::Vk { vk: 0x0d, down: true, repeat: false }
+        );
+        assert_eq!(
+            key_action(vk_from_key(KeyCode::NumpadEnter), None, false, false, &m),
+            KeyAction::Vk { vk: 0x0d, down: false, repeat: false }
+        );
     }
 
     #[test]
